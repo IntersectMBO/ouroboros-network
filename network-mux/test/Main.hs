@@ -5,6 +5,7 @@ import Test.Tasty
 import Test.Mux qualified (tests)
 import Test.Mux.IngressMemory qualified (tests)
 import Test.Mux.Timeout qualified (tests)
+import Test.Mux.WriteLock qualified (tests)
 
 main :: IO ()
 main = defaultMain tests
@@ -14,6 +15,7 @@ tests =
   testGroup "mux"
     [ -- network logic
       Test.Mux.tests
+    , Test.Mux.WriteLock.tests
     , Test.Mux.IngressMemory.tests
     , Test.Mux.Timeout.tests
     ]
