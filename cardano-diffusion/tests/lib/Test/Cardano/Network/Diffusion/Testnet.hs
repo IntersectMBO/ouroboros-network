@@ -90,6 +90,8 @@ import Ouroboros.Network.PeerSelection.Governor qualified as Governor
 import Ouroboros.Network.PeerSelection.Governor.Types
 import Ouroboros.Network.PeerSelection.PublicRootPeers qualified as PublicRootPeers
 import Ouroboros.Network.PeerSelection.RootPeersDNS (DNSorIOError (DNSError))
+import Ouroboros.Network.PeerSelection.RootPeersDNS.LocalRootPeers
+           (TraceLocalRootPeers (..))
 import Ouroboros.Network.PeerSelection.State.EstablishedPeers qualified as EstablishedPeers
 import Ouroboros.Network.PeerSelection.State.KnownPeers qualified as KnownPeers
 import Ouroboros.Network.PeerSelection.State.LocalRootPeers qualified as LocalRootPeers
@@ -283,6 +285,8 @@ tests =
                      prop_egress_diffusion_ig_valid_transitions
       , testProperty "shrinking never re-runs the same simulation"
                      prop_egress_shrink
+      , testProperty "local roots are served first"
+                     prop_egress_local_roots_first
       ]
     , testGroup "local root diffusion mode"
         [ testProperty "InitiatorOnly"
@@ -873,10 +877,10 @@ prop_diffusion_mux_counters (MuxCountersInterval interval) ioSimTrace traceNumbe
     -- The bearer sides' counts, matched by position so a kind added to
     -- 'Mux.Failures' fails to compile here rather than go unchecked.
     bearerCounts :: Mux.Failures -> [Word64]
-    bearerCounts (Mux.Failures writeTimeouts writeErrors readTimeouts overruns protocolErrors
-                               readErrors peerClosed otherErrors _miniProtocols) =
-      [ writeTimeouts, writeErrors, readTimeouts, overruns, protocolErrors, readErrors
-      , peerClosed, otherErrors ]
+    bearerCounts (Mux.Failures writeTimeouts gateTimeouts writeErrors readTimeouts overruns
+                               protocolErrors readErrors peerClosed otherErrors _miniProtocols) =
+      [ writeTimeouts, gateTimeouts, writeErrors, readTimeouts, overruns, protocolErrors
+      , readErrors, peerClosed, otherErrors ]
 
     -- The snapshots on either side of each chain-sync initiator start whose
     -- mux and initiator both outlived the later one: the last before the
@@ -6681,23 +6685,95 @@ showBucket size a | a < size
 -- arrives.
 
 -- | Every tx still reaches the nodes it should, with TxSubmission's
--- initiator on the slice.
+-- initiator on the slice: once a tx has reached the receiver, the senders'
+-- slice has granted batches iff the configuration gives the slice a share.
 prop_egress_txSubmission_chainIntegrity :: Egress
                                         -> ArbTxDecisionPolicy
                                         -> ArbTxSubmissionConfig
                                         -> ArbTxOutboundVersion
                                         -> ChainedPeerTxs
                                         -> Property
-prop_egress_txSubmission_chainIntegrity egress argPolicy argConfig argVersion chainedTxs =
+prop_egress_txSubmission_chainIntegrity egress@(Egress egressArgs) argPolicy argConfig argVersion chainedTxs =
   let diffScript = withEgress egress (txChainIntegrityDiffScript argPolicy argConfig argVersion
                                                                  chainedTxs)
-      expected   = txChainIntegrityExpected chainedTxs in
+      expected   = txChainIntegrityExpected chainedTxs
+      trace      = runSimTrace (diffusionSimulationWithCounters 7 noAttenuation diffScript)
+      evs        = [ (t, n, ev)
+                   | WithTime t (WithName n ev)
+                       <- Trace.toList (withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+                                                                (Trace.take long_trace trace)) ]
+      receiver   = TestAddress (IPAddr (read "0.0.0.0") 0)
+      firstAdded = case [ t | (t, n, DiffusionTxSubmissionInbound _
+                                       (TraceTxInboundAddedToMempool (_ : _) _)) <- evs
+                            , n == receiver ] of
+                     t : _ -> Just t
+                     []    -> Nothing
+      -- each sender's last snapshot of its slice: batches granted so far
+      lastSlice  = Map.fromList [ (n, (t, Mux.scSliceBatches c))
+                                | (t, n, DiffusionMuxCountersTrace (Mux.TraceEgressCounters c)) <- evs
+                                , n /= receiver ]
+      sliceOn    = maybe False ((> 0) . eaSlicePct) egressArgs
+      judged     = case firstAdded of
+                     Just t0 | Map.size lastSlice == 2
+                             , all ((> t0) . fst) lastSlice
+                             -> Just (sum (snd <$> Map.elems lastSlice))
+                     _       -> Nothing in
   counterexample (show egress) $
+  counterexample ("senders' last slice snapshots: " ++ show lastSlice) $
+  classify (isJust judged && sliceOn) "slice judged, with a share" $
+  classify (isJust judged && not sliceOn) "slice judged, without a share" $
+  (case judged of
+     Nothing                   -> property True
+     Just batches | sliceOn    -> counterexample "the slice granted nothing" (batches > 0)
+                  | otherwise  -> counterexample "a slice without a share" (batches === 0))
+  .&&.
   checkTxChainIntegrity
     chainedTxs
     expected
-    (runSimTrace (diffusionSimulation noAttenuation diffScript))
+    trace
     long_trace
+
+-- | Scheduled egress ranks a node's local roots first.
+prop_egress_local_roots_first :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_local_roots_first =
+  egressIOSim prop_local_roots_first long_trace
+
+-- | A connection's mux is ranked 0 iff its peer is one of the node's resolved
+-- local roots, and 1 otherwise. The handler reads the roots from the variable
+-- the resolver writes; the resolver traces them a moment after writing, so a
+-- rank is judged by the roots traced last before it or first after it.
+prop_local_roots_first :: SimTrace DiffSimResult -> Int -> Property
+prop_local_roots_first ioSimTrace traceNumber =
+  let events = fmap (\(WithTime t (WithName name b)) -> WithName name (WithTime t b))
+             . withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+             . Trace.take traceNumber
+             $ ioSimTrace
+      ranks  = concatMap nodeRanks (Trace.toList (splitWithNameTrace events))
+      judged = [ r | r@(_, _, _, roots) <- ranks, not (null roots) ]
+  in classify (any (\(_, _, rank, _) -> rank == Mx.Rank 0) judged) "a local root ranked first"
+   . classify (length judged < length ranks) "a rank before any roots were traced"
+   . classify (null ranks) "no scheduled connection"
+   $ conjoin
+       [ counterexample (show (node, addr, rank, roots)) $
+           property (rank `elem` [ rankOf (addr `Set.member` rs) | rs <- roots ])
+       | (node, addr, rank, roots) <- judged ]
+  where
+    rankOf isRoot = if isRoot then Mx.Rank 0 else Mx.Rank 1
+
+    -- one node's ranks, each with the root sets it may be judged by
+    nodeRanks :: [WithName NtNAddr (WithTime DiffusionTestTrace)]
+              -> [(NtNAddr, NtNAddr, Mx.Rank, [Set NtNAddr])]
+    nodeRanks evs =
+      [ (node, addr, rank, [ rs | (_, rs) <- take 1 (reverse earlier) ++ take 1 later ])
+      | (i, WithName node (WithTime _ (DiffusionMuxTrace
+            (Mx.WithBearer ConnectionId { remoteAddress = addr } (Mx.TraceEgressRank rank)))))
+          <- indexed
+      , let (earlier, later) = span ((< i) . fst) groups ]
+      where
+        indexed = zip [0 :: Int ..] evs
+        groups  = [ (i, LocalRootPeers.keysSet (LocalRootPeers.fromGroups gs))
+                  | (i, WithName _ (WithTime _ (DiffusionLocalRootPeerTrace
+                                                  (TraceLocalRootGroups gs)))) <- indexed ]
 
 -- | The governor's state stays valid.
 prop_egress_diffusion_nofail :: AbsBearerInfo -> EgressScript -> Property
