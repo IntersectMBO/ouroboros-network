@@ -92,6 +92,8 @@ import Network.Mux.Counters qualified as Counters
 import Network.Mux.Egress (egressSoftBufferLimit)
 import Network.Mux.Egress qualified as Egress
 import Network.Mux.Egress.Bucket qualified as Bucket
+import Network.Mux.Egress.Counters qualified as Counters
+import Network.Mux.Egress.Floor (floorClass, floorClasses)
 import Network.Mux.Timeout (TimeoutFn)
 import Network.Mux.Types (MiniProtocolInfo (..), MiniProtocolLimits (..))
 import Network.Mux.Types qualified as Mx
@@ -186,12 +188,19 @@ tests =
     , testProperty "atRate: keeps the level"      prop_atRate
     , testProperty "rotatedRank: re-dealt each period" prop_rotatedRank
     , testProperty "queueRank: zero period is none"   prop_queueRank_zeroPeriod
+    , testProperty "queueRank: turns from the threshold" prop_queueRank_turns
     , testProperty "chargeAt: takes without waiting"  prop_chargeAt
     , testProperty "busy time: never falls across snapshots" prop_busy_time_monotone
     , testProperty "schedule matches the replay"  prop_bucket_schedule
+    , testProperty "schedule matches the replay, idle floor attached" prop_bucket_schedule_idle_floor
     , testProperty "cancellation is safe"         prop_bucket_cancel
+    , testProperty "cancellation is safe with a floor" prop_bucket_cancel_floor
     , testProperty "disabled bucket never waits"  prop_bucket_disabled
+    , testProperty "disabled bucket never waits, floor attached" prop_bucket_disabled_floor
     , testProperty "rate change takes effect"     prop_bucket_rate_change
+    , testProperty "every tier is in every snapshot"          prop_every_tier_listed
+    , testProperty "tiers: one number each, one name each, the floor on the credited"
+                   prop_tiers
     ]
   , testGroup "Egress lanes"
     [ testProperty "own requests never wait, the slice gets its share"
@@ -5748,6 +5757,41 @@ instance Arbitrary BucketTake where
 byteEps :: Double -> Double
 byteEps rate = 4 * rate * 1e-12 + 1e-9
 
+-- | Over every place in the queue and every tier: a tier's place maps back to
+-- it, the places past the tiers have none, every place has its own name, a
+-- tier's place is named after it, and the floor serves exactly the credited
+-- tiers -- partners, pool relays, strangers -- in a class each; and the
+-- names, which metric names carry, are the ones dashboards know.
+prop_tiers :: Property
+prop_tiers = once $
+       counterexample "a tier's place is not its own"
+         (conjoin [ Mx.numberTier (Mx.tierNumber t) === Just t | t <- tiers ])
+  .&&. counterexample "a place past the tiers has one"
+         (conjoin [ Mx.numberTier n === Nothing | n <- places, n > Mx.tierNumber maxBound ])
+  .&&. counterexample "two places share a name" (length (nub names) === length names)
+  .&&. counterexample "a tier's place is not named after it"
+         (conjoin [ Mx.numberName (Mx.tierNumber t) === Mx.tierName t | t <- tiers ])
+  .&&. counterexample "the floor serves other than the credited"
+         (conjoin [ counterexample (Mx.numberName n) $
+                      isJust (floorClass n) === (Mx.numberTier n `elem` map Just credited)
+                  | n <- places ])
+  .&&. counterexample "the credited tiers are not the floor's classes in tier order"
+         (map (floorClass . Mx.tierNumber) credited === map Just floorClasses)
+  .&&. counterexample "the unranked do not queue after every tier"
+         (property (Mx.unrankedNumber > Mx.tierNumber maxBound))
+  .&&. counterexample "a place of no tier is not named by its number"
+         (conjoin [ counterexample (show n) (Mx.numberName n === "tier" ++ show n)
+                  | n <- places, isNothing (Mx.numberTier n), n /= Mx.unrankedNumber ])
+    -- the names are in metric names, so dashboards depend on them
+  .&&. counterexample "a metric name changed"
+         (map Mx.numberName [0 .. 4] ++ [Mx.numberName maxBound]
+            === ["localRoot", "partner", "pool", "stranger", "rest", "unranked"])
+  where
+    tiers    = [minBound .. maxBound] :: [Mx.Tier]
+    places   = [minBound .. maxBound] :: [Word8]
+    names    = map Mx.numberName places
+    credited = [Mx.PartnerTier, Mx.PoolTier, Mx.StrangerTier]
+
 -- | The cases that matter for the pure laws: an oversized request is served
 -- on credit, and 'Bucket.tokenLevel' saturates once the bucket is full, so a
 -- law stated over the level alone says little about those grants.
@@ -5946,11 +5990,11 @@ instance Arbitrary RotationCase where
       p      <- choose (0, 10000)
       let inside = choose (0, picosOf (period `addTime` Time 0) - 1)
       offs   <- (,) <$> inside <*> inside
-      return RotationCase { rcRotation = Bucket.Rotation seed period,
+      return RotationCase { rcRotation = Bucket.Rotation seed period maxBound,
                             rcPeriod = p, rcOffsets = offs }
 
-    shrink rc@RotationCase { rcRotation = Bucket.Rotation seed period, rcPeriod, rcOffsets } =
-         [ rc { rcRotation = Bucket.Rotation 0 period } | seed /= 0 ]
+    shrink rc@RotationCase { rcRotation = Bucket.Rotation seed period _, rcPeriod, rcOffsets } =
+         [ rc { rcRotation = Bucket.Rotation 0 period maxBound } | seed /= 0 ]
       ++ [ rc { rcPeriod = 0 } | rcPeriod /= 0 ]
       ++ [ rc { rcOffsets = (0, snd rcOffsets) } | fst rcOffsets /= 0 ]
       ++ [ rc { rcOffsets = (fst rcOffsets, 0) } | snd rcOffsets /= 0 ]
@@ -5985,10 +6029,25 @@ prop_rotatedRank RotationCase { rcRotation = ro, rcPeriod, rcOffsets = (o1, o2) 
 
 -- | A rotation with a period of zero is no rotation: a bearer queues exactly
 -- where it would without one.
+-- | From the threshold up a tier queues as without a rotation, so its order
+-- is the tickets' and backlogged bearers take turns; below it the dealt
+-- place still decides. The tier byte is untouched either way.
+prop_queueRank_turns :: Word64 -> Word64 -> Word8 -> Word8 -> Positive Integer
+                     -> NonNegative Integer -> Property
+prop_queueRank_turns seed bearer tier from (Positive period) (NonNegative ps) =
+    classify (tier >= from) "takes turns" $
+    if tier >= from
+       then with === Bucket.queueRank Nothing bearer (Bucket.Rank tier) t
+       else with === (fromIntegral tier `shiftL` 24 .|. Bucket.rotatedRank ro bearer t)
+  where
+    ro   = Bucket.Rotation seed (picos period) from
+    with = Bucket.queueRank (Just ro) bearer (Bucket.Rank tier) t
+    t    = Time (picos ps)
+
 prop_queueRank_zeroPeriod :: Word64 -> Word64 -> Word8 -> NonNegative Integer
                           -> Property
 prop_queueRank_zeroPeriod seed bearer tier (NonNegative ps) =
-    Bucket.queueRank (Just (Bucket.Rotation seed 0)) bearer (Bucket.Rank tier) t
+    Bucket.queueRank (Just (Bucket.Rotation seed 0 maxBound)) bearer (Bucket.Rank tier) t
       === Bucket.queueRank Nothing bearer (Bucket.Rank tier) t
   where
     t = picos ps `addTime` Time 0
@@ -6020,6 +6079,7 @@ data BucketSched = BucketSched {
     schCapacity :: !Int,           -- ^ bytes
     schRotation :: !(Maybe Bucket.Rotation),
     schSlice    :: !(Maybe Int),   -- ^ the slice's share of the rate, percent
+    schFloor    :: !(Maybe Int),   -- ^ the floor's share of the rate, percent
     schBearers  :: ![BucketBearer]
   }
   deriving Show
@@ -6032,12 +6092,14 @@ instance Arbitrary BucketSched where
       BucketSched rate cap
         <$> frequency [ (1, return Nothing), (2, Just <$> genRotation rate cap) ]
         <*> frequency [ (1, return Nothing), (1, Just <$> choose (5, 50)) ]
+        <*> pure Nothing
         <*> vectorOf n (genBucketBearer rate cap n)
 
-    shrink sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schBearers } =
+    shrink sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor, schBearers } =
          [ sch { schBearers = bs }
          | bs <- shrinkList shrinkBearer schBearers, not (null bs) ]
       ++ [ sch { schSlice = Nothing } | Just _ <- [schSlice] ]
+      ++ [ sch { schFloor = Nothing } | Just _ <- [schFloor] ]
       ++ [ sch { schRotation = Nothing } | Just _ <- [schRotation] ]
       ++ [ sch { schCapacity = 4096 } | schCapacity > 4096 ]
       ++ [ sch { schRate = r } | r <- [1e4, 1e6], r < schRate ]
@@ -6063,7 +6125,7 @@ genRotation :: Double -> Int -> Gen Bucket.Rotation
 genRotation rate cap = do
     seed <- arbitrary
     f    <- choose (0.25, 4 :: Double)
-    return (Bucket.Rotation seed (realToFrac (f * fromIntegral cap / rate)))
+    return (Bucket.Rotation seed (realToFrac (f * fromIntegral cap / rate)) maxBound)
 
 -- | Few ranks, so ties are common.  Asking again at once, and starting in the
 -- opening burst, are both weighted up: those are what make bearers queue.
@@ -6131,8 +6193,9 @@ nextArrival n a t =
                                   , arMore  = more }
 
 labelBucket :: BucketSched -> Property -> Property
-labelBucket BucketSched { schRotation, schSlice, schBearers } =
+labelBucket BucketSched { schRotation, schSlice, schFloor, schBearers } =
       classify (any (not . null . bbMore) schBearers) "reuses a handle"
+    . classify (isJust schFloor)                      "with a floor"
     . classify (any (\b -> any (\(_, _, r) -> r /= bbRank b) (bbMore b)) schBearers)
                "changes rank between takes"
     . classify (isJust schRotation)                   "rotating"
@@ -6146,9 +6209,11 @@ runBucketSched = fst . runBucketSchedStats
 -- | 'runBucketSched', with the budget's and the slice's counters at the end.
 runBucketSchedStats :: BucketSched
                     -> ([((Int, Int), Time)], (Bucket.BucketStats, Maybe Bucket.BucketStats))
-runBucketSchedStats sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schBearers } =
+runBucketSchedStats sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor,
+                                      schBearers } =
     runSimOrThrow $ do
       bucket <- Bucket.newBucket schRate schCapacity schRotation
+      forM_ schFloor $ \pct -> Bucket.attachFloor bucket (fromIntegral pct / 100)
       slice  <- traverse (\pct -> Bucket.newBucket (schRate * fromIntegral pct / 100)
                                                   schCapacity Nothing) schSlice
       -- registered on the budget in schedule order, so bearer @i@ has id @i@,
@@ -6315,7 +6380,7 @@ replayStats sch@BucketSched { schSlice, schBearers } =
   where
     events = replayEvents sch
     unranked :: (Int, Int) -> Word8
-    unranked = const maxBound
+    unranked = const Mx.unrankedNumber
 
     -- the budget's queue as the bucket sees it: a request that joins an empty
     -- queue and is granted at once took the fast path and never queued
@@ -6436,15 +6501,23 @@ prop_bucket_cancel :: BucketSched -> Property
 prop_bucket_cancel sch0 = prop_bucket_cancel' sch0 { schSlice = Nothing }
 
 prop_bucket_cancel' :: BucketSched -> Property
-prop_bucket_cancel' sch@BucketSched { schRate, schCapacity, schRotation, schBearers } =
+prop_bucket_cancel' sch@BucketSched { schRate, schCapacity, schRotation, schFloor, schBearers } =
     labelBucket sch
       $ classify (not (null killed))    "kills someone"
       $ classify (any killsHead killed) "kills the next to be served"
       $ counterexample ("kept " ++ show (length kept))
       -- and once everyone is done, killed or served, no busy period is left
-      -- open: a cancelled waiter must close it as it leaves the queue
-      $ outcome === Just (length kept, False)
+      -- open: a cancelled waiter must close it as it leaves the queue; nor is
+      -- anyone left in the floor's queue
+      $ outcome === Just (length kept, False, 0, True)
   where
+    -- the bucket's full instant is a fold of 'Bucket.chargeAt' over the
+    -- grants made, whoever made them: a cancelled request takes nothing
+    expectedLevel t gs =
+      Bucket.tokenLevel schRate schCapacity
+        (List.foldl' (\full (tg, sz) -> Bucket.chargeAt schRate full tg sz) (Time 0)
+                     (List.sortOn fst gs))
+        t
     n    = length schBearers
     run  = replayRun sch
 
@@ -6484,14 +6557,21 @@ prop_bucket_cancel' sch@BucketSched { schRate, schCapacity, schRotation, schBear
 
     outcome = runSimOrThrow $ do
       bucket <- Bucket.newBucket schRate schCapacity schRotation
+      forM_ schFloor $ \pct -> Bucket.attachFloor bucket (fromIntegral pct / 100)
       hs <- mapM (const (Bucket.registerBearer bucket)) schBearers
+      grantsV <- newTVarIO []
       as <- forM (zip hs plan) $ \(h, (a0, kill)) -> do
         atomically $ Bucket.setRank h (Bucket.Rank (arRank a0))
         let takeAll a = do
               now <- getMonotonicTime
               threadDelay (arAt a `diffTime` now)
-              Bucket.awaitGrant h (arBytes a)
-              t <- getMonotonicTime
+              -- masked so a grant is always recorded; the wait stays
+              -- interruptible, so the cancellation still lands in it
+              t <- mask_ $ do
+                Bucket.awaitGrant h (arBytes a)
+                t <- getMonotonicTime
+                atomically $ modifyTVar grantsV ((t, arBytes a) :)
+                return t
               maybe (return ()) takeAll (nextArrival n a t)
         asy <- async (takeAll a0)
         return (kill, asy)
@@ -6509,11 +6589,189 @@ prop_bucket_cancel' sch@BucketSched { schRate, schCapacity, schRotation, schBear
            Nothing -> return Nothing
            Just rs -> do
              t0 <- getMonotonicTime
-             (st0, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket t0
+             (st0, level, _, _) <- atomically $ Bucket.bucketSnapshot bucket t0
+             gs <- readTVarIO grantsV
              threadDelay 1
              t1 <- getMonotonicTime
              (st1, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket t1
-             return (Just (length rs, Bucket.bsBusyTime st1 /= Bucket.bsBusyTime st0))
+             pending <- atomically $ Bucket.floorPending bucket
+             return (Just ( length rs, Bucket.bsBusyTime st1 /= Bucket.bsBusyTime st0, pending
+                          , level == expectedLevel t0 gs ))
+
+-- | 'prop_bucket_cancel' with a floor attached: the generated ranks 1 to 3
+-- are credited, so cancellations land on bearers waiting in both queues.
+--
+-- And a cancelled floor pick hands the floor on at once: the budget is in
+-- debt behind a waiting local root @h2@, partners @a@ then @b@ wait for the
+-- empty floor; @a@, the pick, is cancelled before the floor has its bytes,
+-- so @b@ is served by the floor when it has them, before @h2@ is served by
+-- the budget. Left asleep, @b@ would wait to become the budget's head.
+prop_bucket_cancel_floor :: BucketSched -> Positive Int -> Positive Int
+                         -> Positive Int -> Positive Int -> Property
+prop_bucket_cancel_floor sch0 (Positive pct) (Positive c0) (Positive m0) (Positive k0) =
+    prop_bucket_cancel' sch0 { schSlice = Nothing, schFloor = Just share }
+    .&&. counterexample ("hand-on: cap " ++ show cap ++ " rate " ++ show rate
+                         ++ " x " ++ show x ++ " (b, h2) " ++ show handOn)
+           (uncurry (<) handOn)
+    .&&. counterexample ("no charge: cap " ++ show cap ++ " rate " ++ show rate
+                         ++ " x " ++ show x ++ " (b, p) " ++ show noCharge)
+           (uncurry (<) noCharge)
+  where
+    share = 5 + pct `mod` 30
+    s     = fromIntegral share / 100 :: Double
+    cap   = 1000 + c0 `mod` 99001                       -- 1,000 to 100,000
+    rate  = fromIntegral (cap * (1 + m0 `mod` 100)) :: Double  -- C/R 10 ms to 1 s
+    x     = max 1 (ceiling (fromIntegral (1 + k0 `mod` 10) * s * fromIntegral cap / 10)) :: Int
+    ready = realToFrac (fromIntegral x / (s * rate)) :: DiffTime
+    d     = 0.000001 :: DiffTime
+    at k  = threadDelay (fromIntegral (k :: Int) * d)
+
+    handOn :: (Time, Time)
+    handOn = runSimOrThrow $ do
+      bucket <- Bucket.newBucket rate cap Nothing
+      Bucket.attachFloor bucket s
+      let bearer r = do
+            hd <- Bucket.registerBearer bucket
+            atomically (Bucket.setRank hd (Bucket.Rank r))
+            return hd
+          timed k hd n = async (at k >> Bucket.awaitGrant hd n >> getMonotonicTime)
+      h  <- bearer 0
+      f  <- bearer 1
+      h2 <- bearer 0
+      a  <- bearer 1
+      b  <- bearer 1
+      Bucket.awaitGrant h cap                -- the budget empty at 0
+      fA  <- timed 1 f cap                   -- the floor empties on f, the budget in debt
+      h2A <- timed 2 h2 cap                  -- the head until 2C/R
+      aA  <- timed 3 a x                     -- the floor's pick
+      bA  <- timed 4 b x
+      _ <- wait fA
+      threadDelay (d + ready / 2)
+      cancel aA
+      tb  <- wait bA
+      th2 <- wait h2A
+      return (tb, th2)
+
+    -- A cancelled request costs its class nothing at the floor: partners @f@
+    -- and pools @g@ take half the floor each, so the classes start level; a
+    -- pool @p@ and partners @a@ then @b@ wait; @a@, the pick on the tie, is
+    -- cancelled, and @b@ is still the pick, served before @p@.
+    noCharge :: (Time, Time)
+    noCharge = runSimOrThrow $ do
+      bucket <- Bucket.newBucket rate cap Nothing
+      Bucket.attachFloor bucket s
+      let bearer r = do
+            hd <- Bucket.registerBearer bucket
+            atomically (Bucket.setRank hd (Bucket.Rank r))
+            return hd
+          timed k hd n = async (at k >> Bucket.awaitGrant hd n >> getMonotonicTime)
+          half = cap `div` 2
+      h  <- bearer 0
+      f  <- bearer 1
+      g  <- bearer 2
+      h2 <- bearer 0
+      p  <- bearer 2
+      a  <- bearer 1
+      b  <- bearer 1
+      Bucket.awaitGrant h cap
+      fA  <- timed 1 f half
+      gA  <- timed 2 g half
+      h2A <- timed 3 h2 cap
+      pA  <- timed 4 p x
+      aA  <- timed 5 a x
+      bA  <- timed 6 b x
+      _ <- wait fA
+      _ <- wait gA
+      threadDelay (d + ready / 2)
+      cancel aA
+      tb <- wait bA
+      tp <- wait pA
+      _  <- wait h2A
+      return (tb, tp)
+
+-- | A disabled budget disables its floor with it: still nothing ever waits.
+-- Disabled at run time, between a quarter and two fill times in, with
+-- bearers queued at the budget and the floor: whatever waits at the drop is
+-- granted at it, and nothing asked after it waits.
+prop_bucket_disabled_floor :: BucketSched -> Positive Int -> Property
+prop_bucket_disabled_floor sch (Positive pct) =
+    checkCoverage $
+    cover 10 (any (\(a, g) -> a < tOff && g >= tOff) grants)
+          "a request waits across the drop" $
+         prop_bucket_disabled sch { schFloor = Just share }
+    .&&. counterexample ("disabled at " ++ show tOff ++ ", (asked, granted): " ++ show grants)
+           (and [ g <= tOff || g == max a tOff | (a, g) <- grants ])
+    .&&. counterexample ("floor grants (asked, granted) before and after the drop: "
+                          ++ show reenabled)
+           (all (uncurry (==)) reenabled)
+  where
+    -- the floor follows the budget to zero, so it comes back full: a credited
+    -- bearer empties the floor behind a short budget, the budget is disabled
+    -- and re-enabled a microsecond later and emptied again, and the same
+    -- request is served by the floor at once
+    reenabled = runSimOrThrow $ do
+      let cap  = schCapacity sch
+          step = threadDelay 1e-6
+          timedGrant h = do
+            asked <- getMonotonicTime
+            _ <- Bucket.awaitGrant h cap
+            t <- getMonotonicTime
+            return (asked, t)
+      bucket <- Bucket.newBucket (schRate sch) cap Nothing
+      Bucket.attachFloor bucket (fromIntegral share / 100)
+      root <- Bucket.registerBearer bucket
+      f    <- Bucket.registerBearer bucket
+      atomically $ Bucket.setRank root (Bucket.Rank 0)
+      atomically $ Bucket.setRank f (Bucket.Rank 2)
+      _ <- Bucket.awaitGrant root cap        -- the budget empty
+      step
+      g1 <- timedGrant f                     -- the floor serves it, and is empty
+      step
+      getMonotonicTime >>= \now -> atomically (Bucket.setBucketRate bucket now 0)
+      step
+      getMonotonicTime >>= \now -> atomically (Bucket.setBucketRate bucket now (schRate sch))
+      _ <- Bucket.awaitGrant root cap        -- the budget, back full, empty again
+      step
+      g2 <- timedGrant f                     -- the floor, back full, serves it
+      return [g1, g2]
+    share = 5 + pct `mod` 30
+    sch'  = sch { schFloor = Just share, schSlice = Nothing }
+    n     = length (schBearers sch)
+    fill  = fromIntegral (schCapacity sch) / schRate sch :: Double
+    tOff  = Time (realToFrac (fill * fromIntegral (1 + pct `mod` 8) / 4))
+    grants = runSimOrThrow $ do
+      bucket <- Bucket.newBucket (schRate sch) (schCapacity sch) (schRotation sch)
+      Bucket.attachFloor bucket (fromIntegral share / 100)
+      hs <- mapM (const (Bucket.registerBearer bucket)) (schBearers sch)
+      _ <- async $ do
+        threadDelay (tOff `diffTime` Time 0)
+        now <- getMonotonicTime
+        atomically (Bucket.setBucketRate bucket now 0)
+      fmap concat $ forConcurrently (zip hs (arrivals sch')) $ \(h, a0) -> do
+        rankVar <- newTVarIO (Bucket.Rank (arRank a0))
+        atomically $ Bucket.setRankSource h (\_ -> readTVar rankVar)
+        let takeAll a = do
+              now <- getMonotonicTime
+              threadDelay (arAt a `diffTime` now)
+              atomically $ writeTVar rankVar (Bucket.Rank (arRank a))
+              asked <- getMonotonicTime
+              Bucket.awaitGrant h (arBytes a)
+              t <- getMonotonicTime
+              ((asked, t) :) <$> maybe (return []) takeAll (nextArrival n a t)
+        takeAll a0
+
+-- | A floor nobody is eligible for adds nothing to the budget's path: with
+-- every rank at 0 or above 3, the schedule still matches the replay exactly.
+-- The replay orders by rank value, so moving ranks 1 to 3 up by three keeps
+-- its prediction and takes every bearer out of the floor's classes.
+prop_bucket_schedule_idle_floor :: BucketSched -> Positive Int -> Property
+prop_bucket_schedule_idle_floor sch (Positive pct) =
+    prop_bucket_schedule sch { schFloor   = Just (5 + pct `mod` 30)
+                             , schBearers = map uncredited (schBearers sch) }
+  where
+    uncredited b = b { bbRank = up (bbRank b)
+                     , bbMore = [ (k, sz, up r) | (k, sz, r) <- bbMore b ] }
+    up r = if r == 0 then 0 else r + 3
 
 -- | The credited queue and the counters' snapshots in commit order, each
 -- with the clock its thread read before its transaction: later commits
@@ -7234,6 +7492,25 @@ headKillClient n chan = do
 --
 -- Egress counters
 --
+
+-- | Every tier is in every snapshot, an idle one at zero, so a gauge that
+-- showed a tier once reads zero when the tier empties: a bearer at one
+-- tier takes a grant, and the snapshot lists them all.
+prop_every_tier_listed :: Property
+prop_every_tier_listed =
+  forAllShrink (elements everyTier) (const []) $ \tier ->
+  forAllShrink (choose (1, 65536)) shrink $ \bytes ->
+    let listed = runSimOrThrow $ do
+          bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
+          h <- Bucket.registerBearer bucket
+          atomically $ Bucket.setRank h (Bucket.Rank tier)
+          Bucket.awaitGrant h bytes
+          now <- getMonotonicTime
+          sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
+          return (map fst (Counters.scTiers sc))
+    in listed === everyTier
+  where
+    everyTier = map Mx.tierNumber [minBound .. maxBound] ++ [Mx.unrankedNumber]
 
 -- | A snapshot loop over a budget that one bearer takes from and the direct
 -- lane charges on credit.
