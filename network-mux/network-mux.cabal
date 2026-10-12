@@ -100,6 +100,7 @@ library
     Network.Mux.DeltaQ.TraceTypes
     Network.Mux.Egress
     Network.Mux.Egress.Bucket
+    Network.Mux.Egress.Burst
     Network.Mux.Egress.Counters
     Network.Mux.Egress.Floor
     Network.Mux.Ingress
@@ -144,6 +145,7 @@ test-suite test
   main-is: Main.hs
   other-modules:
     Test.Mux
+    Test.Mux.Burst
     Test.Mux.Floor
     Test.Mux.FloorBucket
     Test.Mux.IngressMemory
@@ -167,6 +169,7 @@ test-suite test
     io-sim,
     network,
     network-mux,
+    nothunks,
     primitive,
     quickcheck-instances,
     serialise,
