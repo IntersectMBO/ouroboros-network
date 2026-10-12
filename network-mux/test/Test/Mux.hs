@@ -46,6 +46,7 @@ import Foreign.C.Error (eCONNRESET, eNETDOWN, ePIPE, errnoToIOError)
 import Formatting (formatToString, (%), (%+))
 import Formatting qualified as F
 import GHC.IO.Exception (IOException)
+import NoThunks.Class (unsafeNoThunks)
 import System.Random.SplitMix qualified as SM
 import Test.Cardano.Base.QuickCheck qualified as BaseQC
 import Test.QuickCheck hiding ((.&.))
@@ -79,6 +80,7 @@ import System.Process (createPipe)
 #endif
 import System.IOManager
 
+import Test.Mux.FloorBucket ()
 import Test.Mux.ReqResp
 
 import Network.Mux (Mux)
@@ -92,6 +94,7 @@ import Network.Mux.Counters qualified as Counters
 import Network.Mux.Egress (egressSoftBufferLimit)
 import Network.Mux.Egress qualified as Egress
 import Network.Mux.Egress.Bucket qualified as Bucket
+import Network.Mux.Egress.Burst qualified as Burst
 import Network.Mux.Egress.Counters qualified as Counters
 import Network.Mux.Egress.Floor (floorClass, floorClasses)
 import Network.Mux.Timeout (TimeoutFn)
@@ -188,18 +191,23 @@ tests =
     , testProperty "atRate: keeps the level"      prop_atRate
     , testProperty "rotatedRank: re-dealt each period" prop_rotatedRank
     , testProperty "queueRank: zero period is none"   prop_queueRank_zeroPeriod
+    , testProperty "served: each bearer once per tier, within the window" prop_served_window
+    , testProperty "served: the counters drop the stale bearers" prop_served_counters
+    , testProperty "every tier is in every snapshot"          prop_every_tier_listed
+    , testProperty "served: the record prunes itself, bounded" prop_served_bounded
+    , testProperty "served: an unqueued grant asks its tier at the grant" prop_served_fast_tier
     , testProperty "lanes: one lane writes at a time, none after a write that failed" prop_lanes_write_in_turn
     , testProperty "queueRank: turns from the threshold" prop_queueRank_turns
     , testProperty "chargeAt: takes without waiting"  prop_chargeAt
-    , testProperty "busy time: never falls across snapshots" prop_busy_time_monotone
+    , testProperty "busy time: never falls across snapshots, the contended time within it" prop_busy_time_monotone
     , testProperty "schedule matches the replay"  prop_bucket_schedule
+    , testProperty "the counters hold no thunks"  prop_bucket_stats_no_thunks
     , testProperty "schedule matches the replay, idle floor attached" prop_bucket_schedule_idle_floor
     , testProperty "cancellation is safe"         prop_bucket_cancel
     , testProperty "cancellation is safe with a floor" prop_bucket_cancel_floor
     , testProperty "disabled bucket never waits"  prop_bucket_disabled
     , testProperty "disabled bucket never waits, floor attached" prop_bucket_disabled_floor
     , testProperty "rate change takes effect"     prop_bucket_rate_change
-    , testProperty "every tier is in every snapshot"          prop_every_tier_listed
     , testProperty "tiers: one number each, one name each, the floor on the credited"
                    prop_tiers
     ]
@@ -212,6 +220,8 @@ tests =
                    (BaseQC.withNumTests 30 prop_mux_direct_gate)
     , testProperty "counters are snapshotted every interval"
                    prop_egress_counters_loop
+    , testProperty "no burst is traced as ending in the future"
+                   prop_bursts_never_future
     ]
   , testGroup "Generators"
     [ testProperty "genByteString"              prop_arbitrary_genByteString
@@ -6053,6 +6063,244 @@ prop_queueRank_zeroPeriod seed bearer tier (NonNegative ps) =
   where
     t = picos ps `addTime` Time 0
 
+-- | Grants at tiers and bearers, recorded in time order, then counted at
+-- @now@: a tier counts each bearer it granted within the window once,
+-- however often, and none granted only before it.
+prop_served_window :: ServedGrants -> Property
+prop_served_window (ServedGrants window now grants) =
+    classify (any (\(_, _, t) -> now `diffTime` t == window) grants) "a grant on the boundary" $
+    classify (any (\(_, _, t) -> now `diffTime` t > window) grants)  "a grant aged out" $
+    classify (M.size oracle > 1)                                     "several tiers" $
+    classify (any (> 1) (M.elems oracle))                            "several bearers in a tier" $
+      Bucket.servedByTier (Bucket.servedWithin window now recorded) === oracle
+  where
+    recorded = Bucket.bsServed $ List.foldl'
+                 (\st (tier, b, t) -> Bucket.recordServed tier b t st)
+                 Bucket.emptyBucketStats grants
+    oracle = servedOracle window now grants
+
+-- | The served record with nothing else running: replayed exactly against the
+-- model after every grant, never holding a grant two windows old, and
+-- counting at each grant's instant what the oracle counts over the whole
+-- history.
+prop_served_bounded :: ServedHistory -> Property
+prop_served_bounded (ServedHistory grants) =
+    classify (snd (servedModel grants) > Time 0)                 "pruned" $
+    classify (any (== w) gaps)                                   "a gap of exactly the window" $
+    classify (any (\(st, (_, _, t)) -> any (\s -> t `diffTime` s > w) (M.elems (Bucket.bsServed st)))
+                  (zip states grants))                           "a grant kept past one window" $
+      conjoin
+        [ counterexample ("after grant " ++ show i) $
+               (Bucket.bsServed st, Bucket.bsServedPruned st) === servedModel prefix
+          .&&. counterexample "older than two windows"
+                 (all (\s -> t `diffTime` s <= 2 * w) (M.elems (Bucket.bsServed st)))
+          .&&. Bucket.servedByTier (Bucket.servedWithin w t (Bucket.bsServed st))
+                 === servedOracle w t prefix
+        | (i, st, prefix, (_, _, t)) <- zip4 [1 :: Int ..] states (drop 1 (List.inits grants)) grants ]
+  where
+    w      = Bucket.servedWindow
+    states = drop 1 (scanl (\st (tier, b, t) -> Bucket.recordServed tier b t st)
+                           Bucket.emptyBucketStats grants)
+    gaps   = zipWith (\(_, _, a) (_, _, b) -> b `diffTime` a) grants (drop 1 grants)
+    zip4 (a : as) (b : bs) (c : cs) (d : ds) = (a, b, c, d) : zip4 as bs cs ds
+    zip4 _ _ _ _                             = []
+
+-- | The served record and when it was last pruned, after grants in time
+-- order: once a window after the last prune, a grant drops every bearer not
+-- granted within the window.
+servedModel :: [(Word8, Word64, Time)] -> (M.Map (Word8, Word64) Time, Time)
+servedModel = List.foldl' step (M.empty, Time 0)
+  where
+    w = Bucket.servedWindow
+    step (m, pruned) (tier, b, t)
+      | t `diffTime` pruned >= w = (M.insert (tier, b) t (M.filter (\s -> t `diffTime` s <= w) m), t)
+      | otherwise                = (M.insert (tier, b) t m, pruned)
+
+-- | Grants in time order, gaps in whole seconds with exactly the window
+-- weighted up, so prunes land on the boundary and past it.
+newtype ServedHistory = ServedHistory [(Word8, Word64, Time)]
+  deriving Show
+
+instance Arbitrary ServedHistory where
+    arbitrary = do
+      let w = round (realToFrac Bucket.servedWindow :: Double) :: Integer
+      gaps <- listOf1 (frequency [ (3, choose (0, 5)), (2, choose (6, w - 1))
+                                 , (2, pure w), (1, choose (w + 1, 3 * w)) ])
+      let times = map (Time . fromIntegral) (scanl1 (+) gaps)
+      ServedHistory <$> mapM (\t -> (,,) <$> elements [0, 1, 2, 3, 4, 255]
+                                         <*> (fromIntegral <$> choose (0, 5 :: Int))
+                                         <*> pure t) times
+    shrink (ServedHistory grants) =
+      [ ServedHistory gs | gs <- shrinkList (const []) grants, not (null gs) ]
+
+-- | Per tier, the bearers with a grant within @window@ of @now@.
+servedOracle :: DiffTime -> Time -> [(Word8, Word64, Time)] -> M.Map Word8 Int
+servedOracle window now grants =
+    M.fromListWith (+)
+      [ (tier, 1)
+      | (tier, b) <- Set.toList (Set.fromList [ (tier, b) | (tier, b, _) <- grants ])
+      , any (\(tier', b', t) -> tier' == tier && b' == b && now `diffTime` t <= window)
+            grants ]
+
+-- | The same grants through a real bucket, every one on the fast path, and
+-- the counters' snapshot at @now@: its served count per tier is the oracle's
+-- over 'Bucket.servedWindow'. The times are stretched so that the window
+-- splits them.
+prop_served_counters :: ServedGrants -> Property
+prop_served_counters (ServedGrants _ now0 grants0) =
+    classify (any (\(_, _, t) -> now `diffTime` t == Bucket.servedWindow) grants) "a grant on the boundary" $
+    classify (any (\(_, _, t) -> now `diffTime` t > Bucket.servedWindow) grants)  "a grant aged out" $
+      counted === M.toList (servedOracle Bucket.servedWindow now grants)
+  where
+    stretch (Time d) = Time (4 * d)
+    now    = stretch now0
+    grants = [ (tier, b, stretch t) | (tier, b, t) <- grants0 ]
+    counted = runSimOrThrow $ do
+      bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
+      hs <- mapM (const (Bucket.registerBearer bucket)) [0 .. 5 :: Int]
+      forM_ grants $ \(tier, b, t) -> do
+        t0 <- getMonotonicTime
+        threadDelay (t `diffTime` t0)
+        let h = hs !! fromIntegral b
+        atomically $ Bucket.setRank h (Bucket.Rank tier)
+        Bucket.awaitGrant h 1
+      t0 <- getMonotonicTime
+      threadDelay (now `diffTime` t0)
+      sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
+      return [ (tier, Counters.tcServed c) | (tier, c) <- Counters.scTiers sc
+                                           , Counters.tcServed c > 0 ]
+
+-- | Every tier is in every snapshot, an idle one at zero, so a gauge that
+-- showed a tier once reads zero when the tier empties: a bearer at one
+-- tier takes a grant, and the snapshot lists them all.
+prop_every_tier_listed :: Property
+prop_every_tier_listed =
+  forAllShrink (elements everyTier) (const []) $ \tier ->
+  forAllShrink (choose (1, 65536)) shrink $ \bytes ->
+    let listed = runSimOrThrow $ do
+          bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
+          h <- Bucket.registerBearer bucket
+          atomically $ Bucket.setRank h (Bucket.Rank tier)
+          Bucket.awaitGrant h bytes
+          now <- getMonotonicTime
+          sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
+          return (map fst (Counters.scTiers sc))
+    in listed === everyTier
+  where
+    everyTier = map Mx.tierNumber [minBound .. maxBound] ++ [Mx.unrankedNumber]
+
+-- | Grants that never queue record the tier their bearer's rule gives at
+-- the grant, asked every time. A rule over a variable per bearer, changed
+-- and reinstalled between requests, is replayed exactly: the record, and
+-- the rules asked once per request.
+prop_served_fast_tier :: FastTiers -> Property
+prop_served_fast_tier (FastTiers n events) =
+    checkCoverage $
+    cover 50 (any changes events)                 "a rule's answer changed" $
+    cover 50 (any reinstalls events)              "a rule installed again" $
+    cover 50 (elem 0 requested)                   "a request at the local roots" $
+    cover 30 (any (\r -> r >= 1 && r <= 3) requested) "a request at a credited tier" $
+    cover 15 (elem 4 requested)                   "a request at rest" $
+    cover 15 (elem Mx.unrankedNumber requested)   "a request unranked" $
+      observed === (served, asks)
+  where
+    (served, asks) = fastTierOracle events
+    requested = [ M.findWithDefault 0 b m
+                | (m, (_, FastRequest b)) <- zip (scanl setTier M.empty events) events ]
+    setTier m (_, FastSetTier b r) = M.insert b r m
+    setTier m _                    = m
+    reinstalls (_, FastReinstall _) = True
+    reinstalls _                    = False
+    changes (_, FastSetTier _ _) = True
+    changes _                    = False
+    observed = runSimOrThrow $ do
+      bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
+      asked  <- newTVarIO (0 :: Int)
+      let rule v = \_ -> modifyTVar asked (+ 1) >> readTVar v
+      hvs <- forM [1 .. n] $ \_ -> do
+        h <- Bucket.registerBearer bucket
+        v <- newTVarIO (Bucket.Rank 0)
+        atomically $ Bucket.setRankSource h (rule v)
+        return (h, v)
+      forM_ events $ \(t, e) -> do
+        t0 <- getMonotonicTime
+        threadDelay (t `diffTime` t0)
+        case e of
+             FastRequest b    -> void $ Bucket.awaitGrant (fst (hvs !! b)) 1
+             FastSetTier b r  -> atomically $ writeTVar (snd (hvs !! b)) (Bucket.Rank r)
+             FastReinstall b  -> let (h, v) = hvs !! b
+                                 in atomically $ Bucket.setRankSource h (rule v)
+      now <- getMonotonicTime
+      (st, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket now
+      (,) (Bucket.bsServed st) <$> readTVarIO asked
+
+-- | The record and the number of asks: every request asks, and records the
+-- tier the rule gives then.
+fastTierOracle :: [(Time, FastEvent)] -> (M.Map (Word8, Word64) Time, Int)
+fastTierOracle = go M.empty [] 0
+  where
+    go _ served asks [] = (fst (servedModel (reverse served)), asks)
+    go tiers served asks ((t, e) : rest) = case e of
+      FastSetTier b r -> go (M.insert b r tiers) served asks rest
+      FastReinstall _ -> go tiers served asks rest
+      FastRequest b   -> go tiers ((M.findWithDefault 0 b tiers, fromIntegral b, t) : served)
+                            (asks + 1) rest
+
+data FastEvent = FastRequest Int        -- ^ the bearer asks for one byte
+               | FastSetTier Int Word8  -- ^ the bearer's rule gives this tier from now
+               | FastReinstall Int      -- ^ the bearer's rule is installed again
+  deriving (Eq, Show)
+
+-- | Bearers, and their events in time order on a one-second grid, with gaps
+-- of exactly a refresh weighted up.
+data FastTiers = FastTiers Int [(Time, FastEvent)]
+  deriving Show
+
+instance Arbitrary FastTiers where
+    arbitrary = do
+      n   <- choose (1, 3)
+      len <- choose (1, 30)
+      let refresh = round (realToFrac Bucket.tierRefresh :: Double) :: Integer
+          steps :: Int -> Time -> Gen [(Time, FastEvent)]
+          steps 0 _ = return []
+          steps k t = do
+            gap <- frequency [ (3, return 0), (4, choose (1, refresh - 1))
+                             , (3, return refresh), (1, choose (refresh + 1, 2 * refresh)) ]
+            e   <- frequency [ (3, FastRequest <$> choose (0, n - 1))
+                             , (1, FastSetTier <$> choose (0, n - 1)
+                                               <*> elements [0, 1, 2, 3, 4, Mx.unrankedNumber])
+                             , (1, FastReinstall <$> choose (0, n - 1)) ]
+            let t' = fromIntegral gap `addTime` t
+            ((t', e) :) <$> steps (k - 1) t'
+      FastTiers n <$> steps len (Time 0)
+
+    shrink (FastTiers n events) =
+         [ FastTiers n es | es <- shrinkList (const []) events, not (null es) ]
+      ++ [ FastTiers n (take i events ++ [(t, FastSetTier b 0)] ++ drop (i + 1) events)
+         | (i, (t, FastSetTier b r)) <- zip [0 ..] events, r /= 0 ]
+
+-- | A window, the instant of the count, and grants in time order before it,
+-- on a coarse grid so that some land exactly on the window's edge.
+data ServedGrants = ServedGrants DiffTime Time [(Word8, Word64, Time)]
+  deriving Show
+
+instance Arbitrary ServedGrants where
+    arbitrary = do
+      window <- (fromIntegral :: Int -> DiffTime) <$> choose (0, 30)
+      steps  <- listOf (choose (0, 3 :: Int))
+      let times = map (\s -> Time (fromIntegral s)) (scanl1 (+) steps)
+      grants <- mapM (\t -> (,,) <$> elements [0, 1, 2, 3, 4, 255]
+                                  <*> (fromIntegral <$> choose (0, 5 :: Int))
+                                  <*> pure t) times
+      extra  <- choose (0, 10 :: Int)
+      let lastT = maybe (Time 0) (\(_, _, t) -> t) (lastMaybe grants)
+      return (ServedGrants window (fromIntegral extra `addTime` lastT) grants)
+      where
+        lastMaybe xs = if null xs then Nothing else Just (last xs)
+    shrink (ServedGrants window now grants) =
+      [ ServedGrants window now gs | gs <- shrinkList (const []) grants ]
+      ++ [ ServedGrants w now grants | w <- [0, window / 2], w < window ]
+
 --
 -- Queue
 --
@@ -6210,7 +6458,17 @@ runBucketSched = fst . runBucketSchedStats
 -- | 'runBucketSched', with the budget's and the slice's counters at the end.
 runBucketSchedStats :: BucketSched
                     -> ([((Int, Int), Time)], (Bucket.BucketStats, Maybe Bucket.BucketStats))
-runBucketSchedStats sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor,
+runBucketSchedStats sch = (gs, stats)
+  where
+    (gs, (stats, _)) = runBucketSchedDrain False sch
+
+-- | 'runBucketSchedStats', and if @drain@, the bursts the budget's detector
+-- holds at the end, the one in progress closed as it stands.
+runBucketSchedDrain :: Bool -> BucketSched
+                    -> ( [((Int, Int), Time)]
+                       , ((Bucket.BucketStats, Maybe Bucket.BucketStats), [Bucket.Burst]) )
+runBucketSchedDrain drain
+                    sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor,
                                       schBearers } =
     runSimOrThrow $ do
       bucket <- Bucket.newBucket schRate schCapacity schRotation
@@ -6246,7 +6504,8 @@ runBucketSchedStats sch@BucketSched { schRate, schCapacity, schRotation, schSlic
       stats <- atomically $ do
         (b, _, _, _) <- Bucket.bucketSnapshot bucket now
         s' <- traverse (\sl -> (\(st, _, _, _) -> st) <$> Bucket.bucketSnapshot sl now) slice
-        return (b, s')
+        bursts <- if drain then Bucket.drainBurstsAt bucket now else return []
+        return ((b, s'), bursts)
       return (concat grants, stats)
   where
     n = length schBearers
@@ -6372,12 +6631,13 @@ replayRun sch = [ g | RGrant _ g <- replayEvents sch ]
 -- | The counters each bucket should hold after the replay's grants.
 replayStats :: BucketSched -> (Bucket.BucketStats, Maybe Bucket.BucketStats)
 replayStats sch@BucketSched { schSlice, schBearers } =
-    ( withBursts budgetQueue (stats rankOf (queuedIn budgetQueue) [ g | RGrant FromBudget g <- events ] [])
+    ( withBursts rankOf budgetQueue (stats rankOf (queuedIn budgetQueue) [ g | RGrant FromBudget g <- events ] [])
     -- the slice's handles are unranked: every grant there is at the unranked
-    -- tier
-    , withBursts sliceQueue (stats unranked (queuedIn sliceQueue)
-                                   [ g | RGrant pay g <- events, pay /= FromBudget ]
-                                   [ g | RGrant Borrowed g <- events ]) <$ schSlice )
+    -- tier, and no busy period, which only credited ranks open
+    , withBursts unranked sliceQueue
+        (stats unranked (queuedIn sliceQueue)
+                        [ g | RGrant pay g <- events, pay /= FromBudget ]
+                        [ g | RGrant Borrowed g <- events ]) <$ schSlice )
   where
     events = replayEvents sch
     unranked :: (Int, Int) -> Word8
@@ -6393,9 +6653,15 @@ replayStats sch@BucketSched { schSlice, schBearers } =
     dropFastPath (e : rest) = e : dropFastPath rest
     dropFastPath []         = []
 
-    -- busy periods from the queue's lengths, in the order they changed
-    withBursts q st = go 0 Nothing Nothing 0 st [ (t, n) | (t, n, _, _) <- q ]
+    -- busy periods from the credited queue's lengths, in the order they
+    -- changed: a bearer at rest rank or beyond joins and leaves unseen
+    withBursts rk q st = go 0 Nothing Nothing 0 st (creditedLengths 0 q)
       where
+        creditedLengths _ [] = []
+        creditedLengths c ((t, _, k, joined) : rest)
+          | rk k < 4     = let c' = if joined then c + 1 else c - 1
+                           in (t, c') : creditedLengths c' rest
+          | otherwise    = creditedLengths c rest
         go _ _ _ _ acc [] = acc
         go n0 since cSince peak acc ((t, n1) : rest) =
           let started = n0 == 0 && n1 >= 1
@@ -6452,8 +6718,19 @@ replayStats sch@BucketSched { schSlice, schBearers } =
            Bucket.bsBurstsWider   = map (const 0) Bucket.burstWidths,
            Bucket.bsTiers         = M.fromListWith (<>)
                                       [ (rk k, Bucket.TierGrants (fromIntegral (bytesOf k)) 1)
-                                      | (k, _) <- gs, k `Set.member` queued ]
+                                      | (k, _) <- gs, k `Set.member` queued ],
+           Bucket.bsServed        = served,
+           Bucket.bsServedPruned  = pruned,
+           Bucket.bsBurstsDropped = 0
          }
+      where
+        (served, pruned) = servedModel (List.sortOn (\(_, _, t) -> t)
+                             [ (tier, fromIntegral (fst k), granted)
+                             | (k, tier, granted) <- servedTiers rk queued gs ])
+
+    -- the tier each grant records: its rank, asked as it joined the queue
+    -- or, on the fast path, at the grant
+    servedTiers rk _queued gs = [ (k, rk k, granted) | (k, (_, granted)) <- gs ]
 
 replaySched :: BucketSched -> [((Int, Int), Time)]
 replaySched = map (\(k, (_, granted)) -> (k, granted)) . replayRun
@@ -6466,6 +6743,42 @@ instantGrants sch@BucketSched { schBearers } = concatMap chain (arrivals sch)
     n = length schBearers
     chain a = ((arBearer a, arTake a), arAt a)
             : maybe [] chain (nextArrival n a (arAt a))
+
+-- | Whatever the schedule, the counters the budget and the slice keep hold no
+-- thunks: one left behind per grant would grow with every batch sent. Nor do
+-- the burst records the budget's detector keeps until the sweep.
+prop_bucket_stats_no_thunks :: BucketSched -> Property
+prop_bucket_stats_no_thunks sch =
+    checkCoverage $
+    labelBucket sch $
+    case runBucketSchedDrain True sch of
+      (gs, ((!budget, slice_m), !bursts)) ->
+        -- the detector as the run's grants leave it, before any drain closes
+        -- the burst in progress: checked before anything else forces it
+        let !open        = List.foldl' replayGrant Burst.emptyDetector (List.sortOn snd gs)
+            !openThunks  = unsafeNoThunks open
+            leftOpen     = length (fst (Burst.takeBursts (Burst.closeOpen open)))
+                         > length (fst (Burst.takeBursts open))
+        in
+        cover 50 (not (null bursts)) "bursts drained" $
+        cover 30 (isJust slice_m)    "slice checked" $
+        cover 30 leftOpen            "a burst left open" $
+             noThunksIn "budget" budget
+        .&&. noThunksIn "bursts" bursts
+        .&&. counterexample ("open detector: " ++ show openThunks) (isNothing openThunks)
+        .&&. case slice_m of
+               Just !slice -> noThunksIn "slice" slice
+               Nothing     -> property True
+  where
+    takes = M.fromList
+      [ ((i, k), rs)
+      | (i, b) <- zip [0 :: Int ..] (schBearers sch)
+      , (k, rs) <- zip [0 :: Int ..] ((bbRank b, bbFirst b) : [ (r, sz) | (_, sz, r) <- bbMore b ]) ]
+    replayGrant d ((i, k), t) = case M.lookup (i, k) takes of
+      Just (r, sz) -> Burst.burstGrant Burst.burstGap t r (fromIntegral i) sz 0 0 d
+      Nothing      -> d
+    noThunksIn what st = counterexample (what ++ ": " ++ show (unsafeNoThunks st))
+                                        (isNothing (unsafeNoThunks st))
 
 -- | Every grant happens exactly when the replay says.
 prop_bucket_schedule :: BucketSched -> Property
@@ -6820,10 +7133,12 @@ instance Arbitrary BusyTrace where
   shrink (BusyTrace ops) =
     [ BusyTrace ops' | ops' <- shrinkList (const []) ops, busyWellFormed ops' ]
 
--- | What the counters publish never falls: a period closed by a step whose
--- clock trails a snapshot that counted it further ends at the snapshot's
--- instant. Over the pure core, the busy and contended times of the
--- snapshots, in order, are non-decreasing.
+-- | What the counters publish never falls, and the contended time lies
+-- within the busy time: a step whose clock trails a step or a snapshot
+-- before it is made at that one's instant, so a period neither starts nor
+-- closes before what was counted already. Over the pure core, the busy and
+-- contended times of the snapshots, in order, are non-decreasing, and the
+-- contended time is never the longer.
 prop_busy_time_monotone :: BusyTrace -> Property
 prop_busy_time_monotone (BusyTrace ops) =
     checkCoverage $
@@ -6836,25 +7151,27 @@ prop_busy_time_monotone (BusyTrace ops) =
     counterexample (show snaps) $
          counterexample "busy fell" (nonDecreasing (map fst snaps))
     .&&. counterexample "contended fell" (nonDecreasing (map snd snaps))
+    .&&. counterexample "contended beyond busy" (all (\(b, c) -> c <= b) snaps)
     .&&. counterexample "busy" (map fst snaps === [ v | (v, _, _) <- model 1 ])
     .&&. counterexample "contended" (map snd snaps === [ v | (v, _, _) <- model 2 ])
     .&&. counterexample "bursts over" (overs === fst (lengths ops))
   where
     -- the histogram counts each closed period at the length busy time
-    -- counted it: to its close or the latest snapshot clock, if later
+    -- counted it: every step at its clock or the latest clock before it,
+    -- if later
     lengths :: [BusyOp] -> ([[Word64]], [Bool])
     lengths = walkL (0 :: Int) Nothing (Time 0) []
       where
         walkL _ _ _ _ [] = ([], [])
         walkL q open seen ls (BusyJoin t : rest) =
-          walkL (q + 1) (if q == 0 then Just t else open) seen ls rest
+          walkL (q + 1) (if q == 0 then Just (max t seen) else open) (max t seen) ls rest
         walkL q open seen ls (BusyLeave t : rest)
           | q == 1, Just s <- open
-          = let len = max 0 (max t seen `diffTime` s)
+          = let len = max t seen `diffTime` s
                 raw = max 0 (t `diffTime` s)
-                (hs, ms) = walkL 0 Nothing seen (len : ls) rest
+                (hs, ms) = walkL 0 Nothing (max t seen) (len : ls) rest
             in (hs, or [ len > b && not (raw > b) | b <- Bucket.burstBounds ] : ms)
-          | otherwise = walkL (q - 1) open seen ls rest
+          | otherwise = walkL (q - 1) open (max t seen) ls rest
         walkL q open seen ls (BusySnap t : rest) =
           let (hs, ms) = walkL q open (max t seen) ls rest
           in ([ fromIntegral (length (filter (> b) ls)) | b <- Bucket.burstBounds ] : hs, ms)
@@ -6866,21 +7183,21 @@ prop_busy_time_monotone (BusyTrace ops) =
       let (bu', st') = Bucket.countedTo t (bu, st)
       in Bucket.bsBurstsOver st' : goO q (bu', st) rest
     -- the oracle, per snapshot: the periods with @k@ or more queued, each
-    -- from its opening clock to its closing clock or, if later, the latest
-    -- snapshot clock before the close; an open one to the latest snapshot
-    -- clock. With whether a period was open, and whether a close before it
-    -- was moved to a snapshot's instant.
+    -- from its opening to its closing, either at its own clock or, if
+    -- later, the latest clock of a step or snapshot before it; an open one
+    -- to the latest clock. With whether a period was open, and whether a
+    -- close before it was moved to an earlier step's or snapshot's instant.
     model :: Int -> [(DiffTime, Bool, Bool)]
     model k = walk (0 :: Int) Nothing (Time 0) 0 False ops
       where
         walk _ _ _ _ _ [] = []
         walk q open seen closed cl (BusyJoin t : rest) =
-          walk (q + 1) (if q + 1 == k then Just t else open) seen closed cl rest
+          walk (q + 1) (if q + 1 == k then Just (max t seen) else open) (max t seen) closed cl rest
         walk q open seen closed cl (BusyLeave t : rest)
           | q == k, Just s <- open
-          = walk (q - 1) Nothing seen (closed + max 0 (max t seen `diffTime` s))
+          = walk (q - 1) Nothing (max t seen) (closed + (max t seen `diffTime` s))
                  (cl || t < seen) rest
-          | otherwise = walk (q - 1) open seen closed cl rest
+          | otherwise = walk (q - 1) open (max t seen) closed cl rest
         walk q open seen closed cl (BusySnap t : rest) =
           let seen' = max t seen
           in ( closed + maybe 0 (\s -> max 0 (seen' `diffTime` s)) open
@@ -7583,24 +7900,71 @@ headKillClient n chan = do
 -- Egress counters
 --
 
--- | Every tier is in every snapshot, an idle one at zero, so a gauge that
--- showed a tier once reads zero when the tier empties: a bearer at one
--- tier takes a grant, and the snapshot lists them all.
-prop_every_tier_listed :: Property
-prop_every_tier_listed =
-  forAllShrink (elements everyTier) (const []) $ \tier ->
-  forAllShrink (choose (1, 65536)) shrink $ \bytes ->
-    let listed = runSimOrThrow $ do
-          bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
-          h <- Bucket.registerBearer bucket
-          atomically $ Bucket.setRank h (Bucket.Rank tier)
-          Bucket.awaitGrant h bytes
-          now <- getMonotonicTime
-          sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
-          return (map fst (Counters.scTiers sc))
-    in listed === everyTier
+-- | No burst is traced as ending in the future, however long the tracer
+-- blocks on a snapshot: the tracer sleeps on every snapshot, and a credited
+-- bearer's burst opens and, a gap later, closes while it sleeps; it belongs
+-- to the next snapshot and is aged from after it was taken.
+data BlockingTracer = BlockingTracer {
+    btInterval :: !Integer,   -- ^ seconds
+    btSleep    :: !Integer,   -- ^ the tracer's sleep per snapshot, ms, under an interval
+    btAt       :: !Integer,   -- ^ the first grant, ms into the sleep
+    btRate     :: !Double     -- ^ bytes/s
+  }
+  deriving Show
+
+instance Arbitrary BlockingTracer where
+  arbitrary = do
+    interval <- choose (2, 10)
+    sleep    <- choose (500, 1000 * (interval - 1))
+    at       <- choose (1, sleep `div` 2)
+    rate     <- (* 1e5) <$> choose (1, 10)
+    return (BlockingTracer interval sleep at rate)
+  shrink BlockingTracer { btInterval, btSleep, btAt, btRate } =
+       [ BlockingTracer i btSleep btAt btRate | i <- shrink btInterval, i >= 2, btSleep <= 1000 * (i - 1) ]
+    ++ [ BlockingTracer btInterval s btAt btRate | s <- shrink btSleep, s >= 500, btAt <= s `div` 2 ]
+    ++ [ BlockingTracer btInterval btSleep a btRate | a <- shrink btAt, a >= 1 ]
+
+prop_bursts_never_future :: BlockingTracer -> Property
+prop_bursts_never_future bt@BlockingTracer { btInterval, btSleep, btAt, btRate } =
+    counterexample (show (bt, ages))
+  $      counterexample "no burst traced" (not (null ages))
+    .&&. conjoin [ counterexample (show age) (age >= 0) | age <- ages ]
+         -- both bursts close during the first snapshot's sleep, so the
+         -- second snapshot carries them, aged from after its own sleep
+    .&&. counterexample "ages" (ages === [carried - firstEnd, carried - second])
   where
-    everyTier = map Mx.tierNumber [minBound .. maxBound] ++ [Mx.unrankedNumber]
+    first    = interval + ms btAt                     -- the first grant
+    apart    = gap / 2                                -- under the gap: extends the first burst
+    firstEnd = first + apart                          -- the first burst's last grant
+    second   = firstEnd + gap + 0.001                 -- the second burst's only grant
+    carried  = 2 * interval + 2 * ms btSleep          -- the second snapshot, after its sleep
+    interval = fromIntegral btInterval :: DiffTime
+    ms n     = fromIntegral n / 1000 :: DiffTime
+    cap      = 16384
+    gap      = Burst.gapFor btRate cap
+    ages :: [DiffTime]
+    ages = runSimOrThrow $ do
+      budget <- Bucket.newBucket btRate cap Nothing
+      h      <- Bucket.registerBearer budget
+      atomically $ Bucket.setRank h (Bucket.Rank 1)
+      seen   <- newTVarIO []
+      remote <- Counters.newCounters
+      let tracer = mkTracer $ \ev -> case ev of
+            Mx.TraceEgressCounters _  -> threadDelay (ms btSleep)
+            Mx.TraceEgressBurst age _ -> atomically $ modifyTVar seen (age :)
+            _                         -> return ()
+      _ <- async (Counters.countersLoop (Just remote) Nothing (Just (budget, Nothing)) interval tracer)
+      _ <- async $ do
+             -- into the first snapshot's sleep: a burst of two grants, so
+             -- its start and end differ, closed by the next grant a gap later
+             threadDelay (interval + ms btAt)
+             Bucket.awaitGrant h Burst.burstGrantFloor
+             threadDelay apart
+             Bucket.awaitGrant h Burst.burstGrantFloor
+             threadDelay (gap + 0.001)
+             Bucket.awaitGrant h Burst.burstGrantFloor
+      threadDelay (4 * interval)
+      reverse <$> readTVarIO seen
 
 -- | A snapshot loop over a budget that one bearer takes from and the direct
 -- lane charges on credit.
