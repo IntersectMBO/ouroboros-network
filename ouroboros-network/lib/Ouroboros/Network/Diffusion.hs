@@ -106,9 +106,7 @@ mkEgressPolicy rng es@EgressScheduling { esBudget, esCapacity, esSlicePercent, e
                                          esRotationPeriod, esLaneOf } = do
   when (not (egressSharesFit es)) $
     throwIO (EgressSharesOverBudget esSlicePercent esFloorPercent)
-  let rotation = Mx.Rotation { Mx.roSeed      = fst (genWord64 rng)
-                             , Mx.roPeriod    = esRotationPeriod
-                             , Mx.roTurnsFrom = restTier }
+  let rotation = egressRotation (fst (genWord64 rng)) esRotationPeriod
   budget <- Mx.newBucket esBudget esCapacity (Just rotation)
   when (esFloorPercent > 0) $
     Mx.attachFloor budget (fromIntegral esFloorPercent / 100)
@@ -505,10 +503,10 @@ runM Interfaces
 
       localRootsVar <- newTVarIO mempty
 
-      -- a peer's standing, read at every query of the rule: a local root,
-      -- a partner of long standing, a duplex peer hot both ways for
-      -- 'esTenureThreshold', or one of the rest, whom the credit buckets
-      -- then class
+      -- a peer's standing, read at every query of the rule: a local root; a
+      -- partner, a duplex peer hot both ways for 'esTenureThreshold', served
+      -- as one while its own bucket has credit; or one of the rest, whom the
+      -- credit buckets then class
       let standingOf :: DiffTime -> ntnAddr -> DataFlow -> STM m Bool -> Time -> STM m Standing
           standingOf tenureThreshold addr dataFlow remoteHot now = do
             -- the governor's view of the groups: a group with a zero
