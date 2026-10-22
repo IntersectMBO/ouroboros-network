@@ -310,7 +310,7 @@ expectedKeys = poolKeys . map snd . Map.elems . expectedBig
 -- a different one per bucket, so a pool seen with another pool's bucket
 -- reads another credit.
 mark :: Int -> Charged
-mark i = Charged (-(1 + i))
+mark i = Charged (-(1 + toInteger i))
 
 -- | Every bucket's credit after each phase, with its key: the mark the
 -- harness left in the phase before on the bucket of the pool with the same
@@ -352,7 +352,7 @@ newHarness slow pollEvery retryAfter = do
     throwVar   <- newTVarIO Set.empty
     timeouts   <- initScript' (singletonScript (DNSTimeout 10))
     delays     <- initScript' (singletonScript (DNSLookupDelay 0.01))
-    allowances <- newPoolAllowances testAllowance (const (Fresh 0)) (Fresh 0)
+    allowances <- newPoolAllowances (return testAllowance) (return (Fresh 0)) 0
     inFlight   <- newTVarIO (0 :: Int, 0 :: Int)      -- now, and the most ever
     let apply Phase { phPools, phDns, phSrv, phTransient, phSrvTransient } = atomically $ do
           writeTVar ledgerVar (maybe [] toLedger phPools)

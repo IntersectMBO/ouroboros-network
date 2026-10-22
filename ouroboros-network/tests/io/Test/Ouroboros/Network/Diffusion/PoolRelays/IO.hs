@@ -71,7 +71,7 @@ prop_failed_poll_released Down { dPools, dProbe, dAfter, dLearnt } =
   ioProperty $ do
     polls      <- newTVarIO (0 :: Int)
     probeVar   <- newTVarIO Nothing
-    allowances <- newPoolAllowances (Allowance 1000) (const (Fresh 0)) (Fresh 0)
+    allowances <- newPoolAllowances (return (Allowance 1000)) (return (Fresh 0)) 0
     w <- arm probeVar
     let -- the probed poll's probe, taken once
         takeProbe n
