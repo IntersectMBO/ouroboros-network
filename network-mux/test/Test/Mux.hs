@@ -5082,10 +5082,11 @@ slotKeys :: [((Word16, Bool), Word64)] -> [((Word16, Bool), Word64)]
 slotKeys sent recv =
     nub (countersKey (0, True) : M.keys (countersMap sent `M.union` countersMap recv))
 
--- | Set a mux's slots to these counts, as its muxer would have.
+-- | Set a mux's slots to these counts, as its muxers would have.
 fillSlots :: MonadSTM m => Counters.ByteSlots m -> Mx.ByteCounts -> STM m ()
 fillSlots slots counts =
-    forM_ (M.toList counts) $ \(k, b) -> forM_ (M.lookup k slots) $ \slot -> writeTVar slot b
+    forM_ (M.toList counts) $ \(k, b) ->
+      forM_ (M.lookup k slots) $ \slot -> modifyTVar slot (\es -> es { Mx.esSent = b })
 
 -- | Ingress queues under these keys, nothing read.
 newQueues :: MonadSTM m
@@ -5107,8 +5108,9 @@ fillQueues queues counts =
 countersStep :: (MonadSTM m, MonadMask m) => Mx.Counters m -> CountersOp -> m ()
 countersStep counters op = case op of
   RetireMux sent recv -> do
+    slots  <- atomically $ Counters.newByteSlots (slotKeys sent recv)
     queues <- newQueues (slotKeys sent recv)
-    Counters.withByteCells (Just counters) queues $ \slots ->
+    Counters.withByteCells (Just counters) slots queues $
       atomically $ do
         fillSlots slots (countersMap sent)
         fillQueues queues (countersMap recv)
@@ -5193,9 +5195,12 @@ data LiveMux m = LiveMux (Async m ()) (StrictTVar m Bool) (Counters.ByteSlots m)
 -- it reads is the exact total before the step or after it, so a mux that
 -- ends in between is counted once, never twice and never not at all; and it
 -- runs one transaction for the totals and one per counter of each live mux,
--- a slot or a queue.
+-- a slot or a queue. And a mux's end is one step to any reader: with the
+-- live muxes told to end one after another, the totals never change.
 prop_mux_counters_snapshot_split :: [SplitOp] -> SplitStep -> Property
 prop_mux_counters_snapshot_split ops (SplitStep k step) =
+    checkCoverage $
+    cover 40 (or [ not (null s && null r) | Live s r <- ops ]) "a live mux with bytes" $
     classify injected                              "a step taken mid-snapshot" $
     classify (injected && isEnd && liveBefore > 0) "a mux ends mid-snapshot" $
     classify (liveBefore > 0)                      "live muxes" $
@@ -5207,11 +5212,29 @@ prop_mux_counters_snapshot_split ops (SplitStep k step) =
            (if injected
                then result == totalBefore || result == totalAfter
                else result == totalBefore)
+    .&&. counterexample "the totals changed while the live muxes ended" (endSeen === [])
   where
     txs :: Int
     result :: Mx.Counts
     injected :: Bool
     (txs, result, injected) = runSimOrThrow run
+
+    -- The totals a watcher read that differ from those before any mux was
+    -- told to end. Blocked on them, it runs after every commit that writes
+    -- them, before the ending mux's next step.
+    endSeen :: [Mx.Counts]
+    endSeen = runSimOrThrow $ do
+      counters <- Counters.newCounters
+      mapM_ (countersStep counters) [ op | Ended op <- ops ]
+      lives  <- forM [ (s, r) | Live s r <- ops ] (startLive counters)
+      before <- atomically (Counters.readCounters counters)
+      fmap concat $ forM lives $ \(LiveMux a stop _) -> do
+        atomically (writeTVar stop True)
+        atomically $
+                   (do c <- Counters.readCounters counters
+                       check (c /= before)
+                       return [c])
+          `orElse` ([] <$ waitSTM a)
 
     isEnd :: Bool
     isEnd = case step of
@@ -5280,7 +5303,9 @@ prop_mux_counters_snapshot_split ops (SplitStep k step) =
                 let LiveMux _ _ slots = ls !! (i `mod` length ls)
                 atomically $
                   forM_ (M.lookup (countersKey (0, True)) slots) $ \slot ->
-                    modifyTVar slot (+ d)
+                    -- the muxer's release: one batch fewer held, its bytes sent
+                    modifyTVar slot (\es -> es { Mx.esHeld = Mx.esHeld es - 1,
+                                                 Mx.esSent = Mx.esSent es + d })
               StepFail op -> countersStep counters op
               _ -> return ()
 
@@ -5301,16 +5326,21 @@ prop_mux_counters_snapshot_split ops (SplitStep k step) =
               -> ([((Word16, Bool), Word64)], [((Word16, Bool), Word64)])
               -> IOSim s (LiveMux (IOSim s))
     startLive counters (s, r) = do
-      slotsVar <- newTVarIO Nothing
-      stop     <- newTVarIO False
-      queues   <- newQueues (slotKeys s r)
-      a <- async $ Counters.withByteCells (Just counters) queues $ \slots -> do
+      ready  <- newTVarIO False
+      stop   <- newTVarIO False
+      slots  <- atomically $ Counters.newByteSlots (slotKeys s r)
+      queues <- newQueues (slotKeys s r)
+      a <- async $ Counters.withByteCells (Just counters) slots queues $ do
         atomically $ do
           fillSlots slots (countersMap s)
+          -- a batch held on every counter, queued and not yet written: a
+          -- snapshot counts only what was sent
+          forM_ slots $ \slot -> modifyTVar slot (\es -> es { Mx.esHeld = Mx.esHeld es + 1 })
           fillQueues queues (countersMap r)
-          writeTVar slotsVar (Just slots)
+          writeTVar ready True
+        atomically (readTVar ready >>= check)
         atomically (readTVar stop >>= check)
-      slots <- atomically (readTVar slotsVar >>= maybe retry return)
+      atomically (readTVar ready >>= check)
       return (LiveMux a stop slots)
 
 --
@@ -5399,16 +5429,15 @@ newWriteMuxer write = do
     let bearer :: Mx.Bearer (IOSim s)
         bearer = modelledBearer (const (error "the muxer does not read"))
                                 (\sdus -> write sdus >> getMonotonicTime)
-    mx <- async (void (Egress.muxer q nullTracer byteSlots Nothing Egress.Unscheduled bearer))
-    muxHeld <- newTVarIO 0
+    mx <- async (void (Egress.muxer q nullTracer Nothing Egress.Unscheduled bearer))
     return WriteMuxer {
         muxer   = mx,
         enqueue = \msgs -> atomically $ forM_ msgs $ \(n, initiator, bytes) -> do
-          w    <- newTVar (BL.replicate (fromIntegral bytes) 0x55)
-          held <- newTVar 0
+          w <- newTVar (BL.replicate (fromIntegral bytes) 0x55)
           let dir = if initiator then Mx.InitiatorDir else Mx.ResponderDir
-              wanton = Egress.Wanton { Egress.want = w, Egress.held = held,
-                                       Egress.muxHeld = muxHeld }
+              -- the protocol's own variable, as in a mux
+              wanton = Egress.Wanton { Egress.want = w,
+                                       Egress.held = byteSlots M.! (Mx.MiniProtocolNum n, dir) }
           writeTBQueue q (Egress.TLSRDemand (Mx.MiniProtocolNum n) dir wanton),
         counted = atomically (Counters.readSlots byteSlots)
       }
