@@ -179,6 +179,8 @@ tests =
                    prop_mux_read_is_counted
     , testProperty "a write blocked part way takes the cancellation, nothing counted"
                    prop_mux_partial_write_cancelled
+    , testProperty "a full egress queue with producers blocked on it is drained"
+                   prop_mux_full_queue_drains
     , testProperty "a read landing on its deadline is read, the mux reading on, or timed out"
                    prop_mux_read_on_the_deadline
     ]
@@ -5511,6 +5513,106 @@ prop_mux_partial_write_cancelled (Batches batches) =
       cancel muxer
       t1 <- getMonotonicTime
       (,) (t1 `diffTime` t0) <$> counted
+
+-- | A full egress queue with producers blocked on it: @fqCapacity@ demands
+-- queued, one per mini-protocol, and @fqBlocked@ more whose producers wait
+-- for room. Each demand is @n@ SDUs of payload, so requeueing what is left
+-- of it needs the slot it came from, and a batch takes up to
+-- @fqBatchSDUs@ SDUs, so it takes demands after its first.
+data FullQueueCase = FullQueueCase {
+    fqCapacity  :: Int,
+    fqBlocked   :: Int,
+    fqFragments :: [Int],   -- ^ SDUs per demand, queued ones first
+    fqBatchSDUs :: Int
+  }
+  deriving Show
+
+instance Arbitrary FullQueueCase where
+  arbitrary = do
+    cap     <- choose (1, 8)
+    blocked <- choose (1, 3)
+    frags   <- vectorOf (cap + blocked) (choose (1, 3))
+    sdus    <- choose (1, 6)
+    return (FullQueueCase cap blocked frags sdus)
+  shrink FullQueueCase { fqCapacity, fqBlocked, fqFragments, fqBatchSDUs } =
+       [ FullQueueCase c fqBlocked (drop (fqCapacity - c) fqFragments) fqBatchSDUs
+       | c <- [1 .. fqCapacity - 1] ]
+    ++ [ FullQueueCase fqCapacity b (take (fqCapacity + b) fqFragments) fqBatchSDUs
+       | b <- [1 .. fqBlocked - 1] ]
+    ++ [ FullQueueCase fqCapacity fqBlocked fs fqBatchSDUs
+       | fs <- shrinkList (\f -> [ f' | f' <- shrink f, f' >= 1 ]) fqFragments
+       , length fs == length fqFragments ]
+    ++ [ FullQueueCase fqCapacity fqBlocked fqFragments n | n <- shrink fqBatchSDUs, n >= 1 ]
+
+-- | The muxer, the queue's only consumer, writes every byte and every
+-- producer gets its demand in: a batch taking a demand after its first takes
+-- its SDU and requeues the rest in the transaction that dequeues it, so no
+-- producer can fill the slot in between. Each demand gets its SDUs, and a
+-- remainder is requeued at the back: the demands queued at the start, whatever
+-- the producers add behind them, take one SDU each in turn.
+prop_mux_full_queue_drains :: FullQueueCase -> Property
+prop_mux_full_queue_drains fq@FullQueueCase { fqCapacity, fqBlocked, fqFragments, fqBatchSDUs } =
+    checkCoverage $
+    cover 50 (fqBatchSDUs > 1) "a batch takes several SDUs" $
+    cover 50 (fqCapacity > 1 && any (> 1) (take fqCapacity fqFragments))
+             "queued demands take turns" $
+    counterexample (show fq) $
+      case runSimOrThrow sim of
+        Nothing -> counterexample "the queue was not drained" False
+        Just (n, a, order) ->
+               n === sum fqFragments * sdu
+          .&&. a === fqBlocked
+          .&&. counterexample "SDUs per demand"
+                 (M.fromListWith (+) [ (i, 1) | i <- order ]
+                    === M.fromList (zip [0 ..] fqFragments))
+          .&&. counterexample "the queued demands in turn"
+                 (filter (< fqCapacity) order
+                    === roundRobin (zip [0 ..] (take fqCapacity fqFragments)))
+  where
+    sdu = 64
+    -- a FIFO of demands, each taking one SDU and going to the back
+    roundRobin :: [(Int, Int)] -> [Int]
+    roundRobin []            = []
+    roundRobin ((i, k) : q) = i : roundRobin (if k > 1 then q ++ [(i, k - 1)] else q)
+    sim :: forall s. IOSim s (Maybe (Int, Int, [Int]))
+    sim = do
+      queue   <- newTBQueueIO (fromIntegral fqCapacity)
+      written <- newTVarIO 0
+      order   <- newTVarIO []
+      demands <- forM (zip [0 ..] fqFragments) $ \(i, n) -> do
+        state <- Mx.newEgressVar
+        wt <- Egress.newWanton state
+        atomically $ writeTVar (Egress.want wt) (BL.replicate (fromIntegral (n * sdu)) 0x55)
+        return (Egress.TLSRDemand (Mx.MiniProtocolNum i) Mx.ResponderDir wt)
+      let (queued, waiting) = splitAt fqCapacity demands
+      atomically $ forM_ queued (writeTBQueue queue)
+      admitted  <- newTVarIO 0
+      producers <- forM waiting $ \d -> async $ atomically $
+                     writeTBQueue queue d >> modifyTVar admitted (+ 1)
+      let bearer = Mx.Bearer {
+              Mx.write          = \_ _ _ -> error "single writes are not used",
+              Mx.writeMany      = \_ _ sdus -> do
+                atomically $ do
+                  modifyTVar written (+ sum [ fromIntegral (Mx.msLength s) | s <- sdus ])
+                  modifyTVar order (reverse [ fromIntegral w | s <- sdus
+                                            , let Mx.MiniProtocolNum w = Mx.msNum s ] ++)
+                getMonotonicTime,
+              Mx.read           = \_ _ -> error "the muxer does not read",
+              Mx.sduSize        = Mx.SDUSize (fromIntegral sdu),
+              Mx.batchSize      = fqBatchSDUs * (sdu + fromIntegral Mx.msHeaderLength),
+              Mx.name           = "full-queue",
+              Mx.egressInterval = 0,
+              Mx.awaitWritable  = \_ _ -> return ()
+            }
+      mx <- async (void (Egress.muxer queue nullTracer Nothing Egress.Unscheduled bearer))
+      done <- timeout 10 $ atomically $ do
+        n <- readTVar written
+        a <- readTVar admitted
+        check (n == sum fqFragments * sdu && a == fqBlocked)
+        o <- readTVar order
+        return (n, a, reverse o)
+      mapM_ cancel (mx : producers)
+      return done
 
 -- | SDUs the peer sends, each on a mini-protocol the mux runs, from the
 -- peer's responder to our initiator, small enough to fit the ingress limit
