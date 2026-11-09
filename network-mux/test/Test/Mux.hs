@@ -6386,17 +6386,49 @@ prop_every_tier_listed :: Property
 prop_every_tier_listed =
   forAllShrink (elements everyTier) (const []) $ \tier ->
   forAllShrink (choose (1, 65536)) shrink $ \bytes ->
-    let listed = runSimOrThrow $ do
+    let tiers = runSimOrThrow $ do
           bucket <- Bucket.newBucket 1e12 (1024 * 1024) Nothing
           h <- Bucket.registerBearer bucket
           atomically $ Bucket.setRank h (Bucket.Rank tier)
           Bucket.awaitGrant h bytes
           now <- getMonotonicTime
           sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
-          return (map fst (Counters.scTiers sc))
-    in listed === everyTier
+          return (Counters.scTiers sc)
+        counts c = ( Counters.tcBytes c, Counters.tcBatches c
+                   , Counters.tcQueued c, Counters.tcServed c )
+    in counterexample (show tiers) $
+         map fst tiers === everyTier
+    .&&. [ (t, counts c) | (t, c) <- tiers ]
+           === [ (t, if t == tier then (fromIntegral bytes, 1, 0, 1) else (0, 0, 0, 0))
+               | t <- everyTier ]
+    .&&. [ (t, Counters.tcSlowed c) | (t, c) <- tiers, t /= tier ]
+           === [ (t, none) | t <- everyTier, t /= tier ]
+    .&&. forAllShrink (elements everyTier) (const []) (\tier2 ->
+         -- a bearer at @tier2@ queued behind a drained bucket: the snapshot
+         -- counts it at its tier while it waits, and every tier at zero once
+         -- it is served
+         let (waiting, served) = runSimOrThrow $ do
+               bucket <- Bucket.newBucket 1e5 65536 Nothing
+               a <- Bucket.registerBearer bucket
+               b <- Bucket.registerBearer bucket
+               atomically $ Bucket.setRank a (Bucket.Rank tier)
+               atomically $ Bucket.setRank b (Bucket.Rank tier2)
+               Bucket.awaitGrant a 65536
+               withAsync (Bucket.awaitGrant b bytes) $ \w -> do
+                 threadDelay 1e-6
+                 t1 <- getMonotonicTime
+                 s1 <- atomically $ Counters.schedulingCounts t1 (bucket, Nothing)
+                 wait w
+                 t2 <- getMonotonicTime
+                 s2 <- atomically $ Counters.schedulingCounts t2 (bucket, Nothing)
+                 return (Counters.scTiers s1, Counters.scTiers s2)
+             queued ts = [ (t, Counters.tcQueued c) | (t, c) <- ts ]
+         in counterexample (show (waiting, served)) $
+              queued waiting === [ (t, if t == tier2 then 1 else 0) | t <- everyTier ]
+         .&&. queued served === [ (t, 0) | t <- everyTier ])
   where
     everyTier = map Mx.tierNumber [minBound .. maxBound] ++ [Mx.unrankedNumber]
+    none      = map (\f -> (f, 0)) Counters.egressSlowdownBounds
 
 -- | Grants that never queue record the tier their bearer's rule gives at
 -- the grant, asked every time. A rule over a variable per bearer, changed
@@ -7143,12 +7175,11 @@ replayRun sch = [ g | RGrant _ g <- replayEvents sch ]
 -- | The counters each bucket should hold after the replay's grants.
 replayStats :: BucketSched -> (Bucket.BucketStats, Maybe Bucket.BucketStats)
 replayStats sch@BucketSched { schSlice, schBearers } =
-    ( withBursts rankOf budgetQueue (stats rankOf (queuedIn budgetQueue) [ g | RGrant FromBudget g <- events ] [])
+    ( withBursts rankOf budgetQueue (stats rankOf [ g | RGrant FromBudget g <- events ] [])
     -- the slice's handles are unranked: every grant there is at the unranked
     -- tier, and no busy period, which only credited ranks open
     , withBursts unranked sliceQueue
-        (stats unranked (queuedIn sliceQueue)
-                        [ g | RGrant pay g <- events, pay /= FromBudget ]
+        (stats unranked [ g | RGrant pay g <- events, pay /= FromBudget ]
                         [ g | RGrant Borrowed g <- events ]) <$ schSlice )
   where
     events = replayEvents sch
@@ -7208,10 +7239,7 @@ replayStats sch@BucketSched { schSlice, schBearers } =
     rankOf  (b, k) = let bb = schBearers !! b
                      in if k == 0 then bbRank bb else (\(_, _, r) -> r) (bbMore bb !! (k - 1))
 
-    -- the requests that joined a queue: the fast path leaves no trace
-    queuedIn q = Set.fromList [ k | (_, _, k, True) <- q ]
-
-    stats rk queued gs borrowed =
+    stats rk gs borrowed =
       let waits = [ granted `diffTime` asked | (_, (asked, granted)) <- gs ]
           bytesIn = sum . map (fromIntegral . bytesOf . fst)
       in Bucket.BucketStats {
@@ -7228,9 +7256,10 @@ replayStats sch@BucketSched { schSlice, schBearers } =
            Bucket.bsContendedTime = 0,
            Bucket.bsBurstsOver    = map (const 0) Bucket.burstBounds,
            Bucket.bsBurstsWider   = map (const 0) Bucket.burstWidths,
+           -- every grant at its rank, the fast path's included
            Bucket.bsTiers         = M.fromListWith (<>)
                                       [ (rk k, Bucket.TierGrants (fromIntegral (bytesOf k)) 1)
-                                      | (k, _) <- gs, k `Set.member` queued ],
+                                      | (k, _) <- gs ],
            Bucket.bsServed        = served,
            Bucket.bsServedPruned  = pruned,
            Bucket.bsBurstsDropped = 0
@@ -7240,11 +7269,11 @@ replayStats sch@BucketSched { schSlice, schBearers } =
         -- token waits alone
         (served, pruned) = servedModel (List.sortOn (\(_, _, t, _, _) -> t)
                              [ (tier, fromIntegral (fst k), granted, granted `diffTime` asked, 0)
-                             | (k, tier, asked, granted) <- servedTiers rk queued gs ])
+                             | (k, tier, asked, granted) <- servedTiers rk gs ])
 
     -- the tier each grant records: its rank, asked as it joined the queue
     -- or, on the fast path, at the grant
-    servedTiers rk _queued gs = [ (k, rk k, asked, granted) | (k, (asked, granted)) <- gs ]
+    servedTiers rk gs = [ (k, rk k, asked, granted) | (k, (asked, granted)) <- gs ]
 
 replaySched :: BucketSched -> [((Int, Int), Time)]
 replaySched = map (\(k, (_, granted)) -> (k, granted)) . replayRun
@@ -8068,37 +8097,67 @@ prop_mux_lanes lc@LaneCase { lcRate, lcSlicePct, lcBatches } =
 -- write. Over a bearer whose gate and writes take a known time, with one
 -- message at a time and a pause between them so that each is one batch, the
 -- bearer's standing is exactly the model's over those times, and the gate
--- waits sum to one per message; nothing waits for tokens.
+-- waits sum to one per message. A debt put on the budget before each send
+-- makes batches wait for tokens: that wait is never the bearer's own. The
+-- slice lane reports to the slice's bucket the same way. A grant's time is
+-- when the bearer's write starts, its token wait that less the gate's opening.
 prop_mux_scheduled_own_time :: OwnTimeCase -> Property
-prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otMsgs } =
+prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, otSlice } =
+    checkCoverage $
     counterexample (show oc) $
     classify (otGate == 0)       "no gate wait" $
     classify (otWrite == 0)      "writes take no time" $
     classify (length otMsgs > 1) "several batches" $
+    cover 30 otSlice       "slice lane" $
+    cover 30 (not otSlice) "scheduled lane" $
     case runSimOrThrow run of
-      (st, sent) ->
-             counterexample "standing" (Bucket.bsServed st === fst (servedModel (model sent)))
+      (st, sent, grants, writes) ->
+        let waits  = [ tw `diffTime` (otGate `addTime` t) | (t, tw) <- zip sent writes ]
+            waited = any (> 0) (take (length waits - 1) waits) in
+        cover 20 waited       "a batch before the last waited for tokens" $
+        cover 10 (not waited) "no batch before the last waited for tokens" $
+        cover 10 (otSlice && waited) "slice lane, a batch before the last waited for tokens" $
+             counterexample "one write per message" (length writes === length otMsgs)
+        .&&. counterexample "no write before the gate opened" (all (>= 0) waits)
+        .&&. counterexample "standing" (Bucket.bsServed st === fst (servedModel (model (zip writes waits))))
         .&&. counterexample "gate waits"
                (Bucket.bsWaitWritable st === fromIntegral (length otMsgs) * otGate)
+        .&&. (if otSlice then property True else
+                   counterexample "traced grants"
+                     ([ (tg, tok) | (tg, _, tok) <- grants ] === zip writes waits)
+              .&&. counterexample "traced gates" ([ g | (_, g, _) <- grants ] === map (const otGate) sent))
   where
     num   = Mx.MiniProtocolNum 2
-    pause = otGate + otWrite + 0.001
+    rate  = 1e6 :: Double
+    -- a grant waits at most for the debt and its own bytes
+    pause = otGate + otWrite + realToFrac (fromIntegral (otDebt + 1288) / rate) + 0.001
 
     -- the bearer is the budget's first and has no rank: unranked, id 0;
-    -- a batch is granted once its gate opens, and reports the gate and the
-    -- write before it, none before the first
-    model sent = [ (255, 0, otGate `addTime` t, 0, otGate + (if k == 0 then 0 else otWrite))
-                 | (k, t) <- zip [0 :: Int ..] sent ]
+    -- a batch reports its token wait, the gate and the write before it,
+    -- none before the first, never a token wait as its own
+    model grants = [ (255, 0, tg, tok, otGate + (if k == 0 then 0 else otWrite))
+                   | (k, (tg, tok)) <- zip [0 :: Int ..] grants ]
 
-    run :: IOSim s (Bucket.BucketStats, [Time])
+    run :: IOSim s (Bucket.BucketStats, [Time], [(Time, DiffTime, DiffTime)], [Time])
     run = do
+      grantsVar <- newTVarIO []
+      writesVar <- newTVarIO []
+      let tracers = Mx.nullTracers { Mx.bearerTracer = Tracer (emit (\(Identity ev) -> case ev of
+                      Mx.TraceEgressGrant _ g tok _ _ -> do
+                        now <- getMonotonicTime
+                        atomically $ modifyTVar grantsVar ((now, g, tok) :)
+                      _ -> return ())) }
       w <- atomically $ newTBQueue 2
       r <- atomically $ newTBQueue 2
       base <- getBearer makeQueueChannelBearer (-1)
                 QueueChannel { writeQueue = w, readQueue = r } Nothing
       let bearer = base
             { Mx.awaitWritable = \_ _ -> threadDelay otGate
-            , Mx.writeMany     = \tr to sdus -> threadDelay otWrite >> Mx.writeMany base tr to sdus }
+            , Mx.writeMany     = \tr to sdus -> do
+                now <- getMonotonicTime
+                atomically $ modifyTVar writesVar (now :)
+                threadDelay otWrite
+                Mx.writeMany base tr to sdus }
           info :: MiniProtocolInfo Mx.InitiatorMode
           info = MiniProtocolInfo {
               miniProtocolNum        = num,
@@ -8106,10 +8165,11 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otMsgs } =
               miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 16 },
               miniProtocolCapability = Nothing,
               miniProtocolStartMode  = Mx.StartEagerly }
-      budget <- Bucket.newBucket 1e9 65536 Nothing
-      let policy = Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = Nothing,
-                                     Mx.egressLaneOf = \_ _ -> Mx.Scheduled }
-      mux <- Mx.newWithEgress policy Mx.nullTracers Nothing [info]
+      budget <- Bucket.newBucket rate 4096 Nothing
+      slice_m <- if otSlice then Just <$> Bucket.newBucket rate 4096 Nothing else return Nothing
+      let policy = Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = slice_m,
+                                     Mx.egressLaneOf = \_ _ -> if otSlice then Mx.Slice else Mx.Scheduled }
+      mux <- Mx.newWithEgress policy tracers Nothing [info]
       -- the peer takes everything
       _ <- async $ forever $ atomically (readTBQueue w)
       withAsync (Mx.run mux bearer) $ \_ -> do
@@ -8117,6 +8177,8 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otMsgs } =
         _ <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan -> do
           forM_ otMsgs $ \n -> do
             t <- getMonotonicTime
+            -- the slice borrows an idle budget: the debt goes on both
+            atomically $ mapM_ (\b -> Bucket.takeOnCredit b t otDebt) (budget : maybe [] pure slice_m)
             Mx.send chan (BL.replicate (fromIntegral n) 7)
             atomically $ modifyTVar sent (t :)
             threadDelay pause
@@ -8124,28 +8186,38 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otMsgs } =
         atomically $ readTVar sent >>= check . (== length otMsgs) . length
         threadDelay pause
         now <- getMonotonicTime
-        (st, _, _, _) <- atomically $ Bucket.bucketSnapshot budget now
-        (,) st . reverse <$> readTVarIO sent
+        (st, _, _, _) <- atomically $ Bucket.bucketSnapshot (maybe budget id slice_m) now
+        sent' <- reverse <$> readTVarIO sent
+        grants <- reverse <$> readTVarIO grantsVar
+        writes <- reverse <$> readTVarIO writesVar
+        return (st, sent', grants, writes)
 
 -- | A gate wait and a write time, whole microseconds up to 50 ms and often
--- none, and messages of one SDU each: the queue bearer's SDU is 1280 bytes.
+-- none, a debt in bytes put on the budget before each send, often none, and
+-- messages of one SDU each: the queue bearer's SDU is 1280 bytes.
 data OwnTimeCase = OwnTimeCase {
     otGate  :: !DiffTime,
     otWrite :: !DiffTime,
-    otMsgs  :: ![Int]
+    otDebt  :: !Int,
+    otMsgs  :: ![Int],
+    otSlice :: !Bool      -- ^ the messages travel the slice lane
   }
   deriving Show
 
 instance Arbitrary OwnTimeCase where
     arbitrary = OwnTimeCase <$> micros <*> micros
+                            <*> frequency [ (1, pure 0), (3, choose (1, 60000)) ]
                             <*> listOf1 (choose (1, 1280))
+                            <*> arbitrary
       where
         micros = frequency [ (1, pure 0)
                            , (3, (\us -> fromIntegral (us :: Int) / 1000000) <$> choose (1, 50000)) ]
-    shrink oc@OwnTimeCase { otGate, otWrite, otMsgs } =
-         [ oc { otMsgs = ms } | ms <- shrinkList (const []) otMsgs, not (null ms) ]
+    shrink oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, otSlice } =
+         [ oc { otSlice = False } | otSlice ]
+      ++ [ oc { otMsgs = ms } | ms <- shrinkList (const []) otMsgs, not (null ms) ]
       ++ [ oc { otGate = 0 }  | otGate /= 0 ]
       ++ [ oc { otWrite = 0 } | otWrite /= 0 ]
+      ++ [ oc { otDebt = 0 }  | otDebt /= 0 ]
 
 -- | Own requests through a bearer whose peer stops and starts draining: the
 -- gate is shut and the link stalls in the closed phases, and in the open ones
@@ -8587,8 +8659,10 @@ data CountersCase = CountersCase {
 instance Arbitrary CountersCase where
     arbitrary = do
       interval <- choose (1, 10)
-      rate     <- (* 1e4) <$> choose (1, 100)
-      let step = (,) <$> choose (0, 500) <*> choose (1, 8192)
+      -- 1 to 100 kB/s against steps of up to 8 kB every 100 ms at most, so
+      -- the 16 kB budget is often short and takes wait
+      rate     <- (* 1e3) <$> choose (1, 100)
+      let step = (,) <$> choose (0, 100) <*> choose (1, 8192)
       CountersCase interval rate <$> listOf step <*> listOf step
     shrink cc@CountersCase { ccTakes, ccCredits } =
          [ cc { ccTakes = ts }   | ts <- shrinkList (const []) ccTakes ]
@@ -8599,8 +8673,17 @@ instance Arbitrary CountersCase where
 prop_egress_counters_loop :: CountersCase -> Property
 prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredits } =
     counterexample (show cc) $
-    counterexample (show snapshots) $
-         counterexample "snapshot times"
+    counterexample (show (snapshots, waits)) $
+    checkCoverage $
+    cover 30 (any (> 0) waits) "a take waited for tokens" $
+    cover 10 (any (> 0.1) waits) "a take waited over 100 ms" $
+    cover 5 (not (null waits) && all (== 0) waits) "takes, none waited" $
+         -- the token waits as the taking thread measured them, request to grant
+         counterexample "final token waits"
+           (fmap (\c -> (Mx.scWaitTokens c, map snd (Mx.scWaitsOver c))) (lastMaybe cs)
+              === Just (sum waits, [ fromIntegral (length (filter (> b) waits))
+                                   | b <- Counters.egressWaitBounds ]))
+    .&&. counterexample "snapshot times"
            (map fst snapshots === [ (fromIntegral k * interval) `addTime` Time 0
                                   | k <- [1 .. length snapshots] ])
     .&&. counterexample "counters shrank" (and (zipWith grows cs (drop 1 cs)))
@@ -8609,6 +8692,17 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
                  (lastMaybe cs)
               === Just (sum (map (fromIntegral . snd) ccTakes), fromIntegral (length ccTakes),
                         sum (map (fromIntegral . snd) ccCredits)) )
+    -- the tier counters add up to the scheduled lane's, field by field
+    .&&. counterexample "final tier counters"
+           (fmap (\c -> ( sum (map (Counters.tcBytes . snd) (Mx.scTiers c))
+                        , sum (map (Counters.tcBatches . snd) (Mx.scTiers c)) ))
+                 (lastMaybe cs)
+              === Just (sum (map (fromIntegral . snd) ccTakes), fromIntegral (length ccTakes)) )
+    -- the bucket is full again by the sum of the delays plus all the bytes at
+    -- the rate, 2.5 intervals at least before the last snapshot
+    .&&. counterexample "final level and queue"
+           (fmap (\c -> (Mx.scBudgetLevel c, Mx.scBudgetQueued c)) (lastMaybe cs)
+              === Just (16384, 0))
   where
     interval = fromIntegral ccInterval :: DiffTime
     -- time for all the traffic at the budget rate, and three snapshots after
@@ -8617,6 +8711,7 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
              + 3 * interval + interval / 2
 
     cs = map snd snapshots
+    (snapshots, waits) = run
     lastMaybe xs = if null xs then Nothing else Just (last xs)
 
     grows a b =  Mx.scScheduledBytes a   <= Mx.scScheduledBytes b
@@ -8625,11 +8720,12 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
               && Mx.scWaitTokens a       <= Mx.scWaitTokens b
               && and (zipWith (<=) (map snd (Mx.scWaitsOver a)) (map snd (Mx.scWaitsOver b)))
 
-    snapshots :: [(Time, Mx.SchedulingCounts)]
-    snapshots = runSimOrThrow $ do
+    run :: ([(Time, Mx.SchedulingCounts)], [DiffTime])
+    run = runSimOrThrow $ do
       budget <- Bucket.newBucket ccRate 16384 Nothing
       h      <- Bucket.registerBearer budget
       seen   <- newTVarIO []
+      waited <- newTVarIO []
       remote <- Counters.newCounters
       let tracer = mkTracer $ \ev -> case ev of
             Mx.TraceEgressCounters c -> do
@@ -8639,10 +8735,13 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
       _ <- async (Counters.countersLoop (Just remote) Nothing (Just (budget, Nothing)) interval tracer)
       _ <- async $ forM_ ccTakes $ \(ms, bytes) -> do
              threadDelay (fromIntegral ms / 1000)
+             asked <- getMonotonicTime
              Bucket.awaitGrant h bytes
+             granted <- getMonotonicTime
+             atomically $ modifyTVar waited ((granted `diffTime` asked) :)
       _ <- async $ forM_ ccCredits $ \(ms, bytes) -> do
              threadDelay (fromIntegral ms / 1000)
              now <- getMonotonicTime
              atomically $ Bucket.takeOnCredit budget now bytes
       threadDelay horizon
-      reverse <$> readTVarIO seen
+      (,) <$> (reverse <$> readTVarIO seen) <*> readTVarIO waited
