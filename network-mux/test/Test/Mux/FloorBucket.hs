@@ -224,7 +224,15 @@ runFloor' withFloor fr = runSimOrThrow (runFloorM Nothing withFloor fr)
 runFloorM :: forall m. (MonadAsync m, MonadDelay m, MonadMask m, MonadTimer m)
           => Maybe (Bucket.Bucket m -> [Bucket.BucketHandle m] -> m ())
           -> Bool -> FloorRun -> m ([Grant], Bucket.BucketStats, [(Int, Time)])
-runFloorM inspect_m withFloor fr@FloorRun { frRate, frCapacity, frPercent, frRotation, frBearers, frDirect } = do
+runFloorM = runFloorOwnM (const (0, 0))
+
+-- | 'runFloorM' with each bearer reporting its own time to the budget: the
+-- wait at the writability gate and the previous batch's write, by bearer.
+runFloorOwnM :: forall m. (MonadAsync m, MonadDelay m, MonadMask m, MonadTimer m)
+             => (Int -> (DiffTime, DiffTime))
+             -> Maybe (Bucket.Bucket m -> [Bucket.BucketHandle m] -> m ())
+             -> Bool -> FloorRun -> m ([Grant], Bucket.BucketStats, [(Int, Time)])
+runFloorOwnM ownOf inspect_m withFloor fr@FloorRun { frRate, frCapacity, frPercent, frRotation, frBearers, frDirect } = do
     t0 <- getMonotonicTime
     let end = (endTime fr `diffTime` Time 0) `addTime` t0
     budget <- Bucket.newBucket frRate frCapacity frRotation
@@ -246,7 +254,7 @@ runFloorM inspect_m withFloor fr@FloorRun { frRate, frCapacity, frPercent, frRot
               asked <- getMonotonicTime
               atomically $ modifyTVar pending (Map.insert i asked)
               mask_ $ do
-                src <- Bucket.awaitGrantWaited Nothing 0 0 h fbBatch
+                src <- uncurry (Bucket.awaitGrantWaited Nothing) (ownOf i) h fbBatch
                 at <- getMonotonicTime
                 atomically $ do
                   modifyTVar grants (Grant i fbTier asked at fbBatch src :)
@@ -968,8 +976,13 @@ runFloorBursts fr = runSimOrThrow $ do
           when (n == 1) $ do
             now <- getMonotonicTime
             atomically (Bucket.drainBurstsAt budget now >>= writeTVar bursts)
-    (gs, _, waiting) <- runFloorM (Just drain) True fr
+    (gs, _, waiting) <- runFloorOwnM (\i -> (burstGate i, 0)) (Just drain) True fr
     (,,) gs waiting <$> readTVarIO bursts
+
+-- | Bearer @i@'s writability wait in 'runFloorBursts': distinct per bearer and
+-- never zero, so the detector's sum of them is pinned.
+burstGate :: Int -> DiffTime
+burstGate i = fromIntegral (i + 1) / 1e6
 
 -- | What the budget holds at the end of a run is the fold of the grants the
 -- harness saw before it over the detector's own rules, each queued request
@@ -1031,6 +1044,7 @@ burstsMatch fr gs waiting got =
     classify (length got > 1) "more than one burst" $
     classify (any ((> 0) . Bucket.bFiller) got) "filler counted" $
     classify (any stall gs) "a floor grant ends a stall" $
+    cover 50 (any ((> 0) . Bucket.bWaitWritable) got) "a writability wait recorded" $
     counterexample (show (got, want)) $
          counterexample "records" (map strip got === map strip want)
     .&&. counterexample "peaks" (and (zipWith (\a b -> abs (Bucket.bPeakQueued a - Bucket.bPeakQueued b) <= 1) got want))
@@ -1049,7 +1063,7 @@ burstsMatch fr gs waiting got =
          | (i, asked) <- waiting, Burst.creditedTier (fbTier (frBearers fr !! i)) ]
     step (q, d) (t, _, ev) = case ev of
       Left g  -> (q, Burst.burstGrant gap t (gTier g) (fromIntegral (gBearer g)) (gBytes g)
-                                      (gAt g `diffTime` gAsked g) 0 d)
+                                      (gAt g `diffTime` gAsked g) (burstGate (gBearer g)) d)
       Right k -> let q' = q + k in (q', Burst.burstQueued gap t q' d)
     want = fst $ Burst.takeBursts $ Burst.closeOpen $ Burst.burstSweep gap end
                                   $ snd $ List.foldl' step (0, Burst.emptyDetector) events
@@ -1266,13 +1280,17 @@ prop_waiting_follows_deal Deal { dlSeed, dlPeriod, dlRate, dlCap } =
 -- whole batches: exactly as many grants are charged as it takes to empty
 -- it, and the floor, which serves only credited tiers, serves none of them
 -- beyond those: a request queued at the pool tier is moved to the rest
--- before it is served, not a refresh later.
+-- before it is served, not a refresh later. Without the local roots and the
+-- floor, with the budget in debt when the pool starts, every request queues
+-- at the pool tier and reaches the head of the budget's queue: there the
+-- grant that spends the credit must move the next head to the rest.
 data SharedCase = SharedCase {
     scRate   :: Double,
     scCap    :: Int,
     scPool   :: Int,      -- ^ connections sharing the allowance
     scBatch  :: Int,
-    scCredit :: Int
+    scCredit :: Int,
+    scRoots  :: Bool      -- ^ saturating local roots and the floor, else the pool alone
   }
   deriving Show
 
@@ -1283,24 +1301,28 @@ instance Arbitrary SharedCase where
     k     <- choose (2, 12)
     batch <- choose (256, cap `div` 2)
     c     <- choose (1, 4 * batch)
-    return (SharedCase rate cap k batch c)
-  shrink sc@SharedCase { scPool, scCredit } =
-       [ sc { scPool = k } | k <- shrink scPool, k >= 2 ]
+    SharedCase rate cap k batch c <$> arbitrary
+  shrink sc@SharedCase { scPool, scCredit, scRoots } =
+       [ sc { scRoots = False } | scRoots ]
+    ++ [ sc { scPool = k } | k <- shrink scPool, k >= 2 ]
     ++ [ sc { scCredit = c } | c <- shrink scCredit, c >= 1 ]
 
 prop_shared_credit_spent_once :: SharedCase -> Property
-prop_shared_credit_spent_once sc@SharedCase { scPool, scBatch, scCredit } =
+prop_shared_credit_spent_once sc@SharedCase { scPool, scBatch, scCredit, scRoots } =
     checkCoverage $
     counterexample (show (charges, floorGrants, poolGrants)) $
     classify (needed < scPool) "fewer batches paid for than connections queued" $
-    cover 80 (floorGrants > 0) "the floor served the pool" $
+    cover 35 (scRoots && floorGrants > 0) "the floor served the pool" $
+    cover 35 (not scRoots && poolGrants > needed) "the pool alone, granted past its credit" $
          counterexample "charges while in credit" (paid === min needed poolGrants)
     .&&. counterexample "floor grants beyond those" (floorGrants <= paid)
     .&&. counterexample "every grant charged once" (length charges === poolGrants)
+    .&&. counterexample "the sink receives the granted tier"
+           (property (all (\(c, r) -> r == Bucket.Rank (if c > 0 then 2 else 4)) charges))
   where
     needed = (scCredit + scBatch - 1) `div` scBatch
     (charges, floorGrants, poolGrants) = runShared sc
-    paid = length (filter (> 0) charges)
+    paid = length (filter ((> 0) . fst) charges)
 
 -- | A partner's grants with nobody else asking: every grant takes the fast
 -- path. Its rule answers the partner tier while its own credit lasts, its
@@ -1308,8 +1330,9 @@ prop_shared_credit_spent_once sc@SharedCase { scPool, scBatch, scCredit } =
 -- the bucket that gave the rank the rule last answered. Asked at every
 -- charging grant, the rule moves on as each credit runs out: the own credit
 -- pays for as many whole batches as it takes to spend it, then the pool's,
--- then nothing. A rank cached from an earlier grant would keep charging the
--- spent own credit, which charges nothing, and leave the pool's untouched.
+-- then nothing. The callback receives the granted rank. A rank cached from
+-- an earlier grant would keep charging the spent own credit, which charges
+-- nothing, and leave the pool's untouched.
 data FastCase = FastCase { fcBatch :: Int, fcOwn :: Int, fcPool :: Int }
   deriving Show
 
@@ -1336,7 +1359,6 @@ prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
       budget <- Bucket.newBucket 1e12 1000000000 Nothing
       own    <- newTVarIO fcOwn
       pool   <- newTVarIO fcPool
-      last_  <- newTVarIO (4 :: Word8)
       log_   <- newTVarIO []
       h <- Bucket.registerBearer budget
       let rule _ = do
@@ -1345,14 +1367,12 @@ prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
             let tier | o > 0     = 1
                      | q > 0     = 2
                      | otherwise = 4
-            writeTVar last_ tier
             return (Bucket.Rank tier)
           spend var name = do
             c <- readTVar var
             if c > 0 then writeTVar var (c - fcBatch) >> modifyTVar log_ (name :)
                      else modifyTVar log_ ("nothing" :)
-          charge _ = do
-            t <- readTVar last_
+          charge (Bucket.Rank t) = do
             case t of
                  1 -> spend own "own"
                  2 -> spend pool "pool"
@@ -1363,26 +1383,30 @@ prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
 
 -- | The run: the credit before each charge, in order, and the pool
 -- connections' floor grants and all their grants.
-runShared :: SharedCase -> ([Int], Int, Int)
-runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit } = runSimOrThrow $ do
+runShared :: SharedCase -> ([(Int, Bucket.Rank)], Int, Int)
+runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit, scRoots } = runSimOrThrow $ do
     budget <- Bucket.newBucket scRate scCap Nothing
-    Bucket.attachFloor budget 0.1
+    when scRoots $ Bucket.attachFloor budget 0.1
     credit  <- newTVarIO scCredit
     charges <- newTVarIO []
     grants  <- newTVarIO []
-    let end = 2 :: DiffTime
+    let end = if scRoots then 2 else 5 :: DiffTime
+    -- alone, the pool finds the budget in debt until after the last starts,
+    -- so no request takes the fast path and every one queues at the pool tier
+    unless scRoots $ getMonotonicTime >>= \now ->
+      atomically $ Bucket.takeOnCredit budget now (scCap + ceiling (scRate * 0.03))
     -- two local roots asking a capacity at a time keep the budget's queue
     -- full, so every pool request queues
-    roots <- forM [0, 0.001 :: DiffTime] $ \start -> do
+    roots <- forM (if scRoots then [0, 0.001 :: DiffTime] else []) $ \start -> do
       h <- Bucket.registerBearer budget
       atomically $ Bucket.setRank h (Bucket.Rank 0)
       async $ threadDelay start >> forever (Bucket.awaitGrant h scCap)
     let rule _ = do
           c <- readTVar credit
           return (Bucket.Rank (if c > 0 then 2 else 4))
-        charge _ = do
+        charge rank = do
           c <- readTVar credit
-          modifyTVar charges (c :)
+          modifyTVar charges ((c, rank) :)
           when (c > 0) $ writeTVar credit (c - scBatch)
     pool <- forM [1 .. scPool] $ \i -> do
       h <- Bucket.registerBearer budget
@@ -1390,7 +1414,7 @@ runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit } = runSimOrThro
       async $ do
         threadDelay (0.01 + fromIntegral i / 1000)
         forever $ mask_ $ do
-          src <- Bucket.awaitGrantCharged Nothing 0 0 charge h scBatch
+          (src, _) <- Bucket.awaitGrantCharged Nothing 0 0 charge h scBatch
           atomically $ modifyTVar grants (src :)
     threadDelay end
     -- read before cancelling, so no grant is half recorded
@@ -1466,12 +1490,50 @@ timersFollowRequests fr =
     endOf (EventRegisterDelayFired tmid) = Just (tmid, False)
     endOf _                              = Nothing
 
--- | Every grant, the floor's included, leaves its bearer's last at its tier.
+-- | Every grant, the floor's included, is counted at its tier: bytes,
+-- batches, token waits, and each bearer's standing, its last grant and its
+-- decayed wait and own time, replayed from the grants with
+-- 'Bucket.servedStep'; and the gate waits each bearer reported, summed.
 prop_accounting :: FloorRun -> Property
 prop_accounting fr =
-  let (gs, st) = runFloor True fr
-      served   = Map.fromListWith max [ ((gTier g, fromIntegral (gBearer g)), gAt g) | g <- gs ]
-  in counterexample "served" (served === Map.map Bucket.svLast (Bucket.bsServed st))
+  forAllShrink (vectorOf (length (frBearers fr)) genOwn) shrinkOwn $ \owns ->
+  let ownOf i  = owns !! i
+      (gs, st, _) = runSimOrThrow (runFloorOwnM ownOf Nothing True fr)
+      waitOf g = gAt g `diffTime` gAsked g
+      gateOf g = fst (ownOf (gBearer g))
+      -- in grant order: fromListWith (.) applies the earlier step first
+      served   = Map.mapMaybe ($ Nothing) $ Map.fromListWith (.)
+                   [ ((gTier g, fromIntegral (gBearer g)),
+                      Just . Bucket.servedStep (gAt g) (waitOf g) (uncurry (+) (ownOf (gBearer g))))
+                   | g <- gs ]
+      tiers    = Map.fromListWith (<>)
+                   [ (gTier g, Bucket.TierGrants (fromIntegral (gBytes g)) 1) | g <- gs ]
+      waits    = map waitOf gs
+      atFloor  = [ g | g <- gs, gSource g == FromFloor ]
+  in checkCoverage $
+     cover 30 (any ((== FromFloor) . gSource) gs) "a floor grant" $
+     cover 30 (any ((> 0) . waitOf) atFloor) "a floor grant that waited" $
+     cover 30 (any ((> 0) . gateOf) atFloor) "a floor grant after a gate wait" $
+     cover 30 (any ((> 0) . gateOf) [ g | g <- gs, gSource g /= FromFloor ])
+              "a budget grant after a gate wait" $
+     cover 90 (any ((> 0) . waitOf) gs) "a grant that waited" $
+          counterexample "served" (served === Bucket.bsServed st)
+     .&&. counterexample "gate waits" (sum (map gateOf gs) === Bucket.bsWaitWritable st)
+     .&&. counterexample "tiers"  (tiers === Bucket.bsTiers st)
+     .&&. counterexample "bytes"  (fromIntegral (sum (map gBytes gs)) === Bucket.bsBytes st)
+     .&&. counterexample "batches" (fromIntegral (length gs) === Bucket.bsBatches st)
+     .&&. counterexample "token waits" (sum waits === Bucket.bsWaitTokens st)
+     .&&. counterexample "waits over"
+            ([ fromIntegral (length (filter (> b) waits)) | b <- Bucket.waitBounds ]
+               === Bucket.bsWaitsOver st)
+  where
+    -- a bearer's gate wait and write, in microseconds up to 10 ms, or none
+    genOwn = (,) <$> micros <*> micros
+    micros = frequency [ (1, pure 0)
+                       , (3, (\us -> fromIntegral (us :: Int) / 1000000) <$> choose (1, 10000)) ]
+    -- one bearer's own time to none at a time; the length is the bearers'
+    shrinkOwn os = [ take i os ++ [(0, 0)] ++ drop (i + 1) os
+                   | (i, o) <- zip [0 ..] os, o /= (0, 0) ]
 
 -- | A bearer asleep at the floor under the old rate is woken by
 -- 'setBucketRate': a credited bearer behind two saturators, served by the
