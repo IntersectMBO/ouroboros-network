@@ -14,6 +14,15 @@ For top level release notes, leave all the headers commented out.
 
 ### Non-Breaking
 
+- Added `driverWithLimitsAndObservations` and `DriverObservation` to
+  `Ouroboros.Network.Driver.Limits`: a `driverWithLimits` which also reports
+  the start, input waits, chunks, end and failure of each receive, and the
+  return of each send, to an observation tracer.
+- Added `Ouroboros.Network.Driver.Progress`: `progressDriverWithLimits` is a
+  `driverWithLimits` which runs a `ReceiveScope`'s callbacks around each
+  receive's reads and waits for input, and reports its message's receipt, with
+  the read time of its last byte, under the protocol's size limit and an
+  input-chunk bound.
 - Added `keepAliveClientWithRtt` and `bracketKeepAliveClientWithRtt` to
   `Ouroboros.Network.KeepAlive`: a KeepAlive client which also publishes the
   latest raw RTT of its connection. Consumers read it with
