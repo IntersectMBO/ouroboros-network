@@ -640,8 +640,10 @@ failureCounts (Mux.Failures mfWriteTimeouts mfWriteErrors mfReadTimeouts mfOverr
   , FailureCount "mux.ingress.overruns" "overruns" mfOverruns
       "Muxes dropped because the peer exceeded a mini-protocol's ingress limit."
   , FailureCount "mux.ingress.protocolErrors" "protocol errors" mfProtocolErrors
-      ("Muxes dropped for undecodable SDUs, unknown mini-protocols, or data "
-         <> "an initiator-only mux cannot take.")
+      ("Muxes dropped for undecodable SDUs, unknown mini-protocols, data "
+         <> "an initiator-only mux cannot take, or data for a mini-protocol "
+         <> "started eagerly which is not running or left unread when it "
+         <> "finished.")
   , FailureCount "mux.ingress.readErrors" "read errors" mfReadErrors
       ("Muxes dropped because a read failed otherwise than by the peer closing: "
          <> "a connection that timed out, a host unreachable; on Windows a reset counts "
