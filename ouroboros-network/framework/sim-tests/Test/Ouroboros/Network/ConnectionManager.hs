@@ -10,6 +10,7 @@
 {-# LANGUAGE MultiParamTypeClasses      #-}
 {-# LANGUAGE NamedFieldPuns             #-}
 {-# LANGUAGE ScopedTypeVariables        #-}
+{-# LANGUAGE TypeApplications           #-}
 {-# LANGUAGE UnicodeSyntax              #-}
 
 -- 'TestAddress' 'Arbitrary' instance.
@@ -28,6 +29,8 @@ import Control.Exception (assert)
 import Control.Monad (forever, unless, when, (>=>))
 import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadFork
+import Control.Monad.Class.MonadSay (say)
+import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
@@ -38,11 +41,14 @@ import GHC.Generics
 import GHC.IO.Exception
 import GHC.Stack (HasCallStack)
 
+import Data.ByteString.Lazy (ByteString)
 import Data.Foldable (forM_, traverse_)
 import Data.Functor (void, ($>))
-import Data.List (intercalate, sortOn)
+import Data.List (intercalate, isInfixOf, sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Monoid (All (..))
 import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
@@ -52,6 +58,7 @@ import Quiet
 import System.Random qualified as Random
 import Text.Pretty.Simple (defaultOutputOptionsNoColor, pShowOpt)
 
+import Network.Mux qualified as Mux
 import Network.Mux.Bearer
 import Network.Mux.Types qualified as Mx
 
@@ -59,22 +66,36 @@ import Test.QuickCheck hiding (shrinkMap)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
+import Ouroboros.Network.ConnectionHandler qualified as CH
 import Ouroboros.Network.ConnectionId (ConnectionId (..))
 import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
+import Ouroboros.Network.Context (ResponderContext)
+import Ouroboros.Network.ControlMessage (ControlMessage (..))
 import Ouroboros.Network.DiffusionMode
+import Ouroboros.Network.InboundGovernor qualified as IG
 import Ouroboros.Network.InboundGovernor.InformationChannel
            (newInformationChannel)
 import Ouroboros.Network.InboundGovernor.InformationChannel qualified as InfoChannel
 import Ouroboros.Network.MuxMode
+import Ouroboros.Network.Protocol.Handshake.Codec (timeLimitsHandshake)
+import Ouroboros.Network.Server qualified as Server
 import Ouroboros.Network.Server.RateLimiting
 import Ouroboros.Network.Snocket (Accept (..), Accepted (..),
            AddressFamily (TestFamily), Snocket (..), TestAddress (..))
+import Ouroboros.Network.Snocket qualified as Snocket
 import Ouroboros.Network.Util (PrettyShow (..))
 
+import Simulation.Network.Snocket qualified as SimSnocket
+
+import Test.Ouroboros.Network.ConnectionManager.Experiments
+           (withBidirectionalConnectionManager)
+import Test.Ouroboros.Network.ConnectionManager.Timeouts (simTimeouts)
+
 import Test.Ouroboros.Network.ConnectionManager.Utils (verifyAbstractTransition)
-import Test.Ouroboros.Network.Utils (dynamicTracer, sayTracer)
+import Test.Ouroboros.Network.Utils
+           (WithName (..), dynamicTracer, nightlyTest, sayTracer)
 
 
 
@@ -106,6 +127,8 @@ tests =
       (unit_outboundRelease PruneSelf)
   , testProperty "outbound release within the inbound limit reaches inbound idle"
       (unit_outboundRelease SpareCapacity)
+  , quiescentAdmissionTests
+  , quiescentShutdownTests
   ]
 
 
@@ -1376,6 +1399,538 @@ unit_outboundRelease releaseCase = once $
             check (maybe True (\key -> Map.notMember (remoteAddress key) (CM.getConnMap states)) victim)
             pure states
           pure (actualOutbound, actualInbound, before, result, after)
+
+
+--
+-- Admission during shutdown
+--
+
+quiescentAdmissionTests :: TestTree
+quiescentAdmissionTests =
+  testGroup "QuiescentAdmission"
+  [ testProperty "default schedule: include before shutdown" prop_lateAdmission
+  , nightlyTest $ testProperty "IOSimPOR: no unreleased accepted connection" prop_default_IOSimPOR
+  , testProperty "delayed Server worker: join precedes CM shutdown" (once (prop_admissionWorkerJoinsBeforeShutdown Return))
+  , testProperty "action exception joins admission" (once (prop_admissionWorkerJoinsBeforeShutdown ActionError))
+  , testProperty "IG-first joins admission" (once (prop_admissionWorkerJoinsBeforeShutdown IGFirst))
+  , testProperty "accept exception joins admission" (once (prop_admissionWorkerJoinsBeforeShutdown AcceptError))
+  , testProperty "external cancellation joins admission" (once (prop_admissionWorkerJoinsBeforeShutdown ExternalCancellation))
+  , testProperty "direct API: include after Server.with returns forks an unjoined handler" prop_direct
+  ]
+
+data AdmissionEvent = EvInclude | EvShutdown | EvReturned | EvTransition String | EvResult String
+  deriving (Eq, Show)
+
+lateInclude :: [(Time, AdmissionEvent)] -> Bool
+lateInclude evs = EvInclude `elem` dropWhile (/= EvReturned) (map snd evs)
+
+lateAdmissionSim :: forall s. IOSim s [(Time, AdmissionEvent)]
+lateAdmissionSim =
+  SimSnocket.withSnocket nullTracer SimSnocket.noAttenuation Map.empty $ \snock _ -> do
+    events <- newTVarIO []
+    let record e = getMonotonicTime >>= \t -> atomically (modifyTVar events ((t, e) :))
+        cmTracer = mkTracer $ \(WithName _ ev) -> case ev of
+          CM.TrShutdown             -> record EvShutdown
+          CM.TrIncludeConnection {} -> record EvInclude
+          _                         -> pure ()
+        addr0 = TestAddress (0 :: Int)
+        addr1 = TestAddress 1
+    bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \listening -> do
+      Snocket.bind snock listening addr0
+      Snocket.listen snock listening
+      connStateIdSupply <- atomically $ CM.newConnStateIdSupply (Proxy @(IOSim s))
+      bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \client -> do
+        Snocket.bind snock client addr1
+        withBidirectionalConnectionManager
+          "server" simTimeouts nullTracer nullTracer cmTracer nullTracer Mux.nullTracers nullTracer
+          (Random.mkStdGen 0) snock SimSnocket.makeFDBearer connStateIdSupply (\_ -> pure ())
+          listening Nothing ([] :: [Int]) (pure (\_ -> pure [])) timeLimitsHandshake
+          (AcceptedConnectionsLimit maxBound maxBound 0)
+          (\_ _ _ -> Snocket.connect snock client addr0)
+        record EvReturned
+    -- After the Server scope and the test's own sockets are closed, give a
+    -- still-pending admission worker a bounded chance to run its include.
+    _ <- timeout 20 $ atomically $
+      readTVar events >>= check . elem EvInclude . map snd
+    threadDelay 1
+    reverse <$> readTVarIO events
+
+explore :: ExplorationOptions -> ExplorationOptions
+explore o = o { explorationScheduleBound = 20000, explorationBranching = 20 }
+
+-- | Same POR bounds as the baseline, now requiring strict shutdown.
+prop_default_IOSimPOR :: Property
+prop_default_IOSimPOR =
+  exploreSimTrace explore (exploreRaces >> lateAdmissionSim) $ \_ tr ->
+    case traceResult True tr of
+      Left err  -> counterexample (show err) False
+      Right evs -> counterexample (show evs) (not (lateInclude evs))
+
+prop_lateAdmission :: Property
+prop_lateAdmission =
+  case traceResult True (runSimTrace lateAdmissionSim) of
+    Left err  -> counterexample (show err) False
+    Right evs -> counterexample (show evs) (EvInclude `elem` map snd evs .&&. not (lateInclude evs))
+
+-- | The CM finally has run and Server.with has returned; the include then
+-- forks a handler (a fresh Unnegotiated Inbound connection) that runs until
+-- its own handshake timeout and returns Disconnected.
+prop_direct :: Property
+prop_direct =
+  case traceResult False (runSimTrace directSim) of
+    Left err  -> counterexample (show err) False
+    Right evs -> counterexample (unlines (map show evs)) $
+      let after = dropWhile ((/= EvReturned) . snd) evs
+      in    EvShutdown `elem` map snd (takeWhile ((/= EvReturned) . snd) evs)
+       .&&. lateInclude evs
+       .&&. any (isForked . snd) after
+       .&&. any ((== EvResult "Disconnected") . snd) after
+  where
+    isForked (EvTransition t) = "UnknownConnectionSt -> UnnegotiatedSt Inbound" `isInfixOf` t
+    isForked _                = False
+
+    directSim :: forall s. IOSim s [(Time, AdmissionEvent)]
+    directSim =
+      SimSnocket.withSnocket nullTracer SimSnocket.noAttenuation Map.empty $ \snock _ -> do
+        events <- newTVarIO []
+        let record e = getMonotonicTime >>= \t -> atomically (modifyTVar events ((t, e) :))
+            cmTracer = mkTracer $ \(WithName _ ev) -> case ev of
+              CM.TrShutdown             -> record EvShutdown
+              CM.TrIncludeConnection {} -> record EvInclude
+              _                         -> pure ()
+            trTracer = mkTracer $ \(WithName _ tr) -> record (EvTransition (show tr))
+            addr0 = TestAddress (0 :: Int)
+            addr2 = TestAddress 2
+            addr3 = TestAddress 3
+        bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \listening -> do
+          Snocket.bind snock listening addr0
+          Snocket.listen snock listening
+          connStateIdSupply <- atomically $ CM.newConnStateIdSupply (Proxy @(IOSim s))
+          cm <- withBidirectionalConnectionManager
+              "server" simTimeouts nullTracer trTracer cmTracer nullTracer Mux.nullTracers nullTracer
+              (Random.mkStdGen 0) snock SimSnocket.makeFDBearer connStateIdSupply (\_ -> pure ())
+              listening Nothing ([] :: [Int]) (pure (\_ -> pure [])) timeLimitsHandshake
+              (AcceptedConnectionsLimit maxBound maxBound 0)
+              (\connectionManager _ _ -> pure connectionManager)
+          record EvReturned
+          bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \lst2 -> do
+            Snocket.bind snock lst2 addr2
+            Snocket.listen snock lst2
+            bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \client -> do
+              Snocket.bind snock client addr3
+              withAsync (Snocket.connect snock client addr2) $ \_ -> do
+               (accepted, _) <- Snocket.accept snock lst2 >>= runAccept
+               case accepted of
+                 AcceptFailure err -> record (EvResult ("accept failure: " ++ show err))
+                 Accepted fd remote -> do
+                   r <- try @_ @SomeException
+                          (includeInboundConnection cm maxBound fd
+                             (ConnectionId { localAddress = addr2, remoteAddress = remote }))
+                   record (EvResult (either show resultName r))
+               threadDelay 1
+               reverse <$> readTVarIO events
+      where
+        resultName Connected {}    = "Connected"
+        resultName Disconnected {} = "Disconnected"
+
+
+data ExitMode = Return | ActionError | IGFirst | AcceptError | ExternalCancellation
+  deriving (Eq, Show)
+
+-- | A single trace through the actual Server accept/admission and production
+-- handshake handler. Pause admission after map publication, then let teardown
+-- stop the listener. It must join admission without cancelling it; only then
+-- may CM shutdown run. This complements the first-step POR schedules above.
+prop_admissionWorkerJoinsBeforeShutdown :: ExitMode -> Property
+prop_admissionWorkerJoinsBeforeShutdown exitMode = case traceResult True (runSimTrace (timeout 60 workerSim)) of
+  Left err -> counterexample (show err) False
+  Right r  -> r === Just (True, True, True, True, True)
+  where
+    workerSim :: forall s. IOSim s (Bool, Bool, Bool, Bool, Bool)
+    workerSim = SimSnocket.withSnocket nullTracer SimSnocket.noAttenuation Map.empty $ \snock _ -> do
+      worker <- newEmptyTMVarIO
+      entered <- newEmptyTMVarIO
+      release <- newEmptyTMVarIO
+      listenerStopped <- newEmptyTMVarIO
+      shutdown <- newTVarIO False
+      paused <- newTVarIO False
+      births <- newTVarIO (0 :: Int)
+      let local = TestAddress (0 :: Int)
+          remote = TestAddress 1
+          cmTracer = mkTracer $ \(WithName _ ev) -> case ev of
+            CM.TrIncludeConnection {} -> myThreadId >>= atomically . putTMVar worker
+            CM.TrShutdown -> atomically $ writeTVar shutdown True
+            CM.TrConnectionManagerCounters {} -> do
+              tid <- myThreadId
+              mw <- atomically $ tryReadTMVar worker
+              first <- atomically $ do
+                seen <- readTVar paused
+                if mw == Just tid && not seen
+                  then writeTVar paused True >> pure True
+                  else pure False
+              when first $ do
+                masking <- getMaskingState
+                atomically $ putTMVar entered (masking == Unmasked)
+                atomically $ takeTMVar release
+            _ -> pure ()
+          transitions = mkTracer $ \(WithName _ (TransitionTrace _ tr)) -> case toState tr of
+            UnnegotiatedSt Inbound -> atomically $ modifyTVar births (+1)
+            _ -> pure ()
+          transport = snock { Snocket.close = \fd -> do
+            void $ atomically $ tryPutTMVar listenerStopped ()
+            Snocket.close snock fd,
+            Snocket.accept = \fd -> do
+              first <- Snocket.accept snock fd
+              pure $ Accept $ do
+                (accepted, next) <- runAccept first
+                let failed = Accept $ do
+                      _ <- atomically $ readTMVar entered
+                      pure (AcceptFailure (toException (userError "accept failure")), next)
+                pure (accepted, if exitMode == AcceptError then failed else next)
+            }
+      bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \listening -> do
+        Snocket.bind snock listening local
+        Snocket.listen snock listening
+        supply <- atomically $ CM.newConnStateIdSupply (Proxy @(IOSim s))
+        bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \client -> do
+          Snocket.bind snock client remote
+          let server = withBidirectionalConnectionManager
+                "server" simTimeouts nullTracer transitions cmTracer nullTracer Mux.nullTracers nullTracer
+                (Random.mkStdGen 0) transport SimSnocket.makeFDBearer supply (\_ -> pure ())
+                listening Nothing ([] :: [Int]) (pure (\_ -> pure [])) timeLimitsHandshake
+                (AcceptedConnectionsLimit maxBound maxBound 0)
+                (\_ _ ig -> do
+                  Snocket.connect snock client local
+                  original <- atomically $ readTMVar entered
+                  case exitMode of
+                    Return -> pure original
+                    ActionError -> throwIO (userError "action failure")
+                    IGFirst -> cancel ig >> atomically retry
+                    _ -> atomically retry)
+          withAsync server $ \scope ->
+           withAsync (when (exitMode == ExternalCancellation) $
+             atomically (readTMVar entered) >> cancel scope) $ \canceller -> do
+            originalMask <- atomically $ readTMVar entered
+            atomically $ takeTMVar listenerStopped
+            threadDelay 1
+            waiting <- isNothing <$> atomically (pollSTM scope)
+            beforeCM <- not <$> readTVarIO shutdown
+            atomically $ putTMVar release ()
+            result <- waitCatch scope
+            wait canceller
+            let expectedExit = either (const (exitMode /= Return)) (const (exitMode == Return)) result
+            n <- readTVarIO births
+            stopped <- readTVarIO shutdown
+            pure (waiting, beforeCM, originalMask, n == 1 && stopped, expectedExit)
+
+
+--
+-- Handler completion during shutdown
+--
+
+-- The transport and handshake are simulated. The server and connection
+-- manager run their real admission, cleanup, and shutdown code.
+
+-- A synchronous failure in the supplied withBuffer acquisition, after Connected.
+data BufferFailure = BufferFailure deriving (Eq, Show)
+instance Exception BufferFailure
+
+data ShutdownEvent = AdmissionObserved | BufferFailed | Cleanup | SocketClosed
+        | CleanupCounters | Shutdown | CMReturned | HandlerJoined | PublicationRolledBack
+  deriving (Eq, Show)
+
+data Report = Report {
+    shutdownWaited :: Bool,
+    admitted :: Bool,
+    cleanupMasked :: Bool,
+    emptyBeforeReturn :: Bool,
+    closeCount :: Int,
+    resultBeforeReturn :: String,
+    resultAfterReturn :: String,
+    resultAfterRelease :: String,
+    events :: [ShutdownEvent]
+  } deriving (Eq, Show)
+
+resultName :: Maybe (Either SomeException ()) -> String
+resultName Nothing = "pending"
+resultName (Just (Right ())) = "normal"
+resultName (Just (Left err))
+  | Just BufferFailure <- fromException err = "BufferFailure"
+  | otherwise = show err
+
+-- | Direct-CM admission is explicitly joined. The full Server case uses its
+-- own accept/admission worker and observes IG receiving the connection. Only
+-- CM allocates handlers, mutates the map, cleans up and shuts down.
+data Progress = Recover | BlockCleanup | Unpublished | FullQueue | Rollback deriving Eq
+
+shutdownSim :: forall s. Bool -> Bool -> Progress -> IOSim s Report
+shutdownSim useServer pauseCleanup progress = do
+  let releaseCleanup = progress /= BlockCleanup
+      failBeforePublication = progress == Unpublished
+      queuePressure = progress == FullQueue
+  publishGate <- newEmptyTMVarIO
+  allHandlers <- newTVarIO ([] :: [Async (IOSim s) ()])
+  acceptedCount <- newTVarIO (0 :: Int)
+  notifiedCount <- newTVarIO (0 :: Int)
+  logVar <- newTVarIO []
+  closes <- newTVarIO (0 :: Int)
+  handlerVar <- newEmptyTMVarIO
+  failGate <- newEmptyTMVarIO
+  tailEntered <- newEmptyTMVarIO
+  tailRelease <- newEmptyTMVarIO
+  shutdownEntered <- newEmptyTMVarIO
+  stoppedGate <- newEmptyTMVarIO
+  governor <- newEmptyTMVarIO
+  announced <- newEmptyTMVarIO
+  mux <- Mux.new Mux.nullTracers Nothing []
+  controls <- traverse newTVarIO (pure Continue)
+  let fixture = CH.Handle mux (pure []) controls Duplex
+      record e = atomically $ modifyTVar logVar (++ [e])
+      local = TestAddress 0
+      remote = TestAddress 1
+      key = ConnectionId local remote
+      acceptOne = Accept $ do
+        n <- atomically $ do
+          n <- readTVar acceptedCount
+          check (n < if queuePressure then 101 else 1)
+          writeTVar acceptedCount (n+1)
+          pure (n+1)
+        let peer = TestAddress n
+        pure (Accepted peer peer, acceptOne)
+      transport :: Snocket (IOSim s) Addr Addr
+      transport = Snocket {
+        getLocalAddr = const (pure local), getRemoteAddr = pure,
+        addrFamily = const TestFamily,
+        open = const (fail "unexpected open"),
+        openToConnect = const (fail "unexpected outbound open"),
+        connect = \_ _ -> fail "unexpected connect",
+        bind = \_ _ -> fail "unexpected bind",
+        listen = const (fail "unexpected listen"),
+        accept = const (pure acceptOne),
+        close = \socket -> do
+          when (socket == remote) $ do
+            atomically $ modifyTVar closes (+1)
+            record SocketClosed
+      }
+      -- Match the source's successful promise -> withBuffer ordering. The
+      -- handshake and handle are fixtures; no real mux or buffer is allocated.
+      handler :: ConnectionHandler Mx.InitiatorResponderMode () Addr Addr (CH.Handle Mx.InitiatorResponderMode () (ResponderContext Addr) DataFlow ByteString (IOSim s) () ()) Void () DataFlow (IOSim s)
+      handler = ConnectionHandler (WithInitiatorResponderMode body body)
+        where
+          body _ _ writer _ _ _ withBuffer = MaskedAction $ \unmask -> do
+            when queuePressure $ atomically $ readTMVar publishGate
+            when failBeforePublication $ throwIO BufferFailure
+            atomically $ writePromise writer (Right (HandshakeConnectionResult fixture ((), Duplex)))
+            unmask $ atomically $ takeTMVar failGate
+            withBuffer $ \_ -> fail "buffer callback must not run"
+      cmTracer = mkTracer $ \event -> case event of
+        CM.TrShutdown -> say "CM shutdown" >> record Shutdown >> atomically (putTMVar shutdownEntered ())
+        CM.TrConnectionCleanup _ -> record Cleanup
+        CM.TrConnectionManagerCounters _ -> do
+          -- Admission also traces counters: pause only the physical handler.
+          tid <- myThreadId
+          mh <- atomically $ tryReadTMVar handlerVar
+          case mh of
+            Just h | asyncThreadId h == tid -> do
+              masking <- getMaskingState
+              record CleanupCounters
+              atomically $ putTMVar tailEntered (masking == MaskedUninterruptible)
+              when pauseCleanup $ atomically $ takeTMVar tailRelease
+            _ -> pure ()
+        _ -> pure ()
+      transitions = mkTracer $ \(TransitionTrace _ tr) -> case toState tr of
+        Known (CM.UnnegotiatedState Inbound _ h) -> do
+          atomically $ do
+            modifyTVar allHandlers (h :)
+            void $ tryPutTMVar handlerVar h
+          -- This source callback is after fork/registration and before map
+          -- publication. Its exception makes modifyTMVar restore the old map.
+          when (progress == Rollback) $ throwIO BufferFailure
+        _ -> pure ()
+  supply <- atomically $ CM.newConnStateIdSupply Proxy
+  rawInfo <- newInformationChannel
+  let info = rawInfo {
+        InfoChannel.writeMessage = \message -> do
+          InfoChannel.writeMessage rawInfo message
+          modifyTVar notifiedCount (+1),
+        InfoChannel.readMessages = do
+          -- Let the governor's final drain finish before publication. After
+          -- publication starts, require a full queue before Server drains it.
+          publishing <- not . isNothing <$> tryReadTMVar publishGate
+          when (queuePressure && publishing) $
+            readTVar notifiedCount >>= check . (>= 100)
+          InfoChannel.readMessages rawInfo
+      }
+  let withCM selectedHandler = CM.with CM.Arguments {
+        CM.tracer = cmTracer, CM.trTracer = transitions,
+        CM.ipv4Address = Nothing, CM.ipv6Address = Nothing,
+        CM.addressType = const (Just IPv4Address), CM.snocket = transport,
+        CM.makeBearer = MakeBearer $ \_ _ _ -> fail "unexpected bearer",
+        CM.withBuffer = \_ -> record BufferFailed >> throwIO BufferFailure,
+        CM.configureSocket = \_ _ -> fail "unexpected configuration",
+        CM.connectionDataFlow = id, CM.prunePolicy = \_ _ _ -> Set.empty,
+        CM.stdGen = Random.mkStdGen 0,
+        CM.connectionsLimits = AcceptedConnectionsLimit 200 200 0,
+        CM.timeWaitTimeout = 1, CM.outboundIdleTimeout = 1,
+        CM.updateVersionData = \a _ -> a, CM.connStateIdSupply = supply,
+        CM.classifyHandlerError = const HandshakeFailure
+      } (InResponderMode info) selectedHandler
+      withOwner callback
+        | useServer = Server.with Server.Arguments {
+            Server.sockets = local :| [], Server.snocket = transport,
+            Server.tracer = mkTracer $ \e -> case e of
+              Server.TrServerStopped -> say "Server stopped" >> atomically (putTMVar stoppedGate ())
+              _ -> pure (),
+            Server.connectionLimits = AcceptedConnectionsLimit 200 200 0,
+            Server.inboundGovernorArgs = IG.Arguments {
+              IG.transitionTracer = nullTracer, IG.tracer = mkTracer $ \e -> case e of
+                IG.TrNewConnection {} -> atomically $ putTMVar announced ()
+                _ -> pure (),
+              IG.debugTracer = nullTracer, IG.connectionDataFlow = id,
+              IG.infoChannel = info, IG.idleTimeout = Nothing,
+              IG.withConnectionManager = withCM,
+              IG.mkConnectionHandler = const handler
+            }
+          } (\ig _ cm -> atomically (putTMVar governor ig) >> callback cm)
+        | otherwise = withCM handler callback
+      owner = withOwner $ \cm -> if progress == Rollback then do
+        r <- withAsync (includeInboundConnection cm 10 remote key) waitCatch
+        h <- atomically $ readTMVar handlerVar
+        empty <- atomically $ Map.null . CM.getConnMap <$> readState cm
+        pending <- isNothing <$> atomically (pollSTM h)
+        let failed = case r of
+              Left err -> fromException err == Just BufferFailure
+              Right _ -> False
+        record PublicationRolledBack
+        pure (failed && empty && pending, False, empty, 0, "pending")
+       else if queuePressure then atomically retry
+       else if failBeforePublication then do
+        h <- atomically $ readTMVar handlerVar
+        result <- waitCatch h
+        empty <- atomically $ Map.null . CM.getConnMap <$> readState cm
+        pure (False, False, empty, 1, resultName (Just result))
+       else do
+        connected <- if useServer
+          then atomically (takeTMVar announced) >> threadDelay 1 >> pure True
+          else do
+            r <- withAsync (includeInboundConnection cm 10 remote key) wait
+            pure $ case r of
+              Connected actual _ _ -> actual == key
+              _ -> False
+        record AdmissionObserved
+        state <- atomically $ CM.getConnMap <$> readState cm
+        let expected = Map.singleton remote (Map.singleton (CM.LocalAddr local) (InboundIdleSt Duplex))
+        h <- atomically $ readTMVar handlerVar
+        pending <- isNothing <$> atomically (pollSTM h)
+        atomically $ putTMVar failGate ()
+        masked <- atomically $ takeTMVar tailEntered
+        -- Same observation delay in both cases. No join/cancel forces the control
+        -- to finish: its tracer returns immediately, so its Async can complete.
+        threadDelay 1
+        empty <- atomically $ Map.null . CM.getConnMap <$> readState cm
+        nclose <- readTVarIO closes
+        before <- resultName <$> atomically (pollSTM h)
+        pure (connected && state == expected && pending, masked, empty, nclose, before)
+  (waited, (ok, masked, empty, nclose, before)) <- withAsync owner $ \scope -> do
+    -- Ensure admissions publish only after the consumer has exited.
+    when queuePressure $ do
+      atomically $ readTVar allHandlers >>= check . (== 101) . length
+      atomically (readTMVar governor) >>= cancel
+      atomically $ takeTMVar stoppedGate
+      atomically $ putTMVar publishGate ()
+    atomically $ takeTMVar shutdownEntered
+    -- A separate observer releases the callback only after checking that CM
+    -- cannot return while the map is empty and its historical result is absent.
+    threadDelay 1
+    pendingScope <- isNothing <$> atomically (pollSTM scope)
+    when (pauseCleanup && releaseCleanup) $ atomically $ putTMVar tailRelease ()
+    report <- if queuePressure
+      then do
+        outcome <- waitCatch scope
+        count <- readTVarIO notifiedCount
+        handlers <- readTVarIO allHandlers
+        (notifications, results) <- atomically $
+          (,) <$> InfoChannel.readMessages rawInfo <*> traverse pollSTM handlers
+        let governorCancelled = case outcome of
+              Left err -> fromException err == Just AsyncCancelled
+              Right _  -> False
+        unless (governorCancelled && count == 101 && null notifications
+                && all (not . isNothing) results) $
+          fail ("Incomplete shutdown after governor exit: " ++ show (outcome, count, length notifications))
+        pure (True, False, True, 0, "pending")
+      else wait scope
+    pure (pendingScope == pauseCleanup, report)
+  record CMReturned
+  h <- atomically $ readTMVar handlerVar
+  after <- resultName <$> atomically (pollSTM h)
+  final <- resultName . Just <$> waitCatch h
+  record HandlerJoined
+  evs <- readTVarIO logVar
+  actualMask <- if progress == Rollback then atomically (readTMVar tailEntered) else pure masked
+  actualCloses <- readTVarIO closes
+  pure (Report (waited && actualCloses == 1) ok
+        (if progress == Rollback then actualMask else masked) empty nclose before after final evs)
+
+-- Strict IOSim shutdown rejects any remaining physical thread.
+prop_replay :: Bool -> Bool -> Property
+prop_replay server paused =
+  let observed = traceResult True (runSimTrace (timeout 10 (shutdownSim server paused Recover)))
+      readiness = if paused then "pending" else "BufferFailure"
+      expected = Report True True True True 1 readiness "BufferFailure" "BufferFailure"
+        [AdmissionObserved, BufferFailed, Cleanup, SocketClosed,
+         CleanupCounters, Shutdown, CMReturned, HandlerJoined]
+  in counterexample (show observed) $ case observed of
+       Right r -> r === Just expected
+       Left _  -> property False
+
+quiescentShutdownTests :: TestTree
+quiescentShutdownTests = testGroup "QuiescentShutdown"
+  [ testProperty "paused cleanup: CM waits for historical result" (once (prop_replay False True))
+  , testProperty "no-pause control: completed result" (once (prop_replay False False))
+  , testProperty "Server self-purge: empty map still waits" (once (prop_replay True True))
+  , testProperty "Server self-purge control: completed result" (once (prop_replay True False))
+  , testProperty "permanently blocked cleanup prevents CM return" (once (prop_blocked False))
+  , testProperty "permanently blocked cleanup prevents Server return" (once (prop_blocked True))
+  , testProperty "admission joins after handler exits without publishing" (once prop_unpublished)
+  , testProperty "admissions join with a full queue after IG exits" (once prop_queue)
+  , testProperty "pre-publication rollback retains physical handler" (once prop_rollback)
+  ]
+
+-- These are failed progress scenarios, not quiescent shutdown results. IOSim
+-- detects the permanently closed gates; a wall-clock watchdog is not recovery.
+prop_blocked :: Bool -> Property
+prop_blocked server =
+  let tr = runSimTrace (shutdownSim server True BlockCleanup)
+  in case traceResult False tr of
+       Left err -> counterexample (show err) $
+         "Deadlock" `isInfixOf` show err .&&.
+         ("CM shutdown" `elem` selectTraceEventsSay' tr)
+       Right r -> counterexample (show r) False
+
+prop_unpublished :: Property
+prop_unpublished =
+  case traceResult True (runSimTrace (timeout 10 (shutdownSim True False Unpublished))) of
+    Right (Just report) -> counterexample (show report) $
+      emptyBeforeReturn report
+      && resultBeforeReturn report == "BufferFailure"
+      && resultAfterReturn report == "BufferFailure"
+    observed -> counterexample (show observed) False
+
+prop_queue :: Property
+prop_queue =
+  case traceResult True (runSimTrace (timeout 10 (shutdownSim True False FullQueue))) of
+    Right (Just _) -> property True
+    observed -> counterexample (show observed) False
+
+prop_rollback :: Property
+prop_rollback =
+  let tr = runSimTrace (shutdownSim False False Rollback)
+      expected = Report True True True True 0 "pending" "AsyncCancelled" "AsyncCancelled"
+        [PublicationRolledBack, Shutdown, Cleanup, SocketClosed,
+         CleanupCounters, CMReturned, HandlerJoined]
+  in case traceResult True tr of
+       Left err -> counterexample (show err) False
+       Right r -> r === expected
 
 
 --
