@@ -1481,11 +1481,11 @@ On every node-to-node version, the size of a transaction announced in
 \MsgReplyTxIds{} MUST be at most \texttt{65540} bytes.  If a client announces
 a larger transaction, the server SHOULD tear down the connection.
 
-The bound is far above the maximal size of a valid transaction, and every
-version was already limited by it: the ingress size limit of the mini-protocol
-(table~\ref{table:node-to-node-ingress-buffer-limits}) is derived from it, so a much
-larger \MsgReplyTxs{} overflows the ingress buffer and the connection is torn
-down.  Increasing the bound requires a new node-to-node version, since nodes
+The bound is far above the maximal size of a valid transaction. On every
+version, the responder's ingress buffer limit also depends on this bound
+(table~\ref{table:node-to-node-ingress-buffer-limits}). The mux closes the
+connection if a \MsgReplyTxs{} would overflow that buffer.
+Increasing the bound requires a new node-to-node version, since nodes
 running older versions disconnect from a client which announces a larger
 transaction.
 
@@ -2258,26 +2258,31 @@ assigned to each node-to-node mini-protocol.
 
 \subsection{Node-to-node mux ingress buffer size limits}
 
-Ingress buffer is the buffer which holds received data for a given
-mini-protocol.  It is an internal detail of the multiplexer. Each
-implementation should define its ingress buffer size limits.  Here we specify
-the default choices we made for Cardano Node.  These limits depend on how much
-pipelining depth a given mini-protocol can do.  This is an internal
-implementation detail since the amount of pipelining is controlled by the peer
-who owns its ingress buffer.
+Each implementation chooses how many unread payload bytes its mux will buffer
+for each local mini-protocol role. Table~\ref{table:node-to-node-ingress-buffer-limits}
+gives the Cardano Node defaults.  Tx-Submission reverses the usual request direction.
+The initiator receives requests for transaction IDs and bodies, and the
+responder receives the replies.
+
+The Handshake runs directly on the bearer before the mux starts. The Peer-Sharing
+and Peras limits apply when the peers negotiate those protocols.
 
 \begin{table}[ht]
   \begin{center}
-    \begin{tabular}{l|r}
-      \header{mini-protocol}                            & \header{ingress size limit in bytes} \\\hline
-      \hyperref[handshake-protocol]{Handshake}          &  - \\
-      \hyperref[chain-sync-protocol]{Chain-Sync}        &  $462\,000$ \\
-      \hyperref[block-fetch-protocol]{Block-Fetch}      &  $230\,686\,940$ \\
-      \hyperref[tx-submission-protocol2]{Tx-Submission} &  $721\,424$ \\
-      \hyperref[keep-alive-protocol]{Keep-Alive}        &  $1\,408$ \\
-      \hyperref[peer-sharing-protocol]{Peer-Sharing}    &  $5\,760$ \\
+    \begin{tabular}{l|r|r}
+      \header{mini-protocol}                            & \header{initiator ingress (bytes)} & \header{responder ingress (bytes)} \\\hline
+      \hyperref[handshake-protocol]{Handshake}          & --             & --         \\
+      \hyperref[chain-sync-protocol]{Chain-Sync}        & $462\,000$     & $72\,088$  \\
+      \hyperref[block-fetch-protocol]{Block-Fetch}      & $23\,068\,694$ & $72\,088$  \\
+      \hyperref[tx-submission-protocol2]{Tx-Submission} & $72\,088$      & $721\,424$ \\
+      \hyperref[keep-alive-protocol]{Keep-Alive}        & $1\,408$       & $1\,408$   \\
+      \hyperref[peer-sharing-protocol]{Peer-Sharing}    & $5\,760$       & $1\,584$   \\
+      \href{https://tweag.github.io/cardano-peras/peras-design.pdf\#nameddest=subsection.2.6.2}
+        {Peras Certificate Diffusion}                   & $220\,000$     & $220\,000$ \\
+      \href{https://tweag.github.io/cardano-peras/peras-design.pdf\#nameddest=subsection.2.6.1}
+        {Peras Vote Diffusion}                          & $55\,000$      & $55\,000$  \\
     \end{tabular}
-    \caption{Mux ingress buffer sizes for each mini-protocol}
+    \caption{Default node-to-node mux ingress buffer limits}
     \label{table:node-to-node-ingress-buffer-limits}
   \end{center}
 \end{table}
