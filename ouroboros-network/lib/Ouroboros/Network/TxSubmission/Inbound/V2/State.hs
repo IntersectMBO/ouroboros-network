@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns        #-}
+{-# LANGUAGE MultiWayIf          #-}
 {-# LANGUAGE NamedFieldPuns      #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -528,10 +529,16 @@ pickRequestTxsAction ctx@PeerActionContext { pacNow, pacPolicy, pacPeerState, pa
     -- Respects 'maxOutstandingTxBatchesPerPeer', 'txsSizeInflightPerPeer' and
     -- 'txsSizePerBatch' policy constraints.
     pickTxsToRequest =
-      if StrictSeq.length (peerRequestedTxBatches pacPeerState) >=
+      if | null (peerAvailableTxIds pacPeerState)
+         -> ([], 0, sharedTxTable pacSharedState)
+
+         | StrictSeq.length (peerRequestedTxBatches pacPeerState)
+           >=
            maxOutstandingTxBatchesPerPeer pacPolicy
-         then ([], 0, sharedTxTable pacSharedState)
-         else go IntSet.empty [] 0 (sharedTxTable pacSharedState) candidates
+         -> ([], 0, sharedTxTable pacSharedState)
+
+         | otherwise
+         -> go IntSet.empty [] 0 (sharedTxTable pacSharedState) candidates
       where
         leaseUntil = addTime (interTxSpace pacPolicy) pacNow
 
