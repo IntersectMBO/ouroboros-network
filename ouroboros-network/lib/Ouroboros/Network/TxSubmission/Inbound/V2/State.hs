@@ -552,7 +552,6 @@ pickRequestTxsAction ctx@PeerActionContext { pacNow, pacPolicy, pacPeerState, pa
           [ (k, txSize)
           | TxKey k <- toList (peerUnacknowledgedTxIds pacPeerState)
           , IntSet.notMember k (peerRequestedTxs pacPeerState)
-          , IntMap.notMember k (peerDownloadedTxs pacPeerState)
           , Just txSize <- [IntMap.lookup k (peerAvailableTxIds pacPeerState)]
           ]
 
