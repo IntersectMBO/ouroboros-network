@@ -1829,7 +1829,13 @@ handleReceivedTxIds mempoolHasTx now policy requestedTxIds txidsAndSizes
               -- so the next walk does not doom it again at once on its old
               -- claimable time.
               ( txKey : unacknowledgedAcc
-              , IntMap.insert k txSize availableAcc
+              , -- A repeated advertisement may name a body already buffered.
+                -- Keep its key out of the available map, to enforce the
+                -- invariant that `peerDownloadedTxs` and `peerAvailableTxIds`
+                -- are disjoint
+                if IntMap.member k (peerDownloadedTxs peerState)
+                  then availableAcc
+                  else IntMap.insert k txSize availableAcc
               , case txDoom entry of
                   Doomed ->
                     sharedAcc' {
