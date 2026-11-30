@@ -3317,7 +3317,7 @@ prop_registry_releaseOwn (NonEmpty counts) (InfiniteList leaves _) =
       registry <- noRootsRegistry (mkStdGen 7)
       peers <- forM counts $ \n -> do
         cell <- newTVarIO (counted n)
-        key  <- atomically (registerPeerCells registry (1 :: Int) cell =<< newTVar emptyPeerTxInFlight)
+        key  <- atomically (registerPeerCells registry peerAddr cell =<< newTVar emptyPeerTxInFlight)
         pure (key, cell)
       forM_ (zip peers leaving) $ \((key, cell), leaves') ->
         when leaves' $ atomically (retirePeerCounters retired registry key cell)
@@ -3325,7 +3325,7 @@ prop_registry_releaseOwn (NonEmpty counts) (InfiniteList leaves _) =
       s     <- txsReceived <$> snapshotCountersWith atomically retired registry
       -- a reconnect under the same address after the releases
       reconnectCell <- newTVarIO (counted 1)
-      key'          <- atomically (registerPeerCells registry (1 :: Int) reconnectCell
+      key'          <- atomically (registerPeerCells registry peerAddr reconnectCell
                                      =<< newTVar emptyPeerTxInFlight)
       still' <- Map.keys <$> readTVarIO (registeredPeers registry)
       s'     <- txsReceived <$> snapshotCountersWith atomically retired registry
@@ -3340,7 +3340,8 @@ prop_registry_releaseOwn (NonEmpty counts) (InfiniteList leaves _) =
         .&&. counterexample "a reconnect's count is added once"
                (s' === s + 1)
   where
-    leaving = take (length counts) leaves
+    leaving  = take (length counts) leaves
+    peerAddr = 1 :: Int
 
 -- | A counters accumulator with that many txs received.
 counted :: Word64 -> TxSubmissionCountersAcc
