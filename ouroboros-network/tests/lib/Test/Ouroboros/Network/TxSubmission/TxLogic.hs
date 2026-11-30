@@ -1195,17 +1195,13 @@ newtype ArbPeerTxLocalState = ArbPeerTxLocalState (PeerTxLocalState (Tx TxId))
 --   branch.
 -- * 'TxIdMempool' - mempool-known and not previously in 'sharedTxTable',
 --   hits the mempool branch with a @Nothing@ lookup.
--- * 'TxIdMempoolResolvesActive' - mempool-known and pre-seeded into
---   'sharedTxTable' as advertised by some other peer, hits the mempool
---   branch with a @Just@ lookup and therefore triggers
---   'removeAdvertisingPeersForResolvedTxExcept' + peer wake-up. Production
---   only hits this when a tx reached the mempool via the local
---   tx-submission interface after remote peers had already advertised the
---   txid, so it is deliberately rare in the generator.
+-- * 'TxIdBuffered' - already active and buffered by this peer. Its
+--   re-advertisement must keep the body out of the available map.
 data TxIdGroupTag
   = TxIdNew
   | TxIdRetained
   | TxIdMempool
+  | TxIdBuffered
   deriving (Eq, Ord, Show)
 
 instance Arbitrary TxIdGroupTag where
@@ -1213,6 +1209,7 @@ instance Arbitrary TxIdGroupTag where
     [ (12, pure TxIdNew)
     , (4,  pure TxIdRetained)
     , (4,  pure TxIdMempool)
+    , (4,  pure TxIdBuffered)
     ]
 
 instance Arbitrary ArbTxDecisionPolicy where
@@ -1352,10 +1349,12 @@ instance Arbitrary ArbSharedTxState where
 --     and the key is not added to 'pifAdvertised'.
 --   * 'TxIdMempool' - interned, moved straight to 'sharedRetainedTxs'
 --     and not added to 'pifAdvertised'.
+--   * 'TxIdBuffered' - already buffered by this peer; the body and entry
+--     stay as they were, and the key stays out of 'peerAvailableTxIds'.
 --
--- Pre-state is empty peer-local and an otherwise empty shared state with
--- the retained group seeded.  Asserts the combined invariant before and
--- after, plus per-group inclusion / exclusion in each piece of state.
+-- The retained and buffered groups are seeded before the reply. Asserts
+-- the combined invariant before and after, plus per-group inclusion /
+-- exclusion in each piece of state.
 prop_handleReceivedTxIds
   :: ArbTxDecisionPolicy
   -> NonEmptyList (TxId, Positive Int, TxIdGroupTag)
@@ -1376,16 +1375,18 @@ prop_handleReceivedTxIds (ArbTxDecisionPolicy policy) (NonEmpty taggedInput) =
     newGroup      = [ (txid, sz) | (txid, sz, TxIdNew)      <- normalised ]
     retainedGroup = [ (txid, sz) | (txid, sz, TxIdRetained) <- normalised ]
     mempoolGroup  = [ (txid, sz) | (txid, sz, TxIdMempool)  <- normalised ]
+    bufferedGroup = [ (txid, sz) | (txid, sz, TxIdBuffered) <- normalised ]
 
     mempoolHasTx :: TxId -> Bool
     mempoolHasTx txid = txid `Set.member` Set.fromList (fmap fst mempoolGroup)
 
-    sharedState0 = seedRetainedTxids policy retainedGroup emptySharedTxState
+    (bufferedState, peerInFlight0, sharedState0) =
+      seedBufferedTxids policy peerAddr bufferedGroup
+        (seedRetainedTxids policy retainedGroup emptySharedTxState)
 
     requestedToReply = fromIntegral (length txidsAndSizes)
     peerState0 :: PeerTxLocalState (Tx TxId)
-    peerState0   = emptyPeerTxLocalState { peerRequestedTxIds = requestedToReply }
-    peerInFlight0 = emptyPeerTxInFlight
+    peerState0   = bufferedState { peerRequestedTxIds = requestedToReply }
 
     (peerState', peerInFlight', sharedState') =
       handleReceivedTxIds mempoolHasTx now policy
@@ -1395,13 +1396,14 @@ prop_handleReceivedTxIds (ArbTxDecisionPolicy policy) (NonEmpty taggedInput) =
     keyOf txid = unTxKey (lookupKeyOrFail txid sharedState')
 
     expectedAdvertisedKeys =
-      IntSet.fromList [ keyOf txid | (txid, _) <- newGroup ]
+      IntSet.fromList [ keyOf txid | (txid, _) <- newGroup ++ bufferedGroup ]
 
     expectedAvailableTxIds =
       IntMap.fromList [ (keyOf txid, sz) | (txid, sz) <- newGroup ]
 
     expectedUnacked =
-      [ lookupKeyOrFail txid sharedState' | (txid, _) <- txidsAndSizes ]
+      toList (peerUnacknowledgedTxIds peerState0)
+        ++ [ lookupKeyOrFail txid sharedState' | (txid, _) <- txidsAndSizes ]
 
     retainUntil = retainDeadline (addTime (bufferedTxsMinLifetime policy) now)
 
@@ -1441,7 +1443,15 @@ prop_handleReceivedTxIds (ArbTxDecisionPolicy policy) (NonEmpty taggedInput) =
         , counterexample "leaked into pifAdvertised"
             (IntSet.notMember k (pifAdvertised peerInFlight'))
         ]
+
+    checkBuffered (txid, _) =
+      let key = lookupKeyOrFail txid sharedState0 in
+      counterexample ("buffered tx " ++ show txid) $
+        lookupEntryOrFail key sharedState' === lookupEntryOrFail key sharedState0
   in
+    checkCoverage $
+    cover 20 (not (null bufferedGroup)) "txids include buffered" $
+    cover 10 (not (null bufferedGroup) && not (null newGroup)) "buffered and fresh txids" $
     classify (not (null newGroup))      "txids include new"      $
     classify (not (null retainedGroup)) "txids include retained" $
     classify (not (null mempoolGroup))  "txids include mempool"  $
@@ -1454,9 +1464,13 @@ prop_handleReceivedTxIds (ArbTxDecisionPolicy policy) (NonEmpty taggedInput) =
           (pifAdvertised peerInFlight' === expectedAdvertisedKeys)
       , counterexample "peerRequestedTxIds was not consumed"
           (peerRequestedTxIds peerState' === 0)
+      , counterexample "buffered bodies are preserved"
+          (peerDownloadedTxs peerState' === peerDownloadedTxs peerState0)
       , conjoin (fmap checkNew newGroup)
       , conjoin (fmap checkRetained retainedGroup)
       , conjoin (fmap checkMempool mempoolGroup)
+      , conjoin (fmap checkBuffered bufferedGroup)
+      , combinedStateInvariant policy (Map.singleton peerAddr (peerState0, peerInFlight0)) sharedState0
       , combinedStateInvariantStep policy
           (Map.singleton peerAddr (peerState', peerInFlight'))
           sharedState0 sharedState'
@@ -1642,16 +1656,36 @@ unit_handleReceivedTxIds_advertisesExistingEntry step = do
 -- handleReceivedTxs
 --
 
+-- | An existing entry can be leased by another peer, already buffered by
+-- the advertiser, or under review. A buffered entry still has an attempt,
+-- while an entry under review has none, so these are separate cases.
+data RepeatedTxState = RepeatedTxLeased | RepeatedTxBuffered | RepeatedTxDoomed
+  deriving (Eq, Show)
+
+instance Arbitrary RepeatedTxState where
+  arbitrary = elements [RepeatedTxLeased, RepeatedTxBuffered, RepeatedTxDoomed]
+  shrink RepeatedTxLeased = []
+  shrink _                = [RepeatedTxLeased]
+
 -- | A peer coming to advertise an active entry, once or repeatedly within
 -- a reply or across two, writes nothing shared: the entry and the revision
 -- stay as they were, only the peer's own advertised set gains the key.
 -- Unless the entry is under review for abandonment: then the first reply
 -- clears the doom, one write, and the second writes nothing again.
-prop_handleReceivedTxIds_repeatCountsOnce :: Positive Int -> Bool -> Bool -> Property
-prop_handleReceivedTxIds_repeatCountsOnce (Positive repeats) secondReply doomed =
+-- If its body is already buffered, it stays buffered and unavailable.
+prop_handleReceivedTxIds_repeatCountsOnce :: Positive Int -> Bool -> RepeatedTxState -> Property
+prop_handleReceivedTxIds_repeatCountsOnce (Positive repeats) secondReply kind =
   let txid :: TxId
       txid = 7
-      existing0 = mkActiveSharedState [0] 0 [] [(txid, 256)]
+      policy = unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2
+      doomed   = kind == RepeatedTxDoomed
+      buffered = kind == RepeatedTxBuffered
+      leased   = kind == RepeatedTxLeased
+      (bufferedState, bufferedPif, bufferedShared) =
+        seedBufferedTxids policy 1 [(txid, 256)] emptySharedTxState
+      existing0
+        | buffered  = bufferedShared
+        | otherwise = mkActiveSharedState [0] 0 [] [(txid, 256)]
       k = unTxKey (lookupKeyOrFail txid existing0)
       -- an entry under review is claimable with nobody attempting it, as
       -- the sweep found it
@@ -1663,24 +1697,32 @@ prop_handleReceivedTxIds_repeatCountsOnce (Positive repeats) secondReply doomed 
       reply = replicate repeats (txid, 256)
       receive (ps, pif, st) =
         handleReceivedTxIds (const False) now
-                              (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2)
+                            policy
                             (fromIntegral (length reply)) reply
                             ps { peerRequestedTxIds = fromIntegral (length reply) }
                             pif st
-      (ps1, pif1, st1) = receive (emptyPeerTxLocalState :: PeerTxLocalState (Tx TxId), emptyPeerTxInFlight, existing)
+      ps0  = if buffered then bufferedState else emptyPeerTxLocalState
+      pif0 = if buffered then bufferedPif else emptyPeerTxInFlight
+      (ps1, pif1, st1) = receive (ps0, pif0, existing)
       -- The same peer advertising the txid again in a later reply, its
       -- state carried on.
       (ps2, pif2, st2) = if secondReply then receive (ps1, pif1, st1) else (ps1, pif1, st1)
       -- the leaseholder beside the advertiser: leasing and attempting the
-      -- entry, unless it is under review, when it only advertises it
+      -- entry, unless this peer has the body buffered or the entry is
+      -- under review, when the other peer only advertises it
       holderPif = emptyPeerTxInFlight
         { pifAdvertised = IntSet.singleton k
-        , pifLeased     = if doomed then IntSet.empty else IntSet.singleton k
-        , pifAttempting = if doomed then IntSet.empty else IntSet.singleton k }
-      peers2 = Map.fromList [ (1 :: PeerAddr, (ps2, pif2))
-                            , (0, (queuedPeerState (IntSet.singleton k), holderPif)) ]
+        , pifLeased     = if leased then IntSet.singleton k else IntSet.empty
+        , pifAttempting = if leased then IntSet.singleton k else IntSet.empty }
+      peers ps pif = Map.fromList [ (1 :: PeerAddr, (ps, pif))
+                                  , (0, (queuedPeerState (IntSet.singleton k), holderPif)) ]
+      expectedQueue = toList (peerUnacknowledgedTxIds ps0)
+                   ++ replicate (repeats * if secondReply then 2 else 1) (TxKey k)
   in counterexample (show (st1, st2)) $
-       cover 30 doomed "under review" $
+       checkCoverage $
+       cover 20 doomed "under review" $
+       cover 20 buffered "already buffered" $
+       cover 20 leased "leased by another peer" $
           -- a doomed entry is spared from the reply's time, not merely
           -- undoomed: the next walk would doom it again at once otherwise
           counterexample "the entry after the first reply"
@@ -1693,7 +1735,15 @@ prop_handleReceivedTxIds_repeatCountsOnce (Positive repeats) secondReply doomed 
             (sharedRevision st2 === sharedRevision st1)
      .&&. counterexample "the second reply" (wakesNobody st1 st2)
      .&&. counterexample "advertised" (pifAdvertised pif2 === IntSet.singleton k)
-     .&&. combinedStateInvariant (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2) peers2 st2
+     .&&. counterexample "available only when the body is not buffered"
+            (peerAvailableTxIds ps2 === if buffered then IntMap.empty else IntMap.singleton k 256)
+     .&&. counterexample "buffered bodies are preserved"
+            (peerDownloadedTxs ps2 === peerDownloadedTxs ps0)
+     .&&. counterexample "every advertisement adds a queue occurrence"
+            (toList (peerUnacknowledgedTxIds ps2) === expectedQueue)
+     .&&. combinedStateInvariant policy (peers ps0 pif0) existing
+     .&&. combinedStateInvariant policy (peers ps1 pif1) st1
+     .&&. combinedStateInvariant policy (peers ps2 pif2) st2
 
 -- | What became of a key this peer requested by the time the reply comes:
 -- still live; dead, its lookup entries gone; re-interned under a fresh
@@ -2213,7 +2263,9 @@ prop_handleReceivedTxIds_gateFromReply (ArbTxDecisionPolicy policy) (ArbTxIdRequ
 -- credited set when the request it answers went out off a slow tier of
 -- the peer's own, as a slow request or a source's, and not when it went
 -- out as a fast peer's; the keys credited before stay; a txid retained or
--- in the mempool already brings no key and credits nothing.
+-- in the mempool already brings no key and credits nothing. Re-advertising
+-- a buffered txid already advertised earns no new credit either, whether
+-- that key was credited before or not.
 prop_handleReceivedTxIds_credits
   :: ArbTxDecisionPolicy -> ArbTxIdRequest -> NonEmptyList (TxId, Positive Int, TxIdGroupTag) -> [Bool]
   -> Property
@@ -2228,34 +2280,52 @@ prop_handleReceivedTxIds_credits (ArbTxDecisionPolicy policy) (ArbTxIdRequest re
       newGroup      = [ txid | request /= AcksOnly, (txid, _, TxIdNew) <- normalised ]
       mempoolGroup  = [ txid | (txid, _, TxIdMempool) <- normalised ]
       retainedGroup = [ (txid, sz) | (txid, sz, TxIdRetained) <- normalised ]
+      bufferedGroup = [ (txid, sz) | (txid, sz, TxIdBuffered) <- normalised ]
       mempoolHasTx txid = txid `elem` mempoolGroup
-      sharedState0  = seedRetainedTxids policy retainedGroup emptySharedTxState
+      peerAddr = 1 :: PeerAddr
+      (bufferedState, peerInFlight0, sharedState0) =
+        seedBufferedTxids policy peerAddr bufferedGroup
+          (seedRetainedTxids policy retainedGroup emptySharedTxState)
+      bufferedKeys = pifAdvertised peerInFlight0
+      (bufferedFlags, earlierFlags) = splitAt (IntSet.size bufferedKeys) before0
       -- keys unacknowledged from earlier replies, some credited: above any
-      -- key this reply interns
-      earlier       = [ 1000 + i | (i, _) <- zip [0 :: Int ..] before0 ]
-      before        = IntSet.fromList [ k | (k, True) <- zip earlier before0 ]
+      -- key this reply interns. Buffered keys may also have credit already.
+      earlier       = [ sharedNextTxKey sharedState0 + length normalised + i
+                      | (i, _) <- zip [0 :: Int ..] earlierFlags ]
+      bufferedCredits = IntSet.fromList [ k | (k, True) <- zip (IntSet.toList bufferedKeys) bufferedFlags ]
+      before        = bufferedCredits `IntSet.union`
+                      IntSet.fromList [ k | (k, True) <- zip earlier earlierFlags ]
       asked         = fromIntegral (length txidsAndSizes)
       peerState0 :: PeerTxLocalState (Tx TxId)
-      peerState0    = emptyPeerTxLocalState {
+      peerState0    = bufferedState {
           peerRequestedTxIds      = asked,
-          peerUnacknowledgedTxIds = StrictSeq.fromList (map TxKey earlier),
+          peerUnacknowledgedTxIds = peerUnacknowledgedTxIds bufferedState
+                                <> StrictSeq.fromList (map TxKey earlier),
           peerCreditedTxIds       = before,
           peerTxIdRequests        = StrictSeq.singleton request
         }
-      (peerState', _, sharedState') =
+      (peerState', peerInFlight', sharedState') =
         handleReceivedTxIds mempoolHasTx now policy asked txidsAndSizes
-                            peerState0 emptyPeerTxInFlight sharedState0
+                            peerState0 peerInFlight0 sharedState0
       brought  = IntSet.fromList [ unTxKey (lookupKeyOrFail txid sharedState') | txid <- newGroup ]
       credits  = isSlowRequest request || request == TxIdsAsSource
       expected = if credits then before `IntSet.union` brought else before
+      bufferedReply = request /= AcksOnly && not (null bufferedGroup)
   in counterexample (show (request, peerCreditedTxIds peerState')) $
+       checkCoverage $
        cover 20 (isSlowRequest request) "a slow request" $
        cover 20 (request == TxIdsAsSource) "a source's request" $
        cover 20 (request == TxIdsOnFast) "a fast request" $
        cover 20 (not (IntSet.null before)) "keys credited before" $
        cover 20 (not (null newGroup) && length newGroup < length txidsAndSizes) "keys brought beside txids known already" $
+       cover 10 bufferedReply "buffered txids re-advertised" $
+       cover 5 (bufferedReply && not (IntSet.null bufferedCredits)) "buffered txids credited before" $
+       cover 5 (bufferedReply && not (IntSet.null (bufferedKeys `IntSet.difference` before))) "buffered txids not credited before" $
        counterexample "the credited keys" (peerCreditedTxIds peerState' === expected)
-       .&&. peerTxLocalStateInvariant policy peerState'
+       .&&. counterexample "buffered bodies are preserved"
+              (peerDownloadedTxs peerState' === peerDownloadedTxs peerState0)
+       .&&. combinedStateInvariant policy (Map.singleton peerAddr (peerState0, peerInFlight0)) sharedState0
+       .&&. combinedStateInvariantStep policy (Map.singleton peerAddr (peerState', peerInFlight')) sharedState0 sharedState'
 
 -- | Verifies that 'handleReceivedTxs' buffers requested bodies and
 -- releases omitted ones, decrementing 'txAttempt' for each.  The
@@ -6792,6 +6862,47 @@ seedRetainedTxids policy entries st0 =
     retainedKeys        = [ unTxKey (lookupKeyOrFail txid stInterned)
                           | (txid, _) <- entries
                           ]
+
+-- | Seed non-retained txids as bodies already fetched by one peer. The
+-- peer advertises, leases and attempts their active entries, and keeps
+-- the bodies buffered with no corresponding available entries.
+seedBufferedTxids
+  :: TxDecisionPolicy
+  -> PeerAddr
+  -> [(TxId, SizeInBytes)]
+  -> SharedTxState PeerAddr TxId
+  -> (PeerTxLocalState (Tx TxId), PeerTxInFlight, SharedTxState PeerAddr TxId)
+seedBufferedTxids policy peer buffered st0 =
+  ( emptyPeerTxLocalState {
+      peerUnacknowledgedTxIds = StrictSeq.fromList [ k | (k, _, _) <- keyed ],
+      peerDownloadedTxs = IntMap.fromList [ (k, mkTx txid sz) | (TxKey k, txid, sz) <- keyed ]
+    }
+  , emptyPeerTxInFlight {
+      pifAdvertised = keys,
+      pifLeased = keys,
+      pifAttempting = keys
+    }
+  , stInterned {
+      sharedTxTable = IntMap.fromList [ (k, entry) | (TxKey k, _, _) <- keyed ]
+                   `IntMap.union` sharedTxTable stInterned
+    }
+  )
+  where
+    stInterned :: SharedTxState PeerAddr TxId
+    stInterned = snd $ internTxIds (map fst buffered) st0
+
+    keyed :: [(TxKey, Int, SizeInBytes)]
+    keyed = [ (lookupKeyOrFail txid stInterned, txid, sz)
+            | (txid, sz) <- buffered ]
+    keys = IntSet.fromList [ unTxKey k | (k, _, _) <- keyed ]
+
+    entry = TxEntry {
+        txLease = TxLeased peer (addTime (interTxSpace policy) now),
+        txAttempt = 1,
+        txDoom = Undoomed,
+        txInSubmission = False,
+        currentMaxInflightMultiplicity = txInflightMultiplicity policy
+      }
 
 mkReceiveDuplicateFixture :: Int -> Int -> ReceiveDuplicateFixture
 mkReceiveDuplicateFixture existingAdvertisers txidCount =
