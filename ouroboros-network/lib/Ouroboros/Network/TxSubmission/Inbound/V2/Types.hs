@@ -581,14 +581,16 @@ emptyPeerScore scoreTs = PeerScore {
 --
 -- Owned by the worker thread for one peer.
 --
--- Invariants (see @peerTxLocalStateInvariant@):
+-- Invariants (see @peerTxLocalStateInvariant@ and @peerActionInvariant@):
 --
--- * 'peerRequestedTxs' is a subset of the 'peerAvailableTxIds' keys,
---   which are a subset of the 'peerUnacknowledgedTxIds' keys.
+-- * 'peerAvailableTxIds' keys are a subset of the
+--   'peerUnacknowledgedTxIds' keys.
+-- * Newly selected body requests have entries in 'peerAvailableTxIds'
+--   both when selected and when resolved in the same transaction.
+--   Outstanding requests may outlive availability and acknowledgement;
+--   their batches and the resolved request retain the reply bookkeeping.
 -- * 'peerDownloadedTxs' keys are a subset of the unacknowledged queue
---   and disjoint from both 'peerAvailableTxIds' and 'peerRequestedTxs':
---   a key leaves available/requested exactly when its body lands in
---   downloaded.
+--   and disjoint from both 'peerAvailableTxIds' and 'peerRequestedTxs'.
 -- * 'peerRequestedTxs' equals the union of every batch's
 --   'requestedTxBatchSet', and 'peerRequestedTxsSize' the sum of their
 --   'requestedTxBatchSize'.
