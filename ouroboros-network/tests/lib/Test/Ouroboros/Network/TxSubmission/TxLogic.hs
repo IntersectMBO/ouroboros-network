@@ -29,6 +29,7 @@ module Test.Ouroboros.Network.TxSubmission.TxLogic
   , runFanoutLoop
   , sharedTxStateInvariant
   , peerTxLocalStateInvariant
+  , peerActionInvariant
   , peerTxInFlightInvariant
   , combinedStateInvariant
   , combinedStateInvariantStep
@@ -824,13 +825,12 @@ instance NFData FanoutFixture where
 --
 --   * Every available or downloaded key is still tracked in the
 --     unacknowledged queue.
---   * Every requested key is also available (a key can only be requested
---     while its advertised size is still known).
---   * Downloaded keys are disjoint from available and from requested
---     (a key moves out of available/requested exactly when its body
---     lands in downloaded).
+--   * Downloaded keys are disjoint from available and from requested.
 --   * @peerRequestedTxs@ equals the union of all @requestedTxBatchSet@s
 --     and @peerRequestedTxsSize@ equals the sum of all batch sizes.
+--
+-- A pending body request can outlive availability and acknowledgement.
+-- Availability of newly selected requests is checked by 'peerActionInvariant'.
 peerTxLocalStateInvariant
   :: forall tx.
      NoThunks tx
@@ -849,9 +849,7 @@ peerTxLocalStateInvariant TxDecisionPolicy { scoreMax }
                             peerCreditedTxIds
                           } =
   conjoin
-    [ counterexample "requested keys are not all available"
-        (peerRequestedTxs `IntSet.isSubsetOf` availableKeys)
-    , counterexample "available keys are not all in the unacknowledged queue"
+    [ counterexample "available keys are not all in the unacknowledged queue"
         (availableKeys `IntSet.isSubsetOf` unackKeys)
     , counterexample "credited keys are not all in the unacknowledged queue"
         (peerCreditedTxIds `IntSet.isSubsetOf` unackKeys)
@@ -881,6 +879,25 @@ peerTxLocalStateInvariant TxDecisionPolicy { scoreMax }
       IntSet.unions (fmap requestedTxBatchSet (toList peerRequestedTxBatches))
     batchSizeSum   =
       sum (fmap requestedTxBatchSize (toList peerRequestedTxBatches))
+
+-- | A new body request needs its advertised sizes when selected and when
+-- resolved against the resulting peer state in the deciding transaction.
+-- Older outstanding requests need not remain available: acknowledgement
+-- or a resolved re-advertisement can remove their availability entries.
+peerActionInvariant :: PeerTxLocalState tx
+                    -> PeerAction
+                    -> PeerTxLocalState tx
+                    -> Property
+peerActionInvariant before (PeerRequestTxs keys) after =
+  conjoin
+    [ counterexample "newly requested keys are not all available when selected"
+        (all (available before) keys)
+    , counterexample "newly requested keys are not all available when resolved"
+        (all (available after) keys)
+    ]
+  where
+    available ps (TxKey k) = IntMap.member k (peerAvailableTxIds ps)
+peerActionInvariant _ _ _ = property True
 
 -- | Per-peer 'PeerTxInFlight' invariant.
 --
@@ -2590,7 +2607,7 @@ prop_nextPeerAction_picksTxsRespectingBudget (ArbTxDecisionPolicy policy0)
                           requestedToReply txidsAndSizes
                           peerState0 emptyPeerTxInFlight emptySharedTxState
 
-    (action, _peerState', peerInFlight', sharedState') =
+    (action, peerState', peerInFlight', sharedState') =
       nextPeerAction now policy config peerAddr peerState1 peerInFlight1 sharedState1
 
     keyOrder = [ unTxKey (lookupKeyOrFail txid sharedState1)
@@ -2610,7 +2627,8 @@ prop_nextPeerAction_picksTxsRespectingBudget (ArbTxDecisionPolicy policy0)
             -- total at or below the budget.
             tailSize = pickedSize - maybe 0 sizeOf (listToMaybe pickedKeys)
         in conjoin
-             [ counterexample "picked is not a prefix of the unacked queue"
+             [ peerActionInvariant peerState1 action peerState'
+             , counterexample "picked is not a prefix of the unacked queue"
                  (pickedKeys `isPrefixOf` keyOrder)
              , counterexample
                  ("tail of picked exceeds budget: " ++ show pickedSize)
@@ -4777,11 +4795,13 @@ data WalkTag = NoBudget | Steady | PassEnds | PassStarts | BoundBinds
 
 -- | When the peer has at least one ackable txid AND room to request
 -- more, 'nextPeerActionPipelined' emits a 'PeerRequestTxIds' with both
--- counts non-zero.
+-- counts non-zero. Acknowledgement can remove availability while a body
+-- reply remains pending; its batch and byte charge survive until that reply.
 prop_nextPeerActionPipelined_requestsTxIds
   :: ArbTxDecisionPolicy
+  -> Bool
   -> Property
-prop_nextPeerActionPipelined_requestsTxIds (ArbTxDecisionPolicy policy) =
+prop_nextPeerActionPipelined_requestsTxIds (ArbTxDecisionPolicy policy) bodyPending =
   let
     config = TxSubmissionConfig { maxNumUnacknowledgedTxIds = 8
                                 , maxNumTxIdsToRequest      = 4 }
@@ -4793,23 +4813,66 @@ prop_nextPeerActionPipelined_requestsTxIds (ArbTxDecisionPolicy policy) =
     sharedState0 = seedRetainedTxids policy txids emptySharedTxState
     keys = [ TxKey (unTxKey (lookupKeyOrFail txid sharedState0))
            | (txid, _) <- txids ]
+    keySet = IntSet.fromList (map unTxKey keys)
+    batch = mkRequestedTxBatch keys 128
+    peerState0 :: PeerTxLocalState (Tx TxId)
     peerState0 = emptyPeerTxLocalState {
         peerUnacknowledgedTxIds = StrictSeq.fromList keys,
-        peerRequestedTxIds      = 1
+        peerRequestedTxIds      = 1,
+        peerAvailableTxIds      =
+          if bodyPending
+             then IntMap.fromList [(k, 64) | k <- IntSet.toList keySet]
+             else IntMap.empty,
+        peerRequestedTxs        = if bodyPending then keySet else IntSet.empty,
+        peerRequestedTxBatches  = if bodyPending then StrictSeq.singleton batch else StrictSeq.empty,
+        peerRequestedTxsSize    = if bodyPending then 128 else 0
       }
-    (action, _, _, _) =
+    peerInFlight0 = emptyPeerTxInFlight {
+        pifAdvertised = if bodyPending then keySet else IntSet.empty,
+        pifLeased     = if bodyPending then keySet else IntSet.empty,
+        pifAttempting = if bodyPending then keySet else IntSet.empty
+      }
+    (action, peerState', peerInFlight', sharedState') =
       nextPeerActionPipelined now policy config peerAddr peerState0
-                              emptyPeerTxInFlight sharedState0
+                              peerInFlight0 sharedState0
+    (omitted, late, repliedPeer, repliedFlight, repliedShared) =
+      handleReceivedTxs (const False) now policy peerAddr
+        [(txid, mkTx txid size) | (txid, size) <- txids]
+        peerState' peerInFlight' sharedState'
   in
+    checkCoverage $
+    cover 35 bodyPending "a body reply remains pending" $
     counterexample ("got: " ++ show action) $
-      case action of
-        PeerRequestTxIds ack req ->
-          conjoin [ counterexample "ack should be non-zero"
-                      (ack /= 0)
-                  , counterexample "req should be non-zero"
-                      (req /= 0)
-                  ]
-        _ -> property False
+    conjoin
+      [ combinedStateInvariant policy
+          (Map.singleton peerAddr (peerState0, peerInFlight0)) sharedState0
+      , peerActionInvariant peerState0 action peerState'
+      , combinedStateInvariantStep policy
+          (Map.singleton peerAddr (peerState', peerInFlight')) sharedState0 sharedState'
+      , if bodyPending then conjoin
+          [ counterexample "acknowledgement should remove availability of a pending key"
+              (not (peerRequestedTxs peerState' `IntSet.isSubsetOf` IntMap.keysSet (peerAvailableTxIds peerState')))
+          , counterexample "acknowledgement changed the outstanding batch"
+              (peerRequestedTxs peerState' === keySet
+               .&&. peerRequestedTxBatches peerState' === StrictSeq.singleton batch
+               .&&. peerRequestedTxsSize peerState' === 128)
+          , counterexample "the reply should retire the batch and count both bodies as late"
+              ((omitted, late) === (0, 2)
+               .&&. peerRequestedTxs repliedPeer === IntSet.empty
+               .&&. peerRequestedTxBatches repliedPeer === StrictSeq.empty
+               .&&. peerRequestedTxsSize repliedPeer === 0)
+          , combinedStateInvariantStep policy
+              (Map.singleton peerAddr (repliedPeer, repliedFlight)) sharedState' repliedShared
+          ] else property True
+      , case action of
+          PeerRequestTxIds ack req ->
+            conjoin [ counterexample "ack should be non-zero"
+                        (ack /= 0)
+                    , counterexample "req should be non-zero"
+                        (req /= 0)
+                    ]
+          _ -> property False
+      ]
   where
     peerAddr = 1 :: PeerAddr
 
@@ -5020,7 +5083,7 @@ prop_nextPeerActionPipelined_secondBodyBatch (ArbTxDecisionPolicy basePolicy) (A
       , pifAttempting = IntSet.singleton kA
       }
 
-    (action, _, peerInFlight', sharedState') =
+    (action, peerState', peerInFlight', sharedState') =
       nextPeerActionPipelined now policy config peerAddr peerState0
                               peerInFlight0 sharedState
   in
@@ -5028,7 +5091,8 @@ prop_nextPeerActionPipelined_secondBodyBatch (ArbTxDecisionPolicy basePolicy) (A
       case action of
         PeerRequestTxs [picked] ->
           conjoin
-            [ counterexample "expected to pick keyB"
+            [ peerActionInvariant peerState0 action peerState'
+            , counterexample "expected to pick keyB"
                 (picked === keyB)
             , counterexample "B not added to pifLeased"
                 (IntSet.member kB (pifLeased peerInFlight'))
@@ -6434,7 +6498,8 @@ prop_nextPeerAction_processesAllTriggers
                              $ toList (StrictSeq.take numAcked oldUnacked)
                   step       = stepDrain + 1
                   inv        = conjoin
-                    [ combinedStateInvariantStep policy
+                    [ peerActionInvariant psPre action ps'
+                    , combinedStateInvariantStep policy
                         (peerSnapshot p ps' pif') ssPre ss'
                     , checkNoThunks
                         ("peerState' (peer " ++ show p
@@ -8448,6 +8513,7 @@ prop_resolve_noThunks (ArbTxDecisionPolicy policy0) (ArbPeerTxLocalState ps0) (A
          ResolvedRequestTxs sizes -> thunksIn "the sizes" sizes
          _                        -> property True)
  .&&. answers
+ .&&. peerActionInvariant ps action ps'
   where
     policy = policy0 { txSourceCount = 0 }
     peer   = 1 :: PeerAddr
