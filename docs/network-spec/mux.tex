@@ -130,15 +130,16 @@ never overflows (see Section~\ref{pipelining}.).
 If the demultiplexer detects an overflow of the buffer, it means that the peer violated the
 protocol and the MUX/DEMUX layer shuts down the connection to the peer.
 
-For ingress buffer limits for each mini-protocol
-see~\ref{table:node-to-node-ingress-buffer-limits}.
+Table~\ref{table:node-to-node-ingress-buffer-limits} gives the Cardano Node
+ingress limits for each node-to-node mini-protocol and direction, including
+the eight-byte header of each queued SDU.
 
-For Cardano Node, each SDU for the \textit{node-to-node mini-protocol} has the size at most of
-$12\,288$ bytes.  This is not a protocol limit, Cardano Node can handle larger
-SDUs.  In general this is implementation dependent.
+The Cardano Node socket bearer sends node-to-node SDUs with at most
+$12\,288$ payload bytes. It can receive larger SDUs up to the wire format's
+$2^{16}-1$ payload bytes.
 
-Each SDU for the \textit{node-to-client mini-protocol} has the size at most
-$12\,288$ bytes ($24\,576$ bytes on Windows).
+For node-to-client connections, the maximum payload sent per SDU is
+$12\,288$ bytes on a socket and $24\,576$ bytes on a Windows named pipe.
 
 When receiving SDU we place a timeout. For the handshake mini-protocol we use
 a \textit{10s} timeout, for all other node-to-node and node-to-client mini-protocols

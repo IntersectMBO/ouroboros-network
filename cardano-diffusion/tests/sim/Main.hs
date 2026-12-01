@@ -5,6 +5,7 @@ import Test.Tasty
 
 import Test.Cardano.Network.Diffusion.Policies qualified (tests)
 import Test.Cardano.Network.Diffusion.Testnet qualified (tests)
+import Test.Cardano.Network.NodeToNode qualified (tests)
 import Test.Cardano.Network.OrphanInstances.Tests qualified (tests)
 import Test.Cardano.Network.PeerSelection qualified (tests)
 import Test.Cardano.Network.PeerSelection.LocalRootPeers qualified
@@ -20,6 +21,7 @@ tests =
   [ Test.Cardano.Network.OrphanInstances.Tests.tests
 
     -- network logic
+  , Test.Cardano.Network.NodeToNode.tests
   , Test.Cardano.Network.Diffusion.Policies.tests
   , Test.Cardano.Network.PeerSelection.LocalRootPeers.tests
   , Test.Cardano.Network.PeerSelection.PublicRootPeers.tests

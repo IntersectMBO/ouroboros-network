@@ -121,11 +121,13 @@ codecPeerSharingId = Codec encodeMsg decodeMsg
          (_, _) -> DecodeFail (CodecFailure "codecPeerSharingId: no matching message")
 
 -- | We assume that a TCP segment size of 1440 bytes with initial window of size
--- 4. This sets upper limit of 5760 bytes on each message of peer sharing
--- protocol, which means request and response should be done in a single RTT
+-- 4. A message of peer sharing protocol and the 8-byte header of the mux SDU
+-- carrying it must fit in these 5760 bytes, which sets upper limit of 5752
+-- bytes on each message, which means request and response should be done in
+-- a single RTT
 --
 maxTransmissionUnit :: Word
-maxTransmissionUnit = 4 * 1440
+maxTransmissionUnit = 4 * 1440 - 8
 
 byteLimitsPeerSharing :: forall (peerAddress :: Type) bytes.
                          (bytes -> Word) -- ^ compute size of bytes

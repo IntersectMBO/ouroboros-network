@@ -1709,18 +1709,19 @@ The Peer-Sharing mini-protocol is a simple Request-Reply mini-protocol. The mini
 
 \subsection{Size limits per state}
 
-These bounds limit how many bytes can be sent in a given state; indirectly, this
-limits the payload size of each message.  If a space limit is violated, the
-connection SHOULD be torn down.
+The limit applies to the CBOR-encoded message. The mux also counts the
+header of each SDU toward its ingress limit
+(table~\ref{table:node-to-node-ingress-buffer-limits}).
+If a message exceeds the limit, the connection SHOULD be torn down.
 
 \begin{table}[h!]
   \begin{center}
     \begin{tabular}{l|r}
       \header{state} & \header{size limit in bytes} \\\hline
-      \StIdle        & \texttt{5760} \\
-      \StBusy        & \texttt{5760} \\
+      \StIdle        & \texttt{5752} \\
+      \StBusy        & \texttt{5752} \\
     \end{tabular}
-    % \caption{size limits per state}
+    \caption{Peer-Sharing message size limits}
     \label{table:peer-share-size-limits}
   \end{center}
 \end{table}
@@ -2258,11 +2259,26 @@ assigned to each node-to-node mini-protocol.
 
 \subsection{Node-to-node mux ingress buffer size limits}
 
-Each implementation chooses how many unread payload bytes its mux will buffer
-for each local mini-protocol role. Table~\ref{table:node-to-node-ingress-buffer-limits}
-gives the Cardano Node defaults.  Tx-Submission reverses the usual request direction.
-The initiator receives requests for transaction IDs and bodies, and the
-responder receives the replies.
+Each implementation chooses a mux ingress limit for each local mini-protocol
+role. Cardano Node counts the payload and the eight-byte header of every
+queued SDU. Table~\ref{table:node-to-node-ingress-buffer-limits} gives the
+default limits. The pipeline budgets allow for separately sent messages, split
+into SDUs with up to $12\,288$ payload bytes by the socket bearer. Sending
+the same payload in smaller SDUs uses more of the allowance.
+
+In Tx-Submission, the initiator receives requests for transaction IDs and
+bodies, and the responder receives the replies. The default responder limit
+assumes ten unacknowledged IDs. With \texttt{TxSubmissionLogicV2} from
+\texttt{NodeToNodeV\_16}, the responder uses its locally configured window
+(section~\ref{tx-submission-max-unacked}). The initiator limit covers
+separately sent requests for $1\,130$ window entries, or for the locally
+configured window if it is larger.
+
+Peer-Sharing budgets four $1\,440$-byte TCP segments for a reply in one round
+trip. The eight-byte mux header leaves $5\,752$ bytes for a reply carried in
+one SDU (table~\ref{table:peer-share-size-limits}). After four bytes of CBOR
+framing, 229 maximum-sized IPv6 addresses with ports fit at 25 bytes each.
+The request budget allows one segment plus a 10\% margin.
 
 The Handshake runs directly on the bearer before the mux starts. The Peer-Sharing
 and Peras limits apply when the peers negotiate those protocols.
@@ -2272,15 +2288,15 @@ and Peras limits apply when the peers negotiate those protocols.
     \begin{tabular}{l|r|r}
       \header{mini-protocol}                            & \header{initiator ingress (bytes)} & \header{responder ingress (bytes)} \\\hline
       \hyperref[handshake-protocol]{Handshake}          & --             & --         \\
-      \hyperref[chain-sync-protocol]{Chain-Sync}        & $462\,000$     & $72\,088$  \\
-      \hyperref[block-fetch-protocol]{Block-Fetch}      & $23\,068\,694$ & $72\,088$  \\
-      \hyperref[tx-submission-protocol2]{Tx-Submission} & $72\,088$      & $721\,424$ \\
-      \hyperref[keep-alive-protocol]{Keep-Alive}        & $1\,408$       & $1\,408$   \\
+      \hyperref[chain-sync-protocol]{Chain-Sync}        & $464\,640$     & $72\,141$  \\
+      \hyperref[block-fetch-protocol]{Block-Fetch}      & $23\,083\,962$ & $78\,586$  \\
+      \hyperref[tx-submission-protocol2]{Tx-Submission} & $101\,926$     & $722\,084$ \\
+      \hyperref[keep-alive-protocol]{Keep-Alive}        & $1\,416$       & $1\,416$   \\
       \hyperref[peer-sharing-protocol]{Peer-Sharing}    & $5\,760$       & $1\,584$   \\
       \href{https://tweag.github.io/cardano-peras/peras-design.pdf\#nameddest=subsection.2.6.2}
-        {Peras Certificate Diffusion}                   & $220\,000$     & $220\,000$ \\
+        {Peras Certificate Diffusion}                   & $484\,627$     & $484\,627$ \\
       \href{https://tweag.github.io/cardano-peras/peras-design.pdf\#nameddest=subsection.2.6.1}
-        {Peras Vote Diffusion}                          & $55\,000$      & $55\,000$  \\
+        {Peras Vote Diffusion}                          & $57\,035$      & $57\,035$  \\
     \end{tabular}
     \caption{Default node-to-node mux ingress buffer limits}
     \label{table:node-to-node-ingress-buffer-limits}
