@@ -1123,13 +1123,14 @@ instance Arbitrary EgressArgs where
       ++ [ ea { eaSlicePct = 0 } | eaSlicePct /= 0 ]
       ++ [ ea { eaLock = 0 }     | eaLock /= 0 ]
 
--- | Egress for every generated script: engaged but rarely binding. The budget
--- is far above the simulation's traffic, so properties that depend on timing
--- see the lanes, the lock and the gate but not a slow node.
+-- | Egress for one generated script in two, engaged but rarely binding: the
+-- budget is far above the simulation's traffic, so properties that depend on
+-- timing see the lanes, the lock and the gate but not a slow node; the other
+-- half keeps the unscheduled path covered.
 genSharedEgress :: Gen (Maybe EgressArgs)
 genSharedEgress = frequency
     [ (1, return Nothing)
-    , (2, fmap Just $
+    , (1, fmap Just $
             EgressArgs <$> ((* 1e6) <$> choose (1, 100))
                        <*> choose (24576, 262144)
                        <*> elements [0, 5, 15, 30]

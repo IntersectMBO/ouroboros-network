@@ -7,12 +7,14 @@ module Test.Ouroboros.Network.Diffusion.EgressRule (tests) where
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Monad (forM, forM_, forever, when)
 import Control.Monad.Class.MonadAsync
+import Control.Monad.Class.MonadThrow (try)
 import Control.Monad.Class.MonadTime.SI (Time (..), diffTime, getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
 import Control.Monad.IOSim (runSimOrThrow)
 import Data.IntMap.Strict qualified as IntMap
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word16, Word8)
 import Network.Mux (EgressPolicy (..), MiniProtocolNum (..), Rank (..),
            Tier (..), directionSplit, numberTier, tierNumber)
@@ -23,14 +25,20 @@ import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
 
-import Ouroboros.Network.Diffusion (mkEgressPolicy)
+import Ouroboros.Network.ConnectionManager.Types (DataFlow (..))
+import Ouroboros.Network.Diffusion (mkEgressPolicy, standingWith)
 import Ouroboros.Network.Diffusion.Configuration (defaultEgressSchedulingWith)
 import Ouroboros.Network.Diffusion.PoolAllowances
-import Ouroboros.Network.Diffusion.Types (EgressScheduling (..),
+import Ouroboros.Network.Diffusion.Types (EgressScheduling (..), Failure (..),
            egressSharesFit)
+import Ouroboros.Network.PeerSelection.State.LocalRootPeers (HotValency (..),
+           LocalRootConfig, WarmValency (..))
+import Ouroboros.Network.PeerSelection.State.LocalRootPeers qualified as LocalRootPeers
 
 import Test.Ouroboros.Network.Diffusion.PoolAllowances (freshAt, fullCharged,
            relaysOf)
+import Test.Ouroboros.Network.OrphanInstances ()
+import Test.Ouroboros.Network.PeerSelection.Instances (PeerAddr (..))
 
 tests :: TestTree
 tests =
@@ -42,6 +50,7 @@ tests =
     , testProperty "the floor's classes and the turns threshold follow the rule's tiers" prop_floorClass_follows_rank
     , testProperty "a relay queued dry is served once its credit refills" prop_refill_reaches_queued
     , testProperty "the slice's and the floor's shares fit the budget or are refused" prop_shares_fit
+    , testProperty "a standing follows the groups, the tenure and the remote side, asking no more than it needs" prop_standing
     ]
 
 -- | What happens to a connection, at a time in seconds: a batch is granted
@@ -374,15 +383,133 @@ instance Arbitrary Refill where
 
 -- | The slice's and the floor's shares fit the budget together or not at
 -- all: both charge it on credit, so beyond it the budget's own queue
--- starves.
+-- starves; and a negative share is refused, since read as none it would
+-- let the other past the budget. The policy is built exactly for shares
+-- that fit, with a slice bucket exactly for a share above zero, and refused
+-- with the shares otherwise.
 prop_shares_fit :: Property
-prop_shares_fit =
-  forAllShrink (choose (0, 150)) shrink $ \slicePct ->
-  forAllShrink (choose (0, 150)) shrink $ \floorPct ->
+prop_shares_fit = checkCoverage $
+  forAllShrink genShare shrink $ \slicePct ->
+  forAllShrink genShare shrink $ \floorPct ->
     let es = (defaultEgressSchedulingWith directionSplit)
                { esSlicePercent = slicePct, esFloorPercent = floorPct }
-    in classify (slicePct + floorPct > 100) "over the budget"
-     $ egressSharesFit es === (slicePct + floorPct <= 100)
+        share p = p >= 0 && p <= 100
+        fits    = share slicePct && share floorPct && slicePct + floorPct <= 100
+        -- a bucket's rate, read off its level: charged into a debt of more
+        -- than a second at time 0, it refills by exactly its rate by time 1
+        rateOf b = do
+          atomically $ Bucket.takeOnCredit b (Time 0) (ceiling (2 * esBudget es))
+          (_, l0, _, _) <- atomically $ Bucket.bucketSnapshot b (Time 0)
+          (_, l1, _, _) <- atomically $ Bucket.bucketSnapshot b (Time 1)
+          return (l1 - l0)
+        built :: Either Failure (Maybe Double, Double)
+        built = runSimOrThrow $ try $ do
+          policy <- mkEgressPolicy (mkStdGen 0) es
+          (,) <$> traverse rateOf (egressSlice policy) <*> rateOf (egressBudget policy)
+        close x y = counterexample (show x ++ " /= " ++ show y) (abs (x - y) <= 1e-6 * y)
+    in cover 20 (slicePct + floorPct > 100) "over the budget"
+     . cover 20 (slicePct < 0 || floorPct < 0) "a negative share"
+     . cover 5 (fits && slicePct > 0) "the shares fit, with a slice"
+     . cover 2 (fits && slicePct == 0) "the shares fit, without a slice"
+     $ egressSharesFit es === fits
+       .&&. case built of
+                 Right (sliceRate, budgetRate) ->
+                   counterexample "built" $
+                          fits
+                     .&&. isJust sliceRate === (slicePct > 0)
+                     .&&. counterexample "the budget's rate" (close budgetRate (esBudget es))
+                     .&&. counterexample "the slice's rate"
+                            (maybe (property True)
+                                   (`close` (esBudget es * fromIntegral slicePct / 100))
+                                   sliceRate)
+                 Left (EgressSharesOverBudget sl fl) ->
+                   counterexample "refused" (not fits .&&. (sl, fl) === (slicePct, floorPct))
+                 Left e ->
+                   counterexample (show e) False
+  where
+    -- none and the whole budget as atoms
+    genShare :: Gen Int
+    genShare = frequency [(1, pure 0), (1, pure 100), (8, choose (-50, 150))]
+
+-- | What the node knows of a peer when its standing is asked: the governor's
+-- local root groups, since when the peer is hot upstream and for how long
+-- at the query, the tenure threshold, all in milliseconds, the data flow,
+-- and whether the remote side is hot.
+data StandingCase = StandingCase {
+    stGroups    :: [(HotValency, WarmValency, Map PeerAddr (LocalRootConfig ()))],
+    stPeer      :: PeerAddr,
+    stSince     :: Maybe Int,
+    stHotFor    :: Int,
+    stThreshold :: Int,
+    stDuplex    :: Bool,
+    stRemoteHot :: Bool
+  }
+  deriving Show
+
+instance Arbitrary StandingCase where
+  arbitrary = do
+    n           <- choose (0, 4)
+    stGroups    <- vectorOf n $ do
+      hot   <- frequency [(1, pure 0), (3, choose (1, 3))]
+      warm  <- frequency [(1, pure 0), (3, choose (1, 3))]
+      peers <- sublistOf [0 .. 7]
+      cfgs  <- vectorOf (length peers) arbitrary
+      return (HotValency hot, WarmValency warm, Map.fromList (zip (map PeerAddr peers) cfgs))
+    stPeer      <- PeerAddr <$> choose (0, 9)
+    stSince     <- frequency [(1, pure Nothing), (4, Just <$> choose (0, 10_000))]
+    stThreshold <- choose (0, 5000)
+    -- the threshold itself and a millisecond short of it as atoms
+    stHotFor    <- frequency [ (1, pure stThreshold), (1, pure (max 0 (stThreshold - 1)))
+                             , (3, choose (0, 10_000)) ]
+    stDuplex    <- arbitrary
+    stRemoteHot <- arbitrary
+    return StandingCase { .. }
+  shrink st@StandingCase { stGroups, stSince, stHotFor, stThreshold } =
+       [ st { stGroups = gs }    | gs <- shrinkList (const []) stGroups ]
+    ++ [ st { stSince = Just t } | Just t0 <- [stSince], t <- shrink t0, t >= 0 ]
+    ++ [ st { stHotFor = t }     | t <- shrink stHotFor, t >= 0 ]
+    ++ [ st { stThreshold = t }  | t <- shrink stThreshold, t >= 0 ]
+
+data Asked = AskedSince | AskedRemote
+  deriving (Eq, Show)
+
+-- | A peer's standing against the definition that builds the structure: a
+-- local root is a member of the groups' 'LocalRootPeers.fromGroups'; a
+-- partner is a duplex peer hot upstream for the threshold or longer whose
+-- remote side is hot; the rest are the others. Since when a peer is hot is
+-- asked of no local root, the remote side only of a duplex peer past the
+-- threshold, once each.
+prop_standing :: StandingCase -> Property
+prop_standing StandingCase { .. } = checkCoverage $
+    cover 10 member "a local root"
+  . cover 5 (named && not member) "named by a group without a valency"
+  . cover 5 (not member && tenured && stRemoteHot) "a partner"
+  . cover 5 (not member && tenured && not stRemoteHot) "tenured, the remote side not hot"
+  . cover 5 (not member && stDuplex && isJust stSince && not longEnough) "duplex, short of the threshold"
+  . cover 5 (not member && not stDuplex && longEnough) "long enough, not duplex"
+  . cover 2 (not member && stDuplex && isJust stSince && stHotFor == stThreshold) "at the threshold"
+  $ got === expected
+  where
+    ms :: Fractional a => Int -> a
+    ms n = fromIntegral n / 1000
+    now        = Time (ms (fromMaybe 0 stSince + stHotFor))
+    member     = LocalRootPeers.member stPeer (LocalRootPeers.fromGroups stGroups)
+    named      = any (\(_, _, g) -> Map.member stPeer g) stGroups
+    longEnough = isJust stSince && stHotFor >= stThreshold
+    tenured    = stDuplex && longEnough
+    expected
+      | member    = (LocalRoot, [])
+      | tenured   = (if stRemoteHot then Partner else Other, [AskedSince, AskedRemote])
+      | otherwise = (Other, [AskedSince])
+    got = runSimOrThrow $ do
+      asked <- newTVarIO []
+      let askSince  = modifyTVar asked (AskedSince :)  >> return (Time . ms <$> stSince)
+          askRemote = modifyTVar asked (AskedRemote :) >> return stRemoteHot
+      standing <- atomically $
+        standingWith stGroups askSince (ms stThreshold)
+                     (if stDuplex then Duplex else Unidirectional)
+                     askRemote now stPeer
+      (,) standing . reverse <$> readTVarIO asked
 
 prop_refill_reaches_queued :: Refill -> Property
 prop_refill_reaches_queued Refill { rfRate, rfCap, rfFloor, rfBatch, rfFresh, rfMax } =

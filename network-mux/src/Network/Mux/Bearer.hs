@@ -87,9 +87,12 @@ makeSocketBearer'
   -> MakeBearer IO Socket
 makeSocketBearer' egressInterval = makeSocketBearerWith egressInterval Nothing
 
--- | @TCP_NOTSENT_LOWAT@ for this platform, if it has one.  FreeBSD and Windows
--- have none: there "writable" means space in the send buffer, and the egress
--- gate closes on a stalled peer only once that buffer is full.
+-- | @TCP_NOTSENT_LOWAT@ for this platform, if it has one.  FreeBSD has none:
+-- there "writable" means space in the send buffer, and the egress gate
+-- closes on a stalled peer only once that buffer is full. On Windows the
+-- socket bearer does not wait for a writable socket at all, so the gate is
+-- a no-op there: a stalled peer's lane takes and charges one batch and
+-- blocks in the write.
 tcpNotSentLowWat :: Maybe Socket.SocketOption
 #if defined(linux_HOST_OS)
 tcpNotSentLowWat = Just (Socket.SockOpt 6 25)      -- IPPROTO_TCP, TCP_NOTSENT_LOWAT

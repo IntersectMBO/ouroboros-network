@@ -500,14 +500,15 @@ srvRecordLookupWithTTL ofType tracer toPeerAddr peerType domainSRV resolveDNS rn
         runWeightedLookup :: NonEmpty (DNS.Domain, Word16, Word16, Word16, TTL)
                           -> m (Either [DNSError] [(IP, PortNumber, TTL)], DNS.Domain)
         runWeightedLookup services =
-           let (upperBound, cdf) = Fold.foldl' aggregate (0, []) services
+           let (upperBound, cdf) = Fold.foldl' aggregate (0 :: Int, []) services
                mapCdf = Map.fromList cdf
                (pick, _) = randomR (0, upperBound) rng
                (domain, _, _, port, ttl) = snd . fromJust $ Map.lookupGE pick mapCdf
            in (,domain) . fmap (ipsttlsWithPort port ttl) <$> domainLookupWithTTL tracer ofType domain peerType resolveDNS
 
+        -- the weights summed in Int: as Word16 they wrap past 65,535
         aggregate (!upper, !cdf) srv =
-          let upper' = weight srv + upper
+          let upper' = fromIntegral (weight srv) + upper
            in (upper', (upper', srv):cdf)
 
         weight   (_, _, w, _, _)   = w

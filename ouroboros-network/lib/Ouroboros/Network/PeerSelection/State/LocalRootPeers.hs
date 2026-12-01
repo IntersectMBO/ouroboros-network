@@ -17,6 +17,7 @@ module Ouroboros.Network.PeerSelection.State.LocalRootPeers
   , null
   , size
   , member
+  , memberOfGroups
   , hotTarget
   , warmTarget
   , fromGroups
@@ -130,6 +131,19 @@ size (LocalRootPeers m _) = Map.size m
 
 member :: Ord peeraddr => peeraddr -> LocalRootPeers extraFlags peeraddr -> Bool
 member p (LocalRootPeers m _) = Map.member p m
+
+-- | 'member' of 'fromGroups', without building it: a peer belongs to the
+-- first group that names it, if that group has both valencies above zero,
+-- since a group without is dropped with the peers it names. For a caller
+-- that asks often, as the egress rank rule does at every query.
+memberOfGroups :: Ord peeraddr
+               => peeraddr
+               -> [(HotValency, WarmValency, Map peeraddr (LocalRootConfig extraFlags))]
+               -> Bool
+memberOfGroups p groups =
+  case [ (h, w) | (h, w, g) <- groups, Map.member p g ] of
+       (h, w) : _ -> getHotValency h > 0 && getWarmValency w > 0
+       []         -> False
 
 hotTarget :: LocalRootPeers extraFlags peeraddr -> HotValency
 hotTarget (LocalRootPeers _ gs) = sum [ h | (h, _, _) <- gs ]
