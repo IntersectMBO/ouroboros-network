@@ -510,10 +510,10 @@ runM Interfaces
       -- credit buckets then class
       let standingOf :: DiffTime -> ntnAddr -> DataFlow -> STM m Bool -> Time -> STM m Standing
           standingOf tenureThreshold addr dataFlow remoteHot now = do
-            -- the governor's view of the groups: a group with a zero
-            -- valency is dropped, and with it the peers it names
+            -- the governor's view of the groups, a peer's membership read
+            -- without building the structure at every query
             groups <- readTVar localRootsVar
-            if LocalRootPeers.member addr (LocalRootPeers.fromGroups groups)
+            if LocalRootPeers.memberOfGroups addr groups
                then return LocalRoot
                else do
                  since <- Map.lookup addr . PeerSelection.hotUpstreamSince

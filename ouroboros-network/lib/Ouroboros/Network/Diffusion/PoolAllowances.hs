@@ -41,7 +41,7 @@ module Ouroboros.Network.Diffusion.PoolAllowances
   ) where
 
 import Control.Concurrent.Class.MonadSTM.Strict
-import Control.Monad (forM)
+import Control.Monad (forM, forM_, when)
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time, addTime)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
@@ -192,7 +192,13 @@ chargeBuckets :: MonadSTM m
 chargeBuckets PoolAllowances { paAllowance, paFresh } n tvs = do
   al    <- paAllowance
   fresh <- paFresh
-  mapM_ (\tv -> modifyTVar tv (charge al fresh n)) tvs
+  -- a bucket is written only when the charge changes it: at zero credit
+  -- nothing is charged, and the write would still invalidate the
+  -- transactions of sibling relays reading the bucket
+  forM_ tvs $ \tv -> do
+    ch <- readTVar tv
+    let ch' = charge al fresh n ch
+    when (ch' /= ch) $ writeTVar tv ch'
 
 -- | What the governor says about a peer, read as its bearer queues.
 data Standing = LocalRoot | Partner | Other
@@ -281,7 +287,7 @@ mkEgressRule allowances@PoolAllowances { paAllowance, paFresh, paStrangerLock }
                ownCredit <- maybe False ((> 0) . credit al fresh) <$> ownAt now fresh
                pools     <- case bs of
                                  [] -> return Nothing
-                                 _  -> Just <$> hasCredit allowances bs
+                                 _  -> Just . any ((> 0) . credit al fresh) <$> mapM readTVar bs
                return (rankFor s ownCredit pools)
       sink (Rank granted) batch
         | n <= 0    = return ()
