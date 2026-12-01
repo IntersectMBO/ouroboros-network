@@ -113,6 +113,7 @@ tests =
   , testProperty "starvation"                   prop_mux_starvation
   , testProperty "demuxing (Sim)"               prop_demux_sdu_sim
   , testProperty "demuxing (IO)"                prop_demux_sdu_io
+  , testProperty "ingress limit includes each SDU header" unit_demux_ingress_limit
   , testProperty "mux start and stop"           prop_mux_start
   , testProperty "mux restart"                  prop_mux_restart
   , testProperty "mux close (Sim)"              prop_mux_close_sim
@@ -239,14 +240,25 @@ instance Arbitrary DummyPayload where
         n <- choose (1, 128)
         len <- oneof [ return n
                      , return $ n * 8
-                     , return $ defaultMiniProtocolLimit - n - cborOverhead
-                     , choose (1, defaultMiniProtocolLimit - cborOverhead)
+                     , return $ maxDummyPayloadSize - n
+                     , choose (1, maxDummyPayloadSize)
                      ]
         -- Generating a completly arbitrary bytestring is too costly so it is only
         -- done for short bytestrings.
         DummyPayload <$> genLargeByteString 1024 len
-      where
-        cborOverhead = 7 -- XXX Bytes needed by CBOR to encode the dummy payload
+
+-- | The smallest SDU used to send generated request-response messages.
+reqRespSDUSize :: Mx.SDUSize
+reqRespSDUSize = Mx.SDUSize 1260
+
+-- | A complete encoded message must fit even if all its SDUs queue up.
+maxDummyPayloadSize :: Int
+maxDummyPayloadSize = fullSDUs * payloadSize + max 0 (remaining - headerSize) - cborOverhead
+  where
+    payloadSize = fromIntegral (Mx.getSDUSize reqRespSDUSize)
+    headerSize = fromIntegral Mx.msHeaderLength
+    (fullSDUs, remaining) = defaultMiniProtocolLimit `divMod` (payloadSize + headerSize)
+    cborOverhead = 7  -- request or response envelope and byte-string prefix
 
 instance Serialise DummyPayload where
     encode a = CBOR.encodeBytes (BL.toStrict $ unDummyPayload a)
@@ -310,7 +322,8 @@ instance Arbitrary ArbitrarySDU where
             return $ ArbitraryValidSDU b Nothing
 
         tooLargeSdu = do
-            l <- choose (1 + smallMiniProtocolLimit , 2 * smallMiniProtocolLimit)
+            let maxPayload = smallMiniProtocolLimit - fromIntegral Mx.msHeaderLength
+            l <- choose (maxPayload + 1, 2 * smallMiniProtocolLimit)
             pl <- BL8.pack <$> replicateM l arbitrary
 
             -- This SDU is still considered valid, since the header itself will
@@ -367,17 +380,15 @@ instance Arbitrary Uneven where
       n <- choose (1, 128)
       b <- arbitrary
       (l, k) <- (if b then swap else id) <$>
-                oneof [ (n,) <$> choose (2 * n, defaultMiniProtocolLimit - cborOverhead)
-                      , let k = defaultMiniProtocolLimit - n - cborOverhead
+                oneof [ (n,) <$> choose (2 * n, maxDummyPayloadSize)
+                      , let k = maxDummyPayloadSize - n
                         in (k,) <$> choose (1, k `div` 2)
                       , do
-                          k <- choose (1, defaultMiniProtocolLimit - cborOverhead)
+                          k <- choose (1, maxDummyPayloadSize)
                           return (k, k `div` 2)
                       ]
       Uneven <$> (DummyPayload <$> genLargeByteString 1024 l)
              <*> (DummyPayload <$> genLargeByteString 1024 k)
-      where
-        cborOverhead = 7 -- XXX Bytes needed by CBOR to encode the dummy payload
 
 
 --
@@ -393,8 +404,6 @@ instance Arbitrary Uneven where
 prop_mux_snd_recv :: DummyRun
                   -> Property
 prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
-    let sduLen = Mx.SDUSize 1260
-
     client_w <- atomically $ newTBQueue 10
     client_r <- atomically $ newTBQueue 10
 
@@ -402,10 +411,10 @@ prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
         server_r = client_w
 
         clientBearer = queueChannelAsBearer
-                         sduLen
+                         reqRespSDUSize
                          QueueChannel { writeQueue = client_w, readQueue = client_r }
         serverBearer = queueChannelAsBearer
-                         sduLen
+                         reqRespSDUSize
                          QueueChannel { writeQueue = server_w, readQueue = server_r }
 
         clientTracer' = contramap (Mx.WithBearer ("client" :: String)) activeTracer
@@ -1316,6 +1325,35 @@ prop_sdu_codec (SDUCodecCase ts num dir len) =
                             Mx.InitiatorDir -> num
                             Mx.ResponderDir -> num .|. 0x8000
         Bin.putWord16be len
+
+-- | Two SDUs queue before the responder starts. Their encoded lengths give
+-- the exact limit that admits both. One byte less must reject the second.
+unit_demux_ingress_limit :: Property
+unit_demux_ingress_limit = once $ conjoin
+    [ counterexample "exact fit" $ runWithLimit wireBytes === Nothing
+    , counterexample "one byte over" $ runWithLimit (wireBytes - 1) === Just num
+    ]
+  where
+    num = Mx.MiniProtocolNum 2
+    sdus = map (peerSDU num Mx.InitiatorDir) ["first", "second"]
+    wireBytes = fromIntegral $ sum (map (BL.length . Mx.encodeSDU) sdus)
+
+    runWithLimit :: Int -> Maybe Mx.MiniProtocolNum
+    runWithLimit limit = runSimOrThrow $ do
+      pending <- atomically newTQueue
+      atomically $ mapM_ (writeTQueue pending) sdus
+      let readSDU _ = do
+            next <- atomically $ tryReadTQueue pending
+            case next of
+              Just sdu -> (sdu,) <$> getMonotonicTime
+              Nothing  -> throwIO (Mx.BearerClosed "end of test input")
+          bearer = modelledBearer readSDU (\_ -> error "unexpected write")
+          info = MiniProtocolInfo num Mx.ResponderDirectionOnly (MiniProtocolLimits limit)
+                                  Nothing Mx.StartOnDemand
+      mux <- Mx.new Mx.nullTracers Nothing [info]
+      (Nothing <$ Mx.run mux bearer) `catch` \err -> case err of
+        Mx.IngressQueueOverRun n _ -> return (Just n)
+        _                          -> throwIO err
 
 -- | Verify ingress processing of valid and invalid SDUs.
 --
@@ -3645,11 +3683,11 @@ prop_mux_ingress_not_running settle ingressCase (NonEmptyByteString x0) (NonEmpt
     ingressLimit :: Int
     ingressLimit = 4000
 
-    -- each payload is queued on its own, it must fit in the ingress queue, or
-    -- the mux fails with 'Mx.IngressQueueOverRun' instead
+    -- Each payload is queued as one SDU, including its header.
+    payloadLimit = fromIntegral ingressLimit - Mx.msHeaderLength
     x, y :: BL.ByteString
-    x = BL.take (fromIntegral ingressLimit) x0
-    y = BL.take (fromIntegral ingressLimit) y0
+    x = BL.take payloadLimit x0
+    y = BL.take payloadLimit y0
 
     startMode :: Mx.StartOnDemandOrEagerly
     startMode = case ingressCase of

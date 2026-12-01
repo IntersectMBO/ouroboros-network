@@ -145,7 +145,7 @@ demuxer ptcls tracer bearer =
                                                 (flipMiniProtocolDir $ msDir sdu)
           IngressQueueState len buf received <- readTVar q
           let !blobLen   = BL.length (msBlob sdu)
-              !len'      = len + blobLen
+              !len'      = len + msHeaderLength + blobLen
               -- The bytes read for the mini-protocol, header included and
               -- the blob as delivered, in the write that queues them.
               !received' = received + fromIntegral msHeaderLength + fromIntegral blobLen
