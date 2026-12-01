@@ -123,10 +123,11 @@ prop_bidirectional_IO (Fixed rnd) data0 data1 =
               data1
 
 -- | The bidirectional experiment through the connection handler with scheduled
--- egress: the default policy's shape -- a 950 Mb/s budget with a 15% slice,
--- the direction split, TCP_NOTSENT_LOWAT at one batch -- on real sockets.
--- The budget is far above what the experiment moves, so the outcome must be
--- the unscheduled one; what is exercised is the three lanes, the write lock
+-- egress: a 950 Mb/s budget, far above the default, with a 15% slice, the
+-- direction split but for the warm protocol's requests, which ride the
+-- slice, and TCP_NOTSENT_LOWAT at one batch -- on real sockets. The budget
+-- is far above what the experiment moves, so the outcome must be the
+-- unscheduled one; what is exercised is the three lanes, the write lock
 -- and the gate on every connection the handler creates.
 prop_bidirectional_IO_scheduled
   :: Fixed Int
@@ -140,9 +141,14 @@ prop_bidirectional_IO_scheduled (Fixed rnd) data0 data1 =
                     (Just Mx.Rotation { Mx.roSeed = fromIntegral rnd, Mx.roPeriod = 599
                                       , Mx.roTurnsFrom = 4 })
         slice  <- Mx.newBucket (950e6 / 8 * 0.15) (2 * 131072) Nothing
-        let policy = Mx.EgressPolicy { Mx.egressBudget = budget
+        -- the warm protocol's requests, the direction the split sends direct,
+        -- ride the slice instead
+        let laneOf num dir
+              | num == Mx.MiniProtocolNum 2, Mx.directionSplit num dir == Mx.Direct = Mx.Slice
+              | otherwise = Mx.directionSplit num dir
+            policy = Mx.EgressPolicy { Mx.egressBudget = budget
                                      , Mx.egressSlice  = Just slice
-                                     , Mx.egressLaneOf = Mx.directionSplit }
+                                     , Mx.egressLaneOf = laneOf }
         bracket
           ((,)
             <$> Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol

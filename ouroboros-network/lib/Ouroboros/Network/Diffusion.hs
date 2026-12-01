@@ -17,6 +17,7 @@ module Ouroboros.Network.Diffusion
   , mkInterfaces
   , socketAddressType
   , mkEgressPolicy
+  , standingWith
   , module Ouroboros.Network.Diffusion.Types
   ) where
 
@@ -116,6 +117,34 @@ mkEgressPolicy rng es@EgressScheduling { esBudget, esCapacity, esSlicePercent, e
                else return Nothing
   return Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = slice,
                            Mx.egressLaneOf = esLaneOf }
+
+-- | A peer's standing from what the node knows of it: a local root, by the
+-- governor's groups, a peer's membership read without building the
+-- structure; a partner, a duplex peer hot upstream for the tenure threshold
+-- and hot from the remote side; or one of the rest, whom the credit buckets
+-- then class. Since when the peer is hot upstream is asked only of a peer
+-- that is no local root, the remote side only of a duplex peer past the
+-- threshold.
+standingWith :: (Monad f, Ord addr)
+             => [( LocalRootPeers.HotValency, LocalRootPeers.WarmValency
+                 , Map addr (LocalRootPeers.LocalRootConfig extraFlags) )]
+             -> f (Maybe Time)  -- ^ hot upstream since
+             -> DiffTime        -- ^ the tenure threshold
+             -> DataFlow
+             -> f Bool          -- ^ hot from the remote side
+             -> Time
+             -> addr
+             -> f Standing
+standingWith groups hotSince tenureThreshold dataFlow remoteHot now addr =
+  if LocalRootPeers.memberOfGroups addr groups
+     then return LocalRoot
+     else do
+       since <- hotSince
+       partner <- case since of
+                       Just t | Duplex <- dataFlow
+                              , now `diffTime` t >= tenureThreshold -> remoteHot
+                       _ -> return False
+       return (if partner then Partner else Other)
 
 
 runM
@@ -511,19 +540,12 @@ runM Interfaces
       -- credit buckets then class
       let standingOf :: DiffTime -> ntnAddr -> DataFlow -> STM m Bool -> Time -> STM m Standing
           standingOf tenureThreshold addr dataFlow remoteHot now = do
-            -- the governor's view of the groups: a group with a zero
-            -- valency is dropped, and with it the peers it names
+            -- the governor's view of the groups
             groups <- readTVar localRootsVar
-            if LocalRootPeers.member addr (LocalRootPeers.fromGroups groups)
-               then return LocalRoot
-               else do
-                 since <- Map.lookup addr . PeerSelection.hotUpstreamSince
-                            <$> readTVar dcPublicPeerSelectionVar
-                 partner <- case since of
-                                 Just t | Duplex <- dataFlow
-                                        , now `diffTime` t >= tenureThreshold -> remoteHot
-                                 _ -> return False
-                 return (if partner then Partner else Other)
+            standingWith groups
+                         (Map.lookup addr . PeerSelection.hotUpstreamSince
+                            <$> readTVar dcPublicPeerSelectionVar)
+                         tenureThreshold dataFlow remoteHot now addr
 
           -- per connection: its rank rule and the sink its scheduled bytes
           -- go to, sharing the buckets of its pool or its own
