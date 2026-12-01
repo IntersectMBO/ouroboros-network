@@ -6,7 +6,6 @@
 {-# LANGUAGE NumericUnderscores    #-}
 {-# LANGUAGE RankNTypes            #-}
 {-# LANGUAGE ScopedTypeVariables   #-}
-{-# LANGUAGE TypeApplications      #-}
 {-# LANGUAGE TypeFamilies          #-}
 
 -- | This is the starting point for a module that will bring together the
@@ -96,6 +95,7 @@ import Data.Set (Set)
 import Data.Word
 
 import Network.Mux qualified as Mx
+import Network.Mux.Types (msHeaderLength)
 #if !defined(wasm32_HOST_ARCH)
 import Network.Socket (Socket, StructLinger (..))
 #else
@@ -128,7 +128,6 @@ import Ouroboros.Network.Protocol.ObjectDiffusion.Type
 import Ouroboros.Network.Protocol.TxSubmission2.Type (NumTxIdsToAck (..),
            NumTxIdsToReq (..))
 import Ouroboros.Network.Server.RateLimiting
-import Ouroboros.Network.SizeInBytes
 import Ouroboros.Network.Snocket
 import Ouroboros.Network.Socket
 import Ouroboros.Network.TxSubmission.Inbound.V1 (defaultTxSubmissionConfigV1)
@@ -184,6 +183,8 @@ data MiniProtocolParameters = MiniProtocolParameters {
       chainSyncPipeliningHighMark                :: !Word16,
       -- ^ high threshold for pipelining (we will never exceed that many
       -- messages pipelined).
+      -- A peer using the default 'chainSyncProtocolLimits' can queue 7,214
+      -- separately framed MsgRequestNext messages.
 
       chainSyncPipeliningLowMark                 :: !Word16,
       -- ^ low threshold: if we hit the 'chainSyncPipeliningHighMark' we will
@@ -198,9 +199,8 @@ data MiniProtocolParameters = MiniProtocolParameters {
       blockFetchPipeliningMax                    :: !Word16,
       -- ^ maximal number of pipelined messages in 'block-fetch' mini-protocol.
       --
-      -- Keep this below 800 for a typical request size to a peer with the
-      -- default 72088 bytes responder ingress mux queue limit (see
-      -- `blockFetchProtocolLimits`).
+      -- A peer using the default 'blockFetchProtocolLimits' can queue at
+      -- least 800 separately framed 90-byte range requests.
 
       txSubmissionLogicVersion                   :: !TxSubmissionLogicVersion,
       -- ^ tx-submission logic version used by the node.  It also selects the
@@ -238,6 +238,7 @@ data MiniProtocolParameters = MiniProtocolParameters {
       -- See comment on 'perasCertDiffusionMaxObjectsUnacknowledged' for more details to
       -- understand why this indirectly limits the number of pipelined requests.
     }
+  deriving (Eq, Show)
 
 
 -- | The node's tx-submission settings, e.g. from its configuration, before
@@ -254,10 +255,12 @@ data NodeTxSubmissionConfig =
       maxNumUnacknowledgedTxIds :: !NumTxIdsToAck,
       -- ^ Maximum number of unacknowledged txids.
       --
-      -- When pipelining separate messages to request each body, acknowledge
-      -- its txid and request a new txid, keep this at or below 1,242 to fit
-      -- a full window in the peer's default 72,088-byte initiator ingress
-      -- queue (see 'txSubmissionProtocolLimits').
+      -- When the body request, txid acknowledgement and request for a new
+      -- txid are framed separately, each window entry takes 82 bytes. The
+      -- initiator ingress queue covers a full window of such entries, but
+      -- never fewer than 1,243 (101,926 bytes, see
+      -- 'txSubmissionProtocolLimits').  Our outbound rejects larger windows,
+      -- so a peer's inbound cannot overrun it.
 
       maxNumTxIdsToRequest      :: !NumTxIdsToReq
       -- ^ maximum number of txids an inbound client can request at a time.
@@ -390,8 +393,25 @@ nodeToNodeProtocols _featureFlags miniProtocolParameters protocols
                   []
       )
 
+-- | Add 10% to a byte count, up to the largest representable queue limit.
 addSafetyMargin :: Int -> Int
-addSafetyMargin x = x + x `div` 10
+addSafetyMargin = ingressLimitWithMargin . toInteger
+
+-- A configured pipeline can exceed the range of Int on 32-bit platforms.
+-- Apply the margin before converting to the mux queue limit.
+ingressLimitWithMargin :: Integer -> Int
+ingressLimitWithMargin bytes =
+    fromInteger $ min (toInteger (maxBound :: Int)) (bytes + bytes `div` 10)
+
+-- Budget each encoded message as a separate send. The node-to-node socket
+-- bearer splits a send into SDUs with at most 12,288 payload bytes each.
+-- A peer using smaller fragments spends more of its ingress allowance.
+framedSize :: Integer -> Integer
+framedSize payload =
+    payload + (payload `divRoundUp` 12_288) * toInteger msHeaderLength
+
+divRoundUp :: Integer -> Integer -> Integer
+divRoundUp n d = (n + d - 1) `div` d
 
 -- | Select `TxOutboundVersion` based on `NodeToNodeVersion`.
 --
@@ -476,104 +496,97 @@ chainSyncProtocolLimits _v MiniProtocolParameters { chainSyncPipeliningHighMark 
         -- consists of a BlockHeader.
         -- TODO: 1400 comes from maxBlockHeaderSize in genesis, but should come
         -- from consensus rather than being hard coded.
-        maximumIngressQueue = addSafetyMargin $
-          fromIntegral chainSyncPipeliningHighMark * 1400
+        maximumIngressQueue = ingressLimitWithMargin $
+          toInteger chainSyncPipeliningHighMark * framedSize 1400
       },
     responderLimits = MiniProtocolLimits {
-        -- The largest `chain-sync` message is `MsgFindIntersect`, other messages
-        -- are much smaller, although they can be pipelined, it's hard to reach
-        -- `smallByteLimit`, e.g. one needs to pipeline over 36k
-        -- `MsgRequestNext` messages to reach `smallByteLimit`.
-        maximumIngressQueue = addSafetyMargin $ fromIntegral smallByteLimit
+        -- Allow one full MsgFindIntersect. A separately framed MsgRequestNext
+        -- takes 10 bytes, so this also covers the default window of 300.
+        maximumIngressQueue = ingressLimitWithMargin $ framedSize (toInteger smallByteLimit)
       }
   }
 
 blockFetchProtocolLimits _v MiniProtocolParameters { blockFetchPipeliningMax } =
   DirectionalLimits {
     initiatorLimits = MiniProtocolLimits {
-        -- block-fetch client can pipeline at most 'blockFetchPipeliningMax'
-        -- blocks.  This is currently hard coded in
-        -- 'Ouroboros.Network.BlockFetch.blockFetchLogic' (where
-        -- @maxInFlightReqsPerPeer = 100@ is specified).  In the future the
-        -- block fetch client will count bytes rather than blocks.  By far the
-        -- largest (and the only pipelined message) in 'block-fetch' protocol
-        -- is 'MsgBlock'.  Current block size limit is 88kiB and
-        -- `blockFetchPipeliningMax` below is set to `100`.  This means that
-        -- overall queue limit must be:
-        --
-        --   ```
-        --   100 * 88kiB = 8.8MiB
-        --   ```
-        --
-        -- In the byron era this limit was set to `10 * 2MiB`, we keep the more
-        -- relaxed limit here.
-        --
-        maximumIngressQueue = addSafetyMargin $
-          (10 * 2_097_154 :: Int)
-          `max`
-          (fromIntegral blockFetchPipeliningMax * 90_112)
+        -- Allow the configured window of 88 KiB blocks and retain the Byron
+        -- allowance for ten 2 MiB blocks. Each may be a singleton batch.
+        maximumIngressQueue = ingressLimitWithMargin $
+          max (10 * blockInBatch 2_097_154)
+              (toInteger blockFetchPipeliningMax * blockInBatch 90_112)
       },
     responderLimits = MiniProtocolLimits {
-        maximumIngressQueue =
-          addSafetyMargin $
-            -- 65_535B + safety margin = 72_088B
-            fromIntegral smallByteLimit
-            `max`
-            -- pipelined MsgRequestRange: `100 * 90B = 9kB < 64kB`
-            (fromIntegral blockFetchPipeliningMax * 90)
+        maximumIngressQueue = ingressLimitWithMargin $
+          rangeRequestCount * framedSize rangeSize
       }
   }
+  where
+    rangeSize = 90
+    -- Round the payload floor up to whole MsgRequestRange messages before
+    -- comparing it with the configured pipeline depth.
+    rangeRequestCount = max (toInteger smallByteLimit `divRoundUp` rangeSize)
+                            (toInteger blockFetchPipeliningMax)
+
+    -- MsgStartBatch, MsgBlock and MsgBatchDone can be sent separately.
+    blockInBatch size = framedSize 2 + framedSize size + framedSize 2
 
 txSubmissionProtocolLimits v params =
   DirectionalLimits {
     -- tx-submission outbound limits
     initiatorLimits = MiniProtocolLimits {
-        -- A singleton 'MsgRequestTxs' adds 4 bytes to the encoded txid.
-        -- Separate 'MsgRequestTxIds' messages to acknowledge one txid and
-        -- request one new txid take 5 bytes each. The three messages use
-        -- 58 bytes at the 44-byte bound V2.max_TXID_SIZE (1,242 fit).
-        maximumIngressQueue = addSafetyMargin $ fromIntegral smallByteLimit
+        -- The peer's inbound can pipeline a body request, an acknowledgement
+        -- and a replacement request for every entry of our unacknowledged
+        -- window, which our outbound bounds by the connection's
+        -- 'maxNumUnacknowledgedTxIds' (see 'txSubmissionConfigForVersion').
+        -- The three requests for one txid take 58 payload bytes per window
+        -- entry and 82 bytes when framed separately.
+        maximumIngressQueue =
+          let requestPayloadSizes =
+                [ 4 + 44 -- MsgRequestTxs for one body, with a four-byte envelope around the txid
+                         -- (44 bytes over-approximates the 38-byte Byron 'GenTxId').
+                , 5      -- MsgRequestTxIds acknowledging one ID and requesting none.
+                , 5      -- MsgRequestTxIds acknowledging none and requesting a replacement.
+                ]
+              requestPayloadBytesPerTxId = sum requestPayloadSizes
+              framedRequestBytesPerTxId  = sum (map framedSize requestPayloadSizes)
+              -- Round the payload floor up to whole txid window entries, and
+              -- cover a full window of separately pipelined requests.
+              requestWindowTxIdCount =
+                max (toInteger smallByteLimit `divRoundUp` requestPayloadBytesPerTxId)
+                    (toInteger maxUnacknowledgedTxIds)
+          in
+          ingressLimitWithMargin $
+            requestWindowTxIdCount * framedRequestBytesPerTxId
       },
     -- tx-submission inbound limits
     responderLimits = MiniProtocolLimits {
-        -- tx-submission server can pipeline both 'MsgRequestTxIds' and
-        -- 'MsgRequestTx'. This means that there can be many
-        -- 'MsgReplyTxIds', 'MsgReplyTxs' messages in an inbound queue (their
-        -- sizes are strictly greater than the corresponding request
-        -- messages).
+        -- The server can pipeline both 'MsgRequestTxIds' and 'MsgRequestTxs'.
+        -- Budget a separately framed singleton reply of each kind per entry
+        -- in the window selected by 'txSubmissionConfigForVersion'.
         --
-        -- Each 'MsgRequestTx' can contain at max @maxTxIdsToRequest = 3@
-        -- (defined in -- 'Ouroboros.Network.TxSubmission.Inbound.txSubmissionInbound')
-        --
-        -- With 'TxSubmissionLogicV1', each 'MsgRequestTx' requests at most
-        -- @maxNumTxsToRequest@ txs, by default @2@
+        -- With 'TxSubmissionLogicV1', each 'MsgRequestTxs' requests at most
+        -- @maxNumTxsToRequest@ bodies, by default @2@
         -- ('Ouroboros.Network.TxSubmission.Inbound.V1.defaultMaxNumTxsToRequest'),
         -- and never more than
         -- 'Ouroboros.Network.TxSubmission.Inbound.V1.maxSaneNumTxsToRequest'.
         --
-        -- The 'txSubmissionInBound' server can at most put `100`
-        -- unacknowledged transactions.  It also pipelines both 'MsgRequestTx`
-        -- and `MsgRequestTx` in turn. This means that the inbound queue can
-        -- have at most `100` `MsgRequestTxIds` and `MsgRequestTx` which will
-        -- contain a single `TxId` / `Tx`.
+        -- The upper bound of size of a single transaction is 64k.  On the
+        -- wire a `TxId` is the hard-fork combinator's `[era, txid]`: 36 bytes
+        -- for Shelley-based eras and 38 bytes for Byron.
         --
-        -- The upper bound of size of a single transaction is 64k, while the
-        -- size of `TxId` is `34` bytes (`type TxId = Hash Tx`).
-        --
-        -- Ingress side of `txSubmissinInbound`
-        --
-        -- - 'MsgReplyTxs' carrying a single `TxId`:
+        -- - 'MsgReplyTxIds' carrying a single `TxId`, the largest reply per
+        --   txid:
         -- ```
         --    1  -- encodeListLen 2
         --  + 1  -- encodeWord 1
         --  + 1  -- encodeListLenIndef
         --  + 1  -- encodeListLen 2
-        --  + 34 -- encode 'TxId'
+        --  + 38 -- encode 'TxId'
         --  + 5  -- encodeWord32 (size of tx)
         --  + 1  -- encodeBreak
-        --  = 44
+        --  = 48
         -- ```
-        -- - 'MsgReplyTx' carrying a single 'Tx':
+        -- - 'MsgReplyTxs' carrying a single 'Tx':
         -- ```
         --    1      -- encodeListLen 2
         --  + 1      -- encodeWord 3
@@ -583,13 +596,26 @@ txSubmissionProtocolLimits v params =
         --  = 65_540
         -- ```
         --
-        -- The maximum number of unacknowledged txids is given by
-        -- `txSubmissionConfigForVersion`.  For the default value of '10' the
-        -- upper bound is
-        -- `10 * (44 + 65_540) = 655_840`, we add 10% as a safety margin.
+        -- The inbound decides how many txids each 'MsgRequestTxIds' asks for,
+        -- so the window may arrive as one reply or as many.  We take the
+        -- upper bound over all splits: every txid arrives in its own
+        -- singleton reply.  A reply carrying @n >= 1@ txids takes @4 + 44n@
+        -- payload bytes, at most @56n@ bytes framed, so any other split (e.g.
+        -- 6 + 4 txids: 464 bytes instead of 560 for a window of 10) is
+        -- smaller.  This also covers replies with fewer txids than requested,
+        -- since a request's txids count against the window until its reply
+        -- arrives.  It relies on every txid request asking for at least one
+        -- txid: the empty reply to a pipelined @req = 0@ request is not
+        -- covered, and neither the V1 nor the V2 inbound sends one.
         --
-        maximumIngressQueue = addSafetyMargin $
-            fromIntegral maxUnacknowledgedTxIds * (44 + fromIntegral @SizeInBytes @Int max_TX_SIZE)
+        -- The singleton ID reply takes one SDU and a maximum-size body reply takes six.
+        maximumIngressQueue =
+          let idReplyBytes   = 48
+              bodyReplyBytes = toInteger max_TX_SIZE
+              framedReplyBytesPerRequestedTx = framedSize idReplyBytes + framedSize bodyReplyBytes
+          in
+          ingressLimitWithMargin $
+            toInteger maxUnacknowledgedTxIds * framedReplyBytesPerRequestedTx
       }
   }
   where
@@ -600,54 +626,45 @@ txSubmissionProtocolLimits v params =
 keepAliveProtocolLimits _v _ =
   symmetricLimits MiniProtocolLimits {
       -- One small outstanding message.
-      maximumIngressQueue = addSafetyMargin 1280
+      maximumIngressQueue = ingressLimitWithMargin $ framedSize 1280
     }
 
 peerSharingProtocolLimits _v _ =
   DirectionalLimits {
     initiatorLimits = MiniProtocolLimits {
-        -- This protocol does not need to be pipelined and a peer can only ask
-        -- for a maximum of 255 peers each time. Hence a reply can have up to
-        -- 255 IP (IPv4 or IPv6) addresses so 255 * 16 = 4080. TCP has an initial
-        -- window size of 4 and a TCP segment is 1440, which gives us 4 * 1440 =
-        -- 5760 bytes to fit into a single RTT. So setting the maximum ingress
-        -- queue to be a single RTT should be enough to cover for CBOR overhead.
+        -- Budget four 1,440-byte TCP segments for a reply in one RTT. One mux
+        -- SDU can span all four segments, so a nonempty reply pays the 8-byte
+        -- mux header and 4 bytes of CBOR framing once. At 25 bytes per
+        -- maximum-size IPv6 address with its port, the full budget fits
+        -- (4 * 1440 - 12) `div` 25 = 229 such addresses.
         maximumIngressQueue = 4 * 1440
       },
     responderLimits = MiniProtocolLimits {
-        -- The server receives `MsgShareRequest` (at most 4 bytes) or `MsgDone`,
-        -- one TCP segment is enough.
+        -- A framed MsgShareRequest or MsgDone fits in one TCP segment.
         maximumIngressQueue = addSafetyMargin 1440
       }
   }
 
 perasCertDiffusionProtocolLimits _v MiniProtocolParameters { perasCertDiffusionMaxObjectsUnacknowledged } =
-  symmetricLimits MiniProtocolLimits {
-      -- The reasoning here is very similar to the responder side of
-      -- 'txSubmissionProtocolLimits'.
-      --
-      -- Peras certificates will definitely be smaller than 20 KB;
-      -- potentially even much smaller. See
-      -- https://github.com/tweag/cardano-peras/issues/97
-      --
-      -- The same limit is enough for the responder, which receives only
-      -- pipelined requests: per cert id ≤ 9 B (`MsgRequestObjectIds`)
-      -- + 4 B (`MsgRequestObjects`) + 9 B (`PerasRoundNo`), i.e. 22 B < 20 KB.
-      maximumIngressQueue = addSafetyMargin $
-        fromIntegral perasCertDiffusionMaxObjectsUnacknowledged * 20_000
-    }
+  -- Allow 9 bytes for a PerasRoundNo and 20 KB for a certificate.
+  perasDiffusionLimits perasCertDiffusionMaxObjectsUnacknowledged 9 20_000
 
 perasVoteDiffusionProtocolLimits _v MiniProtocolParameters { perasVoteDiffusionMaxObjectsUnacknowledged } =
+  -- Allow 13 bytes for a PerasVoteId and 1 KB for a vote.
+  perasDiffusionLimits perasVoteDiffusionMaxObjectsUnacknowledged 13 1_000
+
+-- Each outstanding object can produce a singleton MsgReplyObjectIds and a
+-- singleton MsgReplyObjects, each with a four-byte CBOR envelope. This also
+-- covers the corresponding MsgRequestObjectIds and MsgRequestObjects.
+-- Object size estimates come from https://github.com/tweag/cardano-peras/issues/97
+perasDiffusionLimits :: NumObjectsUnacknowledged
+                     -> Integer -- ^ Encoded object ID size.
+                     -> Integer -- ^ Encoded object size.
+                     -> DirectionalLimits
+perasDiffusionLimits window idSize objectSize =
   symmetricLimits MiniProtocolLimits {
-      -- Peras votes are expected to be much smaller than Peras certificates.
-      -- We assume an upper bound of 1 KB per vote.
-      -- See https://github.com/tweag/cardano-peras/issues/97
-      --
-      -- The same limit is enough for the responder, which receives only
-      -- pipelined requests: per object id ≤ 9 B (`MsgRequestObjectIds`)
-      -- + 4 B (`MsgRequestObjects`) + 13 B (`PerasVoteId`), i.e. 26 B < 1 KB.
-      maximumIngressQueue = addSafetyMargin $
-        fromIntegral perasVoteDiffusionMaxObjectsUnacknowledged * 1_000
+      maximumIngressQueue = ingressLimitWithMargin $
+        toInteger window * (framedSize (4 + idSize) + framedSize (4 + objectSize))
     }
 
 chainSyncMiniProtocolNum :: MiniProtocolNum

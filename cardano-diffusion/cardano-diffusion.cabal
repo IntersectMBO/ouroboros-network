@@ -544,10 +544,13 @@ test-suite cardano-diffusion-sim-tests
   type: exitcode-stdio-1.0
   hs-source-dirs: tests/sim
   main-is: Main.hs
+  other-modules: Test.Cardano.Network.NodeToNode
   build-depends:
     base >=4.14 && <4.23,
-    cardano-diffusion:cardano-diffusion-tests-lib,
+    cardano-diffusion:{cardano-diffusion, cardano-diffusion-tests-lib},
+    ouroboros-network:framework,
     tasty,
+    tasty-quickcheck,
     with-utf8,
 
   ghc-options:
