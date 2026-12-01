@@ -42,6 +42,11 @@ numberOfPackets = 100000
 totalPayloadLen :: Int64 -> Int64
 totalPayloadLen sndSize = sndSize * numberOfPackets
 
+-- | The ingress queue length once all SDUs of the given payload size are
+-- queued: the demuxer counts each SDU's header as well as its payload.
+totalQueuedLen :: Int64 -> Int64
+totalQueuedLen sndSize = (sndSize + msHeaderLength) * numberOfPackets
+
 -- | Run a client that connects to the specified addr.
 -- Signals the message sndSize to the server by writing it
 -- in the provided TMVar.
@@ -84,16 +89,16 @@ readDemuxerQueueBenchmark sndSizeV sndSize addr = do
         bearer <- getBearer makeSocketBearer sduTimeout sd buffer
         ms42 <- mkMiniProtocolState 42
         withAsync (demuxer [ms42] activeTracer bearer) $ \aid -> do
-          doRead 0xa5 (totalPayloadLen sndSize) (miniProtocolIngressQueue ms42)
+          doRead 0xa5 (totalQueuedLen sndSize) (miniProtocolIngressQueue ms42)
           cancel aid
        )
     )
  where
    doRead :: Word8 -> Int64 -> IngressQueue IO -> IO ()
-   doRead tag maxData queue = do
+   doRead tag queuedLen queue = do
      msg <- atomically $ do
        IngressQueueState l b _ <- readTVar queue
-       if l == maxData
+       if l == queuedLen
           then
             return (toLazyByteString b)
           else

@@ -101,7 +101,8 @@ newtype MiniProtocolNum = MiniProtocolNum Word16
 newtype MiniProtocolLimits =
      MiniProtocolLimits {
        -- | Limit on the maximum number of bytes that can be queued in the
-       -- miniprotocol's ingress queue.
+       -- miniprotocol's ingress queue.  Mux counts SDU headers toward this
+       -- limit.
        --
        maximumIngressQueue :: Int
      }
@@ -227,8 +228,11 @@ data Status
 -- report.
 data IngressQueueState = IngressQueueState {
     iqLength   :: {-# UNPACK #-} !Int64,
+    -- ^ outstanding length read from the network (includes mux headers); reset
+    -- on each `Channel.read`
     iqBuilder  :: !Builder,
     iqReceived :: {-# UNPACK #-} !Word64
+    -- ^ overall received bytes from the network (includes mux headers).
   }
 
 type IngressQueue m = StrictTVar m IngressQueueState
