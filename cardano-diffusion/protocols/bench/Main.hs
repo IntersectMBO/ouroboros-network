@@ -2,6 +2,7 @@
 {-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE FlexibleContexts      #-}
 {-# LANGUAGE GADTs                 #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NamedFieldPuns        #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE PolyKinds             #-}
@@ -164,8 +165,17 @@ main = defaultMain
             | msg <- localTxMonitorMessages
             ]
     , bgroup "LocalStateQuery Codec" $
+        let printMsg :: Stateful.AnyMessage (LocalStateQuery Block BlockPoint Query) LocalStateQuery.State
+                     -> String
+            printMsg = \case
+              (Stateful.AnyMessage tok LocalStateQuery.MsgAcquire{}) -> show tok ++ " MsgAcquire"
+              (Stateful.AnyMessage tok LocalStateQuery.MsgQuery{})   -> show tok ++ " MsgQuery"
+              (Stateful.AnyMessage tok LocalStateQuery.MsgResult{})  -> show tok ++ " MsgResult"
+              (Stateful.AnyMessage tok MsgReAcquire{})               -> show tok ++ " MsgReAcquire"
+              message                                                -> show message
+        in
         concat
-          [ benchmarkCodecSt ("LocalStateQuery " ++ show msg)
+          [ benchmarkCodecSt ("LocalStateQuery " ++ printMsg msg)
                              (const localStateQueryCodec) maxBound msg
           | msg <- getAnyMessageWithResult <$> localStateQueryMessages
           ]
@@ -321,7 +331,7 @@ localStateQueryMessages =
       (Stateful.AnyMessage
         StateIdle
         (LocalStateQuery.MsgAcquire
-        (SpecificPoint (BlockPoint largeCBORBS))))
+          (SpecificPoint (BlockPoint largeCBORBS))))
   , AnyMessageWithResult
       (Stateful.AnyMessage
         StateAcquiring
@@ -475,4 +485,4 @@ benchmarkDecodeSt title getCodec ntnVersion (Stateful.AnyMessageAndAgency !stok 
                               return $ case res of
                                 Left err -> Just err
                                 Right !_ -> Nothing
-                           )
+                            )                     
