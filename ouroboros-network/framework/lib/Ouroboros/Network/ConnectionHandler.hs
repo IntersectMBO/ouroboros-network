@@ -244,7 +244,7 @@ type ConnectionManagerWithExpandedCtx muxMode socket peerAddr extraFlags version
 -- efficiently informs the IG loop of miniprotocol activity.
 --
 -- | The egress tier of a peer's connection, asked as its bearer queues: from
--- the peer's address, the connection's data flow, whether the peer runs every
+-- the peer's address, the connection's data flow, whether the peer runs any
 -- hot mini-protocol against us at that moment, and the moment itself.
 --
 type EgressPolicyRule m peerAddr =
@@ -314,7 +314,7 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egressPolicy egressRuleO
                   Just policy -> do
                     mux <- Mx.newWithEgress policy tracers ptcls
                     -- the rule is kept, not its answer, and asked whenever the
-                    -- bearer joins the queue; whether the peer runs every hot
+                    -- bearer joins the queue; whether the peer runs any hot
                     -- mini-protocol against us at that moment is read off this
                     -- mux, the one place that knows all of them
                     let hotNums = map miniProtocolNum (withoutProtocolTemperature (withHot app))
@@ -323,9 +323,7 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egressPolicy egressRuleO
                           | ((num, ResponderDir), status)
                               <- Map.toList (Mx.miniProtocolStateMap mux)
                           , num `elem` hotNums ]
-                        remoteHot
-                          | null hotResponders = return False
-                          | otherwise = all (== StatusRunning) <$> sequence hotResponders
+                        remoteHot = any (== StatusRunning) <$> sequence hotResponders
                     (rule, sink) <- egressRuleOf remoteAddress dataFlow remoteHot
                     now  <- getMonotonicTime
                     rank <- atomically $ do
