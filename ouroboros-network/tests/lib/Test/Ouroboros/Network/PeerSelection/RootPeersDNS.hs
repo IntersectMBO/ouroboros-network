@@ -30,7 +30,7 @@ module Test.Ouroboros.Network.PeerSelection.RootPeersDNS
   ) where
 
 import Control.Applicative (Alternative)
-import Control.Monad (foldM, forever, replicateM_, when)
+import Control.Monad (foldM, forM, forever, replicateM_, when)
 import Data.Bifunctor (bimap)
 import Data.ByteString.Char8 (pack)
 import Data.ByteString.Char8 qualified as BSC
@@ -102,6 +102,10 @@ tests =
     , testGroup "publicRootPeersProvider"
        [ testProperty "resolves domains correctly"
                       prop_public_resolvesDomainsCorrectly
+       ]
+    , testGroup "srvRecordLookupWithTTL"
+       [ testProperty "every target is picked when the weights sum past a Word16"
+                      prop_srv_weighted_pick_wide
        ]
     , testGroup "delayedResource"
        [
@@ -785,6 +789,43 @@ selectDnsResultEvents trace = [(t, r)
 -- | The 'localRootPeersProvider' should use the IP addresses. This property
 -- tests whether local root peer groups contain the IP addresses provided.
 --
+-- | The weighted pick among an SRV name's targets with weights that sum
+-- past what a 'Word16' holds: over a hundred generators every target is
+-- picked. Summed in 'Word16' the bound wraps and the pick lands on one
+-- target only, whichever order the records come in.
+prop_srv_weighted_pick_wide :: Property
+prop_srv_weighted_pick_wide =
+  forAllShrink (choose (20000, 65535 :: Int)) (towards 20000) $ \w1 ->
+  forAllShrink (choose (max 20000 (65536 - w1), 65535 :: Int)) (towards (max 20000 (65536 - w1))) $ \w2 ->
+  -- a hundred generators from one seed: QuickCheck's small first sizes would
+  -- otherwise make the seeds equal
+  forAll (arbitrary :: Gen Int) $ \seed ->
+    let svc = pack "svc"
+        ta  = pack "a.svc"
+        tb  = pack "b.svc"
+        addrA = toSockAddr (read "10.0.0.1", 3001)
+        addrB = toSockAddr (read "10.0.0.2", 3001)
+        dnsMap :: MockDNSMap
+        dnsMap = Map.fromList
+          [ ((svc, DNS.SRV), Right [ (ta, 0, fromIntegral w1, 3001), (tb, 0, fromIntegral w2, 3001) ])
+          , ((ta, DNS.A), Left [(read "10.0.0.1", 300)])
+          , ((tb, DNS.A), Left [(read "10.0.0.2", 300)]) ]
+        picked = runSimOrThrow $ do
+          dnsMapVar <- newTVarIO dnsMap
+          timeouts  <- initScript' (singletonScript (DNSTimeout 10))
+          delays    <- initScript' (singletonScript (DNSLookupDelay 0.01))
+          let actions = mockDNSActions nullTracer LookupReqAOnly (curry toSockAddr)
+                                       dnsMapVar timeouts delays
+          rs <- forM (take 100 (randoms (mkStdGen seed) :: [Int])) $ \s ->
+            dnsLookupWithTTL actions DNSPublicPeer (RelayAccessSRVDomain svc)
+                             DNS.defaultResolvConf () (mkStdGen s)
+          return (Set.fromList [ a | Right as <- rs, (a, _) <- as ])
+    in classify (w1 + w2 > 65535) "the weights sum past a Word16"
+     $ counterexample (show picked) (picked === Set.fromList [addrA, addrB])
+  where
+    -- shrink by the offset from the bound, never below it
+    towards lo x = [ lo + d | d <- shrink (x - lo) ]
+
 prop_local_preservesIPs :: MockRoots
                         -> Script DNSTimeout
                         -> Script DNSLookupDelay

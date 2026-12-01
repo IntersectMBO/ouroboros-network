@@ -677,11 +677,17 @@ data EgressScheduling = EgressScheduling {
     -- everything else is charged
   }
 
--- | Whether the slice's and the floor's shares fit the budget: both charge
--- it on credit, so beyond it the budget runs into unbounded debt and its own
--- queue starves.
+-- | Whether the slice's and the floor's shares fit the budget: each a
+-- percentage of it, zero for none, and both charge it on credit, so beyond
+-- it together the budget runs into unbounded debt and its own queue
+-- starves. A negative share is refused rather than read as none, since the
+-- sum would then admit the other beyond the budget.
 egressSharesFit :: EgressScheduling -> Bool
-egressSharesFit es = esSlicePercent es + esFloorPercent es <= 100
+egressSharesFit es =
+  share (esSlicePercent es) && share (esFloorPercent es)
+    && esSlicePercent es + esFloorPercent es <= 100
+  where
+    share p = p >= 0 && p <= 100
 
 
 -- | Versioned mini-protocol bundles run on a negotiated connection.

@@ -372,15 +372,18 @@ instance Arbitrary Refill where
 
 -- | The slice's and the floor's shares fit the budget together or not at
 -- all: both charge it on credit, so beyond it the budget's own queue
--- starves.
+-- starves; and a negative share is refused, since read as none it would
+-- let the other past the budget.
 prop_shares_fit :: Property
 prop_shares_fit =
-  forAllShrink (choose (0, 150)) shrink $ \slicePct ->
-  forAllShrink (choose (0, 150)) shrink $ \floorPct ->
+  forAllShrink (choose (-50, 150)) shrink $ \slicePct ->
+  forAllShrink (choose (-50, 150)) shrink $ \floorPct ->
     let es = (defaultEgressSchedulingWith directionSplit)
                { esSlicePercent = slicePct, esFloorPercent = floorPct }
+        share p = p >= 0 && p <= 100
     in classify (slicePct + floorPct > 100) "over the budget"
-     $ egressSharesFit es === (slicePct + floorPct <= 100)
+     . classify (slicePct < 0 || floorPct < 0) "a negative share"
+     $ egressSharesFit es === (share slicePct && share floorPct && slicePct + floorPct <= 100)
 
 prop_refill_reaches_queued :: Refill -> Property
 prop_refill_reaches_queued Refill { rfRate, rfCap, rfFloor, rfBatch, rfFresh, rfMax } =

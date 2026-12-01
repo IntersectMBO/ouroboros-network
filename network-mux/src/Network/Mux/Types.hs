@@ -340,7 +340,8 @@ data Bearer m = Bearer {
     -- still block. The egress scheduler gates token grants on this, so
     -- tokens go only to bearers that could put bytes on the wire as they
     -- passed it; another lane of the same bearer may fill the socket by a
-    -- batch in between. Bearers without back-pressure return immediately.
+    -- batch in between. Bearers without back-pressure return immediately,
+    -- and so does the socket bearer on Windows, where it does not wait.
     -- A socket that does not become writable within one SDU timeout fails
     -- with 'SDUWriteTimeout': one timeout for a batch of any size, where
     -- the write itself has one per SDU, so a peer that drains less than
