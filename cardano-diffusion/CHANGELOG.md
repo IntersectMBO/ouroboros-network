@@ -2,6 +2,20 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-1.4.1.0'></a>
+## 1.4.1.0 -- 2026-12-01
+
+### Patch
+
+- Include mux SDU headers in node-to-node mini-protocol ingress limits.
+  The default queues still accommodate 800 singleton Block Fetch range
+  requests. The TxSubmission initiator queue covers separately pipelined
+  requests for a window of 1,242 unacknowledged IDs, or of
+  `maxUnacknowledgedTxIds` if that is larger.
+  The default ChainSync responder can queue 7,214 separately framed
+  `MsgRequestNext` messages. Peer Sharing counts mux headers within its
+  existing TCP byte budgets.
+
 <a id='changelog-1.4.0.0'></a>
 ## 1.4.0.0 -- 2026-11-24
 
