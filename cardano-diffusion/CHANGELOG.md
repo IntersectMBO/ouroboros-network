@@ -2,6 +2,37 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-1.4.1.0'></a>
+## 1.4.1.0 -- 2026-12-01
+
+### Patch
+
+- Include mux SDU headers in node-to-node mini-protocol ingress limits.
+  The default queues still accommodate 800 singleton Block Fetch range
+  requests. The TxSubmission initiator queue covers separately pipelined
+  requests for a window of 1,242 unacknowledged IDs, or of
+  `maxUnacknowledgedTxIds` if that is larger.
+  The default ChainSync responder can queue 7,214 separately framed
+  `MsgRequestNext` messages. Peer Sharing counts mux headers within its
+  existing TCP byte budgets.
+
+<a id='changelog-1.4.0.0'></a>
+## 1.4.0.0 -- 2026-11-24
+
+### Breaking
+
+- `CardanoConfiguration` and `CardanoTracers`, the re-exported `Configuration`
+  and `Tracers` of `Ouroboros.Network.Diffusion`, gain `dcMuxCountersInterval`
+  and `dtMuxCountersTracer`; see ouroboros-network's changelog.
+- `DiffusionTestTrace` gains `DiffusionMuxCountersTrace`, what the testnet
+  simulation's nodes trace of their mux counters every interval
+  `diffusionSimulationWithCounters` gives; the other runners keep no
+  counters. A property checks what diffusion traces of them: a snapshot
+  every interval, a second at least,
+  from the node joining the network, or none at an interval of zero, counts
+  that never go down, no protocol error anywhere, and chain-sync bytes
+  counted as each chain-sync initiator and responder starts.
+
 <a id='changelog-1.3.0.1'></a>
 ## 1.3.0.1 -- 2026-10-21
 
