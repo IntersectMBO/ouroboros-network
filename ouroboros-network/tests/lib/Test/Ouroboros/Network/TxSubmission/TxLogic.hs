@@ -9070,8 +9070,9 @@ prop_server_gateFromReply (ArbTxDecisionPolicy policy0) (NonNegative hold0) (Non
 -- the clock before the trace, the transaction and the write, and a body
 -- reply collected before this request's reply gives the idle loop a
 -- decision meanwhile.  With the write stalled for a drawn share of the
--- wait, up to twice it, the body reply collected right after leaves the
--- loop collecting, not requesting txids again; the txid reply moves the
+-- wait, up to twice it, collect the body reply after three quarters of
+-- this request's wait, before its send gate opens. The loop must keep
+-- collecting, not request txids again; the txid reply moves the
 -- gate again, so the request after it comes exactly that request's wait
 -- later, the second draw from the peer's seed.  The
 -- first reply brings a retained txid to acknowledge and two to fetch, so
@@ -9116,11 +9117,12 @@ prop_server_pipelinedGateFromSend (ArbTxDecisionPolicy policy0) (NonNegative sta
                     case pipelinedCollect st3 of
                       Nothing -> failed "the loop did not collect after the sends"
                       Just collect1 -> do
-                        -- the body reply first
+                        -- Collect the body reply after most of the send wait,
+                        -- while the gate must still hold the next request.
+                        threadDelay (wait2 * 3 / 4)
                         st4 <- collect1 (CollectTxs requested [ mkTx txid 100 | txid <- Map.keys requested ])
                         case pipelinedCollect st4 of
-                          Nothing -> pure $ counterexample "after the body reply the loop should collect"
-                                          $ counterexample "a txid request before the txid reply" (not (txIdRequestState st4))
+                          Nothing -> failed "after the body reply the loop should collect"
                           Just collect2 -> do
                             -- then the txid reply, empty
                             replied <- getMonotonicTime
