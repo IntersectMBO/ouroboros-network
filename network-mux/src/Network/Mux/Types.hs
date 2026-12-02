@@ -46,7 +46,7 @@ module Network.Mux.Types
   , RemoteClockModel (..)
   , remoteClockPrecision
   , RuntimeError (..)
-  , ReadBuffer (..)
+  , ReadBuffer
   , BearerTrace (..)
   ) where
 
@@ -61,7 +61,6 @@ import Data.Int
 import Data.Ix (Ix (..))
 import Data.Scientific qualified as F (FPFormat (..), fromFloatDigits)
 import Data.Word
-import Foreign.Ptr (Ptr)
 import Formatting (formatToString, (%+))
 import Formatting qualified as F
 import Quiet
@@ -72,6 +71,7 @@ import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Monad.Class.MonadTime.SI
 
 import Network.Mux.Channel (ByteChannel, Channel (..))
+import Network.Mux.ReadBuffer (ReadBuffer)
 import Network.Mux.TCPInfo
 import Network.Mux.Timeout (TimeoutFn)
 
@@ -382,19 +382,6 @@ data RuntimeError =
   deriving Show
 
 instance Exception RuntimeError
-
--- | ReadBuffer for Mux Bearers
---
--- This is used to read more data than whats currently needed in one syscall.
--- Any extra data read is cached in rbVar until the next read request.
-data ReadBuffer m = ReadBuffer {
-  -- | Read cache
-    rbVar  :: StrictTVar m BL.ByteString
-  -- | Buffer, used by the kernel to write the received data into.
-  , rbBuf  :: Ptr Word8
-  -- | Size of `rbBuf`.
-  , rbSize :: Int
-  }
 
 
 -- | Low-level bearer trace tags (these are not traced by the tracer which is

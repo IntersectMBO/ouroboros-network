@@ -18,6 +18,10 @@ For top level release notes, leave all the headers commented out.
   `runMiniProtocol` and `runMiniProtocolSTM` no longer take a
   `StartOnDemandOrEagerly` argument.
 - Added `UnexpectedIngress` to `Network.Mux.Trace.Error`.
+- `Network.Mux.Types` exports `ReadBuffer` without its constructor and
+  fields.  The socket bearer keeps in it a view of its receive buffer, which
+  the next read from the socket overwrites, so only a bearer may read it.
+  Get a `ReadBuffer` from `withReadBufferIO`.
 
 ### Non-Breaking
 

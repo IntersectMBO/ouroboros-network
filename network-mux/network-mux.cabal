@@ -105,6 +105,8 @@ library
     Network.Mux.Trace
     Network.Mux.Types
 
+  other-modules: Network.Mux.ReadBuffer
+
   if os(linux)
     other-modules: Network.Mux.TCPInfo.Linux
 
@@ -138,6 +140,7 @@ test-suite test
   main-is: Main.hs
   other-modules:
     Test.Mux
+    Test.Mux.IngressMemory
     Test.Mux.ReqResp
     Test.Mux.Timeout
 
