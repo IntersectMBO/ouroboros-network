@@ -1,10 +1,13 @@
+{-# LANGUAGE BangPatterns               #-}
 {-# LANGUAGE CPP                        #-}
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE DeriveGeneric              #-}
 {-# LANGUAGE DerivingVia                #-}
 {-# LANGUAGE GADTs                      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE MultiWayIf                 #-}
 {-# LANGUAGE NamedFieldPuns             #-}
+{-# LANGUAGE NumericUnderscores         #-}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE RankNTypes                 #-}
 {-# LANGUAGE ScopedTypeVariables        #-}
@@ -26,6 +29,10 @@ module Network.Mux.Types
   , IngressQueue
   , IngressQueueState (..)
   , newIngressQueue
+  , queueIngress
+  , takeIngressQueue
+  , dropIngressQueue
+  , pushBackIngressQueue
   , nullIngressQueue
   , MiniProtocolIx
   , MiniProtocolDir (..)
@@ -54,11 +61,13 @@ import Prelude hiding (read)
 
 import Control.Exception
 import Control.Tracer (Tracer)
-import Data.ByteString.Builder (Builder)
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Lazy.Internal qualified as BLI
 import Data.Functor (void)
 import Data.Int
 import Data.Ix (Ix (..))
+import Data.List qualified as List
 import Data.Scientific qualified as F (FPFormat (..), fromFloatDigits)
 import Data.Word
 import Formatting (formatToString, (%+))
@@ -223,15 +232,29 @@ data Status
 --
 
 -- | A mini-protocol's ingress queue: what the demuxer has queued for it and
--- it has not yet taken, as a builder with its length, and the bytes read for
+-- it has not yet taken, as chunks, with their length (SDU headers included,
+-- as counted toward 'maximumIngressQueue'), and the bytes read for
 -- it since the mux started, SDU headers included, which the mux counters
 -- report.
+--
+-- Short chunks, those which GHC would allocate in blocks shared with other
+-- objects, are merged until they make a chunk with blocks of its own
+-- ('queueIngress'), so that the queue holds about the heap its bytes need,
+-- whatever else shares the heap.
 data IngressQueueState = IngressQueueState {
-    iqLength   :: {-# UNPACK #-} !Int64,
+    iqLength           :: {-# UNPACK #-} !Int64,
     -- ^ outstanding length read from the network (includes mux headers); reset
-    -- on each `Channel.read`
-    iqBuilder  :: !Builder,
-    iqReceived :: {-# UNPACK #-} !Word64
+    -- by 'takeIngressQueue' and 'dropIngressQueue'
+    iqLargeChunks      :: ![BS.ByteString],
+    -- ^ queued chunks, newest first, all queued before 'iqShortChunks'
+    iqShortChunks      :: ![BS.ByteString],
+    -- ^ short chunks queued since the last move to 'iqLargeChunks', newest
+    -- first
+    iqShortChunksCount :: {-# UNPACK #-} !Int,
+    -- ^ the length of 'iqShortChunks'
+    iqShortChunksBytes :: {-# UNPACK #-} !Int,
+    -- ^ the bytes in 'iqShortChunks'
+    iqReceived         :: {-# UNPACK #-} !Word64
     -- ^ overall received bytes from the network (includes mux headers).
   }
 
@@ -239,7 +262,150 @@ type IngressQueue m = StrictTVar m IngressQueueState
 
 -- | An empty queue, nothing read.
 newIngressQueue :: MonadSTM m => m (IngressQueue m)
-newIngressQueue = newTVarIO (IngressQueueState 0 mempty 0)
+newIngressQueue = newTVarIO (IngressQueueState 0 [] [] 0 0 0)
+
+-- | Chunks shorter than this are short.  GHC allocates a pinned byte array
+-- of this size or more as a large object, in blocks of its own (its large
+-- object threshold is 8/10 of a 4 KiB block, header included), so a chunk
+-- this long keeps alive no memory but its own, up to the rounding to whole
+-- blocks.  A shorter one shares a block with other objects, and keeps the
+-- whole block alive while it is queued.
+shortChunkSize :: Int
+shortChunkSize = 3_300
+
+-- | How many short chunks are merged at once.  Short chunks are copied only
+-- when there are this many of them (or before a long chunk), which bounds the
+-- small objects a queue holds; the merged chunk is queued as a long one if it
+-- has 'shortChunkSize' bytes or more, otherwise it stays among the short
+-- chunks.
+shortChunksMergeCount :: Int
+shortChunksMergeCount = 16
+
+-- | Queue the chunks of an SDU's payload.  A short chunk joins the short
+-- chunks queued since the last move to 'iqLargeChunks'.  They are merged into
+-- one chunk ('BS.concat') each time there are @shortChunksMergeCount@ (16) of
+-- them, and if they add up to @shortChunkSize@ (3,300) bytes or more the
+-- merged chunk moves
+-- to 'iqLargeChunks'.  Fewer short chunks are not copied, whatever their size,
+-- since copying and freeing them fragments the heap.  A longer chunk is queued
+-- as it is, after the short chunks before it are merged and moved.  It does not
+-- change 'iqLength' or 'iqReceived'.
+--
+-- Merging is what changes the memory layout: 'BS.concat' copies the chunks
+-- into a new buffer, so the buffers they were in, which the bearer allocated
+-- next to other SDUs' payloads, are no longer referenced and their blocks can
+-- be freed.  GHC never moves pinned byte arrays, so moving a chunk from one
+-- list to another, as is done with a single short chunk or a long one, keeps
+-- it, and the block it shares, where it is.
+--
+-- A payload of a single chunk, e.g. from the socket bearer, which copies each
+-- payload into a buffer of its own, is queued
+-- without a loop, so that, inlined, the queue's new state and the demuxer's
+-- update of 'iqLength' and 'iqReceived' make one record.
+--
+queueIngress :: BL.ByteString -> IngressQueueState -> IngressQueueState
+{-# INLINE queueIngress #-}
+queueIngress blob = \q -> case blob of
+    (BLI.Chunk c BLI.Empty) -> queueChunk q c
+    _                       -> BL.foldlChunks queueChunk q blob
+  where
+    -- | Queue one chunk of an SDU's payload (see 'queueIngress').
+    --
+    queueChunk :: IngressQueueState -> BS.ByteString -> IngressQueueState
+    {-# INLINE queueChunk #-}
+    queueChunk q c
+      | BS.length c < shortChunkSize
+      -- short chunk
+      = let shortChunks' = c : iqShortChunks q
+            n'           = iqShortChunksCount q + 1
+            bytes'       = iqShortChunksBytes q + BS.length c
+            q'           = q { iqShortChunks      = shortChunks',
+                               iqShortChunksCount = n',
+                               iqShortChunksBytes = bytes' }
+        in if | n' < shortChunksMergeCount
+              -> q'
+              | bytes' >= shortChunkSize
+              -> moveShortChunks q'
+              | otherwise
+              -> mergeShortChunks q'
+
+      | [] <- iqShortChunks q
+      -- long chunk, no short chunks
+      = q { iqLargeChunks = c : iqLargeChunks q }
+
+      | otherwise
+      -- long chunk after short chunks; merge and move them first.  Moving
+      -- them uncopied would let a peer repeat up to 15 short chunks before
+      -- each long one, each pinning a whole block; merged, they leave at most
+      -- one small object per long chunk.
+      = let q' = moveShortChunks q
+        in q' { iqLargeChunks = c : iqLargeChunks q' }
+
+    -- | Merge the short chunks into one, which stays among the short chunks.
+    --
+    mergeShortChunks :: IngressQueueState -> IngressQueueState
+    {-# INLINE mergeShortChunks #-}
+    mergeShortChunks q =
+      let -- 'BS.concat' copies the short chunks into one new buffer, which
+          -- frees the buffers they were in (see 'queueIngress')
+          !merged = BS.concat (reverse (iqShortChunks q))
+      in q { iqShortChunks      = [merged],
+             iqShortChunksCount = 1 }
+
+    -- | move the short chunks into new contiguous buffer and move it to
+    -- 'iqLargeChunks'.
+    --
+    moveShortChunks :: IngressQueueState -> IngressQueueState
+    {-# INLINE moveShortChunks #-}
+    moveShortChunks q = case iqShortChunks q of
+      []  -> q
+      -- a single chunk is moved as it is, with no copy, so its memory layout
+      -- does not change
+      [c] -> q { iqLargeChunks      = c : iqLargeChunks q,
+                 iqShortChunks      = [],
+                 iqShortChunksCount = 0,
+                 iqShortChunksBytes = 0 }
+      cs  -> let -- copy small payloads into a single buffer: 'BS.concat'
+                 -- makes a copy, which changes the chunks' memory layout and
+                 -- frees the buffers they were in (see 'queueIngress')
+                 !merged = BS.concat (reverse cs)
+             in q { iqLargeChunks      = merged : iqLargeChunks q,
+                    iqShortChunks      = [],
+                    iqShortChunksCount = 0,
+                    iqShortChunksBytes = 0 }
+
+-- | Take all queued bytes, with no copy, and empty the queue.  The bytes read
+-- stay counted.
+--
+takeIngressQueue :: IngressQueueState -> (BL.ByteString, IngressQueueState)
+takeIngressQueue q@IngressQueueState {iqLargeChunks, iqShortChunks} =
+    (  iqLargeChunks `prependChunks`
+      (iqShortChunks `prependChunks` BL.empty)
+    , dropIngressQueue q
+    )
+  where
+    -- Put chunks, newest first, in front of the given bytes, so that they
+    -- come out oldest first: one pass, and no list is built.
+    prependChunks :: [BS.ByteString] -> BL.ByteString -> BL.ByteString
+    prependChunks chunks bytes = List.foldl' (flip BLI.chunk) bytes chunks
+
+-- | Empty the queue.  The bytes read stay counted.
+--
+dropIngressQueue :: IngressQueueState -> IngressQueueState
+dropIngressQueue q = q { iqLength           = 0,
+                         iqLargeChunks      = [],
+                         iqShortChunks      = [],
+                         iqShortChunksCount = 0,
+                         iqShortChunksBytes = 0 }
+
+-- | Put bytes back at the front of the queue: the bytes a mini-protocol read
+-- and did not use.
+--
+pushBackIngressQueue :: BL.ByteString -> IngressQueueState -> IngressQueueState
+pushBackIngressQueue trailing q =
+    q { iqLength      = BL.length trailing + iqLength q
+      , iqLargeChunks = iqLargeChunks q ++ reverse (BL.toChunks trailing)
+      }
 
 -- | Check that `IngressQueue` is empty
 nullIngressQueue :: MonadSTM m => IngressQueue m -> STM m Bool
