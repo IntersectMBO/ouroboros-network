@@ -5753,7 +5753,7 @@ prop_mux_batch_accounting (BatchedSDUs batchSDUs) (Fragments fragments) lane =
           ScheduledLane   -> do
             bearerHandle <- Bucket.registerBearer budget
             -- traced in the grant's transaction
-            sink <- newTVarIO (\_ charged -> traceSTM (BatchCharged charged))
+            sink <- newTVarIO (\_ _ charged -> traceSTM (BatchCharged charged))
             return (Egress.Scheduled_ bearerHandle sink)
         let readStates :: STM (IOSim s) EgressSnapshotMap
             readStates = traverse readTVar slots
@@ -8253,7 +8253,7 @@ runLanesWith withSlice laneOf LaneCase { lcRate, lcSlicePct, lcBatches } = runSi
     serverMux <- Mx.newWithEgress policy Mx.nullTracers Nothing
                    [ info bulkN Mx.ResponderDirection, info probeN Mx.InitiatorDirection
                    , info sliceN Mx.InitiatorDirection ]
-    atomically $ Mx.setEgressChargeSink serverMux $ \_ batch ->
+    atomically $ Mx.setEgressChargeSink serverMux $ \_ _ batch ->
       modifyTVar chargedVar (M.unionWith (+) batch)
     clientMux <- Mx.new Mx.nullTracers Nothing
                    [ info bulkN Mx.InitiatorDirection, info probeN Mx.ResponderDirection

@@ -18,6 +18,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Network.Mux (MiniProtocolNum (..), Rank (..), Tier (..), tierNumber)
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
@@ -222,31 +223,55 @@ instance Arbitrary Reindexes where
 addresses :: [Int]
 addresses = [0 .. 4]
 
--- | A connection's rule follows every reindex: after each one, its rank is the
--- one the new index and the buckets' credit give, though the rule was made,
--- and had looked its buckets up, before any of them.
+-- | A connection's rule and sink follow every reindex: after each one, its
+-- rank is the one the new index and the buckets' credit give, and a grant at
+-- the pool tier charges exactly the credited buckets the new index names,
+-- though the rule and sink were made, and used, before any of them. The
+-- stranger lock never passes, so the own bucket stays shut: a pool relay
+-- with credit is at the pool tier, every other address at the rest.
 prop_rule_follows_reindex :: Reindexes -> Property
 prop_rule_follows_reindex (Reindexes n steps) =
     classify (any gains (zip (Map.empty : map fst steps) (map fst steps))) "an address gains positions" $
     classify (any moved (zip (map fst steps) (drop 1 (map fst steps)))) "positions move, membership kept" $
+    checkCoverage $
+    cover 50 (any (elem (Rank (tierNumber PoolTier)) . fst) expected) "an address at the pool tier" $
+    cover 50 (or [ not (null ps) && not (any (`elem` cr) ps) | (idx, cr) <- steps, ps <- Map.elems idx ])
+          "an address in a pool, no credit: rest" $
+    cover 50 (or [ null (Map.findWithDefault [] a idx) | (idx, _) <- steps, a <- addresses ])
+          "an address in no pool: rest" $
+    cover 20 (or [ any (`elem` cr) ps && not (all (`elem` cr) ps) | (idx, cr) <- steps, ps <- Map.elems idx ])
+          "a sink charges some of its buckets, not all" $
       observed === expected
   where
-    expected = [ [ rankFor Other False (if null ps then Nothing else Just (any (`elem` credited) ps))
-                 | a <- addresses, let ps = Map.findWithDefault [] a idx ]
-               | (idx, credited) <- steps ]
+    expected = [ ( [ Rank (tierNumber (if any (`elem` credited) ps then PoolTier else RestTier))
+                   | ps <- positions ]
+                 , [ [ i | i <- [0 .. n - 1], i `elem` ps, i `elem` credited ] | ps <- positions ] )
+               | (idx, credited) <- steps
+               , let positions = [ Map.findWithDefault [] a idx | a <- addresses ] ]
     observed = runSimOrThrow $ do
       pa <- newPoolAllowances (return (Allowance 1_000)) (return (Fresh 0)) 1_000_000
       _  <- atomically $ rebuild pa (relaysOf 0 n) Map.empty
-      rules <- mapM (\a -> fst <$> mkEgressRule pa [] a (\_ -> return Other) (Time 0)) addresses
-      -- every rule looks its buckets up once, before the first reindex
-      mapM_ (\r -> atomically (r (Time 0))) rules
+      conns <- mapM (\a -> mkEgressRule pa [] (UnchargedQuota 0 0) a (\_ -> return Other) (Time 0)) addresses
+      let level credited i = if i `elem` credited then Charged (-1_000) else Charged 1_000_000_000
+          setLevels credited = do
+            bs <- readTVar (paBuckets pa)
+            forM_ (IntMap.toList bs) $ \(i, (_, tv)) -> writeTVar tv (level credited i)
+          -- the positions a grant of one byte at the pool tier charges
+          charges credited sink = atomically $ do
+            setLevels credited
+            () <- sink (Time 0) (Rank (tierNumber PoolTier)) (Map.singleton (MiniProtocolNum 2) 1)
+            bs <- readTVar (paBuckets pa)
+            changed <- forM (IntMap.toList bs) $ \(i, (_, tv)) ->
+              (\c -> [ i | c /= level credited i ]) <$> readTVar tv
+            return (concat changed)
+      -- every rule and sink looks its buckets up once, before the first reindex
+      mapM_ (\(r, _) -> atomically (r (Time 0))) conns
+      mapM_ (charges [0 .. n - 1] . snd) conns
       forM steps $ \(idx, credited) -> do
-        atomically $ do
-          reindex pa idx
-          bs <- readTVar (paBuckets pa)
-          forM_ (IntMap.toList bs) $ \(i, (_, tv)) ->
-            writeTVar tv (if i `elem` credited then Charged (-1_000) else Charged 1_000_000_000)
-        mapM (\r -> atomically (r (Time 0))) rules
+        atomically $ reindex pa idx >> setLevels credited
+        ranks <- mapM (\(r, _) -> atomically (r (Time 0))) conns
+        charged <- mapM (charges credited . snd) conns
+        return (ranks, charged)
     gains (old, new) = or [ null (Map.findWithDefault [] a old) && not (null ps)
                           | (a, ps) <- Map.toList (new :: Map Int [Int]) ]
     moved (old, new) = or [ not (null ps) && not (null ps') && ps /= ps'
