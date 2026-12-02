@@ -386,8 +386,25 @@ instance Exception RuntimeError
 --
 -- This is used to read more data than whats currently needed in one syscall.
 -- Any extra data read is cached in rbVar until the next read request.
+--
+-- A bearer copies each SDU's payload out of the read buffer into a byte
+-- array of its own, so a queued SDU keeps no other SDU's bytes alive
+-- through the read buffer.  Its byte array is pinned, though: GHC places
+-- pinned arrays smaller than about 3.2 KB together in 4 KB blocks, and frees
+-- a block only once all of its arrays are dead, so a queued SDU can still
+-- keep alive the block its array shares with other allocations.  A larger
+-- payload gets blocks of its own: a full 12,288-byte payload takes four 4 KB
+-- blocks.
 data ReadBuffer m = ReadBuffer {
-  -- | Read cache
+  -- | The bytes read and not yet taken.  The socket bearer keeps here a view
+  -- of 'rbBuf' (except on Windows), made with no copy by
+  -- 'Data.ByteString.Unsafe.unsafePackCStringLen', whose bytes change when
+  -- the next read into 'rbBuf' overwrites them.  It is safe only because the
+  -- view never leaves the bearer, which copies an SDU's payload out of it,
+  -- decodes the SDU's header from it into strict fields, and reads into
+  -- 'rbBuf' again only once the view is empty; see "Why the view of
+  -- 'Mx.rbBuf' is safe" in "Network.Mux.Bearer.Socket".  Nothing else may
+  -- read or write this variable.
     rbVar  :: StrictTVar m BL.ByteString
   -- | Buffer, used by the kernel to write the received data into.
   , rbBuf  :: Ptr Word8
