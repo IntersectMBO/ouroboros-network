@@ -1347,39 +1347,59 @@ instance Arbitrary FastCase where
 prop_fast_path_charges_current_rank :: FastCase -> Property
 prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
     counterexample (show fc) $
-      runSimOrThrow run === expected
+         counterexample "the charges" (map (\(n, _, _, _) -> n) entries === expected)
+    .&&. counterexample "the rule asked and the charge made at the grant's time"
+           (map (\(_, a, c, _) -> (a, c)) entries === [ (t, t) | t <- grantTimes ])
+    .&&. counterexample "every grant on the fast path: nobody queued as it charges"
+           (map (\(_, _, _, q) -> q) entries === replicate grants 0)
+    .&&. counterexample "the grant returns the rank it charged" (returned === charged)
   where
     batches c = (c + fcBatch - 1) `div` fcBatch
     grants    = batches fcOwn + batches fcPool + 3
     expected  = replicate (batches fcOwn) "own" ++ replicate (batches fcPool) "pool"
              ++ replicate 3 "nothing"
+    -- one grant a second, so a rule or a charge handed a stale time shows
+    grantTimes = [ Time (fromIntegral i) | i <- [0 .. grants - 1] ]
+    (entries, charged, returned) = runSimOrThrow run
 
-    run :: IOSim s [String]
+    run :: IOSim s ([(String, Time, Time, Int)], [Bucket.Rank], [Bucket.Rank])
     run = do
       budget <- Bucket.newBucket 1e12 1000000000 Nothing
       own    <- newTVarIO fcOwn
       pool   <- newTVarIO fcPool
       log_   <- newTVarIO []
+      ranks  <- newTVarIO []
+      askedAt <- newTVarIO (Time (-1))
       h <- Bucket.registerBearer budget
-      let rule _ = do
+      let rule now = do
+            writeTVar askedAt now
             o <- readTVar own
             q <- readTVar pool
             let tier | o > 0     = 1
                      | q > 0     = 2
                      | otherwise = 4
             return (Bucket.Rank tier)
-          spend var name = do
+          note now name = do
+            a <- readTVar askedAt
+            -- a queued grant charges before it leaves the queue
+            (_, _, queued, _) <- Bucket.bucketSnapshot budget now
+            modifyTVar log_ ((name, a, now, queued) :)
+          spend now var name = do
             c <- readTVar var
-            if c > 0 then writeTVar var (c - fcBatch) >> modifyTVar log_ (name :)
-                     else modifyTVar log_ ("nothing" :)
-          charge (Bucket.Rank t) = do
+            if c > 0 then writeTVar var (c - fcBatch) >> note now name
+                     else note now "nothing"
+          charge now r@(Bucket.Rank t) = do
+            modifyTVar ranks (r :)
             case t of
-                 1 -> spend own "own"
-                 2 -> spend pool "pool"
-                 _ -> modifyTVar log_ ("nothing" :)
+                 1 -> spend now own "own"
+                 2 -> spend now pool "pool"
+                 _ -> note now "nothing"
       atomically $ Bucket.setRankSource h rule
-      forM_ [1 .. grants] $ \_ -> Bucket.awaitGrantCharged Nothing 0 0 charge h fcBatch
-      reverse <$> readTVarIO log_
+      rs <- forM [1 .. grants] $ \_ -> do
+        (_, r) <- Bucket.awaitGrantCharged Nothing 0 0 charge h fcBatch
+        threadDelay 1
+        return r
+      (,,) <$> (reverse <$> readTVarIO log_) <*> (reverse <$> readTVarIO ranks) <*> pure rs
 
 -- | The run: the credit before each charge, in order, and the pool
 -- connections' floor grants and all their grants.
@@ -1404,7 +1424,7 @@ runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit, scRoots } = run
     let rule _ = do
           c <- readTVar credit
           return (Bucket.Rank (if c > 0 then 2 else 4))
-        charge rank = do
+        charge _ rank = do
           c <- readTVar credit
           modifyTVar charges ((c, rank) :)
           when (c > 0) $ writeTVar credit (c - scBatch)

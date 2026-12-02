@@ -552,7 +552,8 @@ runM Interfaces
           egressRuleOf :: EgressScheduling -> PoolAllowances m ntnAddr -> EgressPolicyRule m ntnAddr
           egressRuleOf es allowances addr dataFlow remoteHot = do
             now <- getMonotonicTime
-            mkEgressRule allowances (esUnchargedProtocols es) (daEgressPoolKey addr)
+            mkEgressRule allowances (esUnchargedProtocols es) (esUnchargedQuota es)
+                         (daEgressPoolKey addr)
                          (standingOf (esTenureThreshold es) addr dataFlow remoteHot) now
 
           -- the connection handler's: the policy with the rule
