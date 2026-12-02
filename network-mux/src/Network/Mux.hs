@@ -71,7 +71,6 @@ module Network.Mux
   , tracersWithBearer
   ) where
 
-import Data.ByteString.Builder (lazyByteString, toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (traverse_)
 import Data.Int (Int64)
@@ -390,9 +389,7 @@ miniProtocolJob TracersI {
           `orElse` throwSTM (BlockedOnCompletionVar miniProtocolNum)
         case remainder of
           Just trailing ->
-            modifyTVar miniProtocolIngressQueue $ \q ->
-              q { iqLength  = BL.length trailing + iqLength q,
-                  iqBuilder = lazyByteString trailing <> iqBuilder q }
+            modifyTVar miniProtocolIngressQueue $ pushBackIngressQueue trailing
           Nothing ->
             pure ()
 
@@ -433,8 +430,7 @@ miniProtocolJob TracersI {
         done <- not <$> isEmptyTMVar completionVar
         unless done $ do
           writeTVar miniProtocolStatusVar StatusKilled
-          modifyTVar miniProtocolIngressQueue $ \q ->
-            q { iqLength = 0, iqBuilder = mempty }
+          modifyTVar miniProtocolIngressQueue dropIngressQueue
           writeTQueue cmdQueue
             (CmdMiniProtocolKilled miniProtocolNum miniProtocolDirEnum err)
       throwIO err
@@ -914,8 +910,9 @@ muxChannel tracer egressQueue want@(Wanton w) mc md q =
                 then retry
                 else do
                   -- The bytes read for the protocol stay counted.
-                  writeTVar q queued { iqLength = 0, iqBuilder = mempty }
-                  return (toLazyByteString (iqBuilder queued))
+                  let (blob, queued') = takeIngressQueue queued
+                  writeTVar q queued'
+                  return blob
         traceWith tracer $ TraceChannelRecvEnd mc (fromIntegral $ BL.length blob)
         return $ Just blob
 
