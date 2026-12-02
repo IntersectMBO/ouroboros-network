@@ -11,6 +11,7 @@ import Control.Monad.Class.MonadTime.SI (Time (..), diffTime, getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
 import Control.Monad.IOSim (runSimOrThrow)
 import Data.IntMap.Strict qualified as IntMap
+import Data.List (tails)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
@@ -34,6 +35,8 @@ tests :: TestTree
 tests =
   testGroup "Ouroboros.Network.Diffusion.EgressRule"
     [ testProperty "a connection's rule and sink follow the decision table" prop_rule
+    , testProperty "the quota charges nothing exactly when a stream keeps to its burst and rate" prop_quota
+    , testProperty "a partner within the quota keeps its tier; one beyond it by more than its credit loses it" prop_quota_tier
     , testProperty "a grant charges its current rank after standing or rank changes" prop_granted_rank
     , testProperty "a stranger's lock is wall-clock time, whatever the reading does" prop_lock_is_time
     , testProperty "the allowance is read at every use, so a smaller one caps a charge at once" prop_allowance_follows_reading
@@ -56,6 +59,7 @@ data Case = Case {
     cStanding  :: Standing,    -- ^ the standing until a 'SetStanding'
     cPools     :: [Int],       -- ^ the matched buckets' charged totals; none for a stranger
     cUncharged :: [Word16],
+    cQuota     :: UnchargedQuota,
     cLock      :: Double,      -- ^ the stranger lock, in seconds of the clock
     cOps       :: [Op]
   }
@@ -77,12 +81,21 @@ at t = Time (realToFrac t)
 rankOf :: Tier -> Rank
 rankOf = Rank . tierNumber
 
+-- | For a rule with no uncharged protocols, where the quota never pays.
+noQuota :: UnchargedQuota
+noQuota = UnchargedQuota 0 0
+
 instance Arbitrary Case where
   arbitrary = do
     cStanding <- elements [LocalRoot, Partner, Other]
     k <- choose (0, 3)
     cPools <- vectorOf k (choose (- capacity allowance, 3 * capacity allowance))
     cUncharged <- sublistOf [2, 3, 8, 18]
+    -- none, more than a run can spend, or anything between
+    cQuota <- frequency
+      [ (1, pure noQuota)
+      , (1, pure (UnchargedQuota maxBound 0))
+      , (4, UnchargedQuota <$> choose (0, 3 * freshMax) <*> choose (0, freshMax)) ]
     cLock <- frequency [(1, pure 0), (3, choose (0, 100))]
     n <- choose (0, 60)
     deltas <- vectorOf n (choose (0, 5 :: Double))
@@ -92,16 +105,17 @@ instance Arbitrary Case where
       , (3, ChargeAt t <$> rank <*> batch)
       , (1, pure (Rebuild t))
       , (1, SetStanding <$> elements [LocalRoot, Partner, Other]) ]
-    return Case { cStanding, cPools, cUncharged, cLock, cOps }
+    return Case { cStanding, cPools, cUncharged, cQuota, cLock, cOps }
     where
       rank = frequency [(4, tierNumber <$> elements [minBound .. maxBound]), (1, arbitrary)]
       batch = do
         k <- choose (1, 3)
         vectorOf k ((,) <$> elements [2, 3, 4, 8, 10, 18, 19] <*> choose (1, 2 * freshMax))
-  shrink c@Case { cStanding, cPools, cUncharged, cLock, cOps } =
+  shrink c@Case { cStanding, cPools, cUncharged, cQuota, cLock, cOps } =
        [ c { cOps = ops } | ops <- shrinkList shrinkOp cOps ]
     ++ [ c { cPools = ps } | ps <- shrinkList (const []) cPools ]
     ++ [ c { cUncharged = us } | us <- shrinkList (const []) cUncharged ]
+    ++ [ c { cQuota = q } | q <- shrinkQuota cQuota ]
     ++ [ c { cStanding = Other } | cStanding /= Other ]
     ++ [ c { cLock = 0 } | cLock /= 0 ]
     where
@@ -111,6 +125,9 @@ instance Arbitrary Case where
            [ChargeAt t rank bs | bs <- batches batch]
         ++ [ChargeAt t r batch | r <- shrink rank]
       shrinkOp _ = []
+      shrinkQuota (UnchargedQuota cap rate) =
+           [UnchargedQuota cap' rate | cap' <- shrink cap, cap' >= 0]
+        ++ [UnchargedQuota cap rate' | rate' <- shrink rate, rate' >= 0]
 
 -- | The table, stepped by hand with the ranks written out, so the rule's own
 -- 'rankFor' is judged rather than echoed: the standing and rank at every
@@ -118,18 +135,20 @@ instance Arbitrary Case where
 -- bucket. A grant charges by its rank alone, whatever was asked before: the
 -- own bucket at the partner and stranger tiers, the pool's at the pool
 -- tier, nothing otherwise. A batch is charged once, its charged protocols'
--- bytes summed.
+-- bytes summed with what the quota could not pay of its uncharged ones: the
+-- quota, full when the rule is made, pays at every grant whatever its rank.
+-- 'spendQuota' is judged by its own laws, so it is used here as it stands.
 model :: Case -> ([(Standing, Rank)], [Charged])
-model Case { cStanding, cPools, cUncharged, cLock, cOps } =
-    go cStanding (map Charged cPools) Nothing cOps
+model Case { cStanding, cPools, cUncharged, cQuota, cLock, cOps } =
+    go cStanding (map Charged cPools) Nothing (fullQuota cQuota (at 0)) cOps
   where
     matched = not (null cPools)
     openAt t own = case own of
       Just _ -> own
       Nothing | t >= cLock -> Just (emptyCharged (clock (at t)))
               | otherwise -> Nothing
-    go _ pools _ [] = ([], pools)
-    go standing pools own (op : ops) =
+    go _ pools _ _ [] = ([], pools)
+    go standing pools own quota (op : ops) =
       let query t =
             let own' = if standing == LocalRoot then own else openAt t own
                 fresh = clock (at t)
@@ -144,7 +163,11 @@ model Case { cStanding, cPools, cUncharged, cLock, cOps } =
                   Other -> other
             in (own', rankOf tier)
           grant t rank@(Rank r) batch own' =
-            let n = sum [bytes | (num, bytes) <- batch, num `notElem` cUncharged]
+            let unpaid = sum [bytes | (num, bytes) <- batch, num `elem` cUncharged]
+                (excess, quota')
+                  | unpaid <= 0 = (0, quota)
+                  | otherwise   = spendQuota cQuota (at t) unpaid quota
+                n = sum [bytes | (num, bytes) <- batch, num `notElem` cUncharged] + excess
                 spend = charge allowance (clock (at t)) n
                 balances = case numberTier r of
                   Just LocalRootTier -> (pools, own')
@@ -154,19 +177,19 @@ model Case { cStanding, cPools, cUncharged, cLock, cOps } =
                   Just RestTier      -> (pools, own')
                   Nothing            -> (pools, own')
                 (pools', own'') = if n <= 0 then (pools, own') else balances
-                (observed, final) = go standing pools' own'' ops
+                (observed, final) = go standing pools' own'' quota' ops
             in ((standing, rank) : observed, final)
       in case op of
         Charge t batch -> let (own', rank) = query t in grant t rank batch own'
         ChargeAt t r batch -> grant t (Rank r) batch own
-        Rebuild t -> go standing (map (const (emptyCharged (clock (at t)))) pools) own ops
-        SetStanding s -> go s pools own ops
+        Rebuild t -> go standing (map (const (emptyCharged (clock (at t)))) pools) own quota ops
+        SetStanding s -> go s pools own quota ops
 
 -- | The same, through 'mkEgressRule' and the buckets in IOSim: the reading
 -- is the clock's at each op's time, and a rebuild installs a list of new
 -- pools, so its buckets start empty.
 run :: Case -> ([(Standing, Rank)], [Charged])
-run Case { cStanding, cPools, cUncharged, cLock, cOps } = runSimOrThrow $ do
+run Case { cStanding, cPools, cUncharged, cQuota, cLock, cOps } = runSimOrThrow $ do
     reading <- newTVarIO (Fresh 0)
     pa <- newPoolAllowances (return allowance) (readTVar reading) (realToFrac cLock)
     let key = "peer" :: String
@@ -178,17 +201,17 @@ run Case { cStanding, cPools, cUncharged, cLock, cOps } = runSimOrThrow $ do
       atomically $ writeTVar (snd (buckets0 IntMap.! i)) (Charged c)
     standing <- newTVarIO cStanding
     generation <- newTVarIO (0 :: Int)
-    (rule, sink) <- mkEgressRule pa (map MiniProtocolNum cUncharged) key
+    (rule, sink) <- mkEgressRule pa (map MiniProtocolNum cUncharged) cQuota key
                                  (const (readTVar standing)) (at 0)
     observed <- fmap concat . forM cOps $ \op -> atomically $ do
-      let grant rank batch = do
-            sink rank (Map.fromListWith (+) [(MiniProtocolNum num, n) | (num, n) <- batch])
+      let grant t rank batch = do
+            sink (at t) rank (Map.fromListWith (+) [(MiniProtocolNum num, n) | (num, n) <- batch])
             s <- readTVar standing
             return [(s, rank)]
           tick t = writeTVar reading (clock (at t))
       case op of
-        Charge t batch     -> tick t >> rule (at t) >>= \rank -> grant rank batch
-        ChargeAt t r batch -> tick t >> grant (Rank r) batch
+        Charge t batch     -> tick t >> rule (at t) >>= \rank -> grant t rank batch
+        ChargeAt t r batch -> tick t >> grant t (Rank r) batch
         Rebuild t          -> do tick t
                                  g <- stateTVar generation (\g -> (g + 1, g + 1))
                                  [] <$ rebuild pa (relaysOf g k) index
@@ -208,6 +231,7 @@ prop_rule c@Case { cOps } =
   . classify (any isRebuild cOps) "pool list rebuilt"
   . classify (any spansProtocols cOps) "batch spans protocols"
   . classify (any changesStanding cOps) "standing changes"
+  . classify beyondQuota "uncharged bytes beyond the quota"
   $ got === model c
   where
     got = run c
@@ -221,6 +245,158 @@ prop_rule c@Case { cOps } =
     spansProtocols _                    = False
     changesStanding SetStanding {} = True
     changesStanding _              = False
+    beyondQuota =
+      let UnchargedQuota cap rate = cQuota c
+          unpaid = sum [ toInteger n | op <- cOps, (num, n) <- batchOf op, num `elem` cUncharged c ]
+          end = maximum (0 : [ t | op <- cOps, t <- timeOf op ])
+      in fromInteger unpaid > fromIntegral cap + fromIntegral rate * end
+    batchOf (Charge _ b)     = b
+    batchOf (ChargeAt _ _ b) = b
+    batchOf _                = []
+    timeOf (Charge t _)     = [t]
+    timeOf (ChargeAt t _ _) = [t]
+    timeOf (Rebuild t)      = [t]
+    timeOf _                = []
+
+-- | Spends from a quota at times in milliseconds, in order.
+data QuotaCase = QuotaCase {
+    qcQuota  :: UnchargedQuota,
+    qcSpends :: [(Integer, Int)],   -- ^ at a time in ms, bytes
+    qcBack   :: Integer             -- ^ ms before the last spend, for a late one
+  }
+  deriving Show
+
+instance Arbitrary QuotaCase where
+  arbitrary = do
+    cap <- frequency [(1, pure 0), (6, choose (1, 300_000))]
+    rate <- frequency [(1, pure 0), (6, choose (1, 50_000))]
+    n <- choose (0, 40)
+    deltas <- vectorOf n (frequency [(1, pure 0), (4, choose (1, 3000))])
+    sizes <- forM deltas $ \d -> frequency
+      -- exactly the refill since the last spend, so a stream on the edge
+      [ (2, pure (fromInteger (toInteger rate * d `div` 1000)))
+      , (2, choose (0, cap `div` 4 + 1))
+      , (1, choose (0, 2 * cap + 1)) ]
+    qcBack <- choose (0, 5000)
+    return QuotaCase { qcQuota = UnchargedQuota cap rate, qcSpends = zip (scanl1 (+) deltas) sizes, qcBack }
+  shrink c@QuotaCase { qcQuota = UnchargedQuota cap rate, qcSpends, qcBack } =
+       [ c { qcSpends = ss } | ss <- shrinkList (\(t, n) -> [ (t, n') | n' <- shrink n, n' >= 0 ]) qcSpends ]
+    ++ [ c { qcQuota = UnchargedQuota cap' rate } | cap' <- shrink cap, cap' >= 0 ]
+    ++ [ c { qcQuota = UnchargedQuota cap rate' } | rate' <- shrink rate, rate' >= 0 ]
+    ++ [ c { qcBack = b } | b <- shrink qcBack, b >= 0 ]
+
+msAt :: Integer -> Time
+msAt ms = Time (fromRational (toRational ms / 1000))
+
+-- | Every window of a stream of spends, from one spend to a later one or
+-- itself: its span in ms and its bytes.
+windowsOf :: [(Integer, Int)] -> [(Integer, Integer)]
+windowsOf spends =
+  concat [ zip [ t' - t | (t', _) <- rest ] (scanl1 (+) [ toInteger n | (_, n) <- rest ])
+         | rest@((t, _) : _) <- tails spends ]
+
+-- | By how much a window exceeds the burst and the rate over its span, in
+-- thousandths of a byte, exactly.
+overBy :: UnchargedQuota -> (Integer, Integer) -> Integer
+overBy (UnchargedQuota cap rate) (span_, bytes) =
+  1000 * bytes - (1000 * toInteger cap + toInteger rate * span_)
+
+-- | A quota opening full pays a stream in full exactly when every window of
+-- it keeps to the burst plus the rate over its span (the token bucket's
+-- conformance, an oracle that knows nothing of the level); whatever the
+-- stream, each spend pays at most what it asks, and what is paid over any
+-- window keeps to the same bound. A spend dated before the last reading
+-- fares as one at the last reading.
+prop_quota :: QuotaCase -> Property
+prop_quota QuotaCase { qcQuota, qcSpends, qcBack } =
+    classify conforming "keeps to the quota"
+  . classify (any (\w -> overBy qcQuota w == 0) (windowsOf qcSpends)) "a window exactly on the bound"
+  $ counterexample (show steps) $
+         counterexample "a spend paid more than it asked or less than nothing"
+           (and [ excess >= 0 && excess <= n | (_, n, excess) <- steps ])
+    .&&. counterexample "charged nothing /= keeps to the quota"
+           ((sum [ excess | (_, _, excess) <- steps ] == 0) === conforming)
+    .&&. counterexample "paid beyond the burst and the rate in a window"
+           (all (\w -> overBy qcQuota w <= 0) (windowsOf [ (t, n - excess) | (t, n, excess) <- steps ]))
+    .&&. counterexample "a late spend refilled"
+           (spendQuota qcQuota (msAt (lastAt - qcBack)) lateN final
+              === spendQuota qcQuota (msAt lastAt) lateN final)
+  where
+    conforming = all (\w -> overBy qcQuota w <= 0) (windowsOf qcSpends)
+    (steps, final) = go (fullQuota qcQuota (Time 0)) qcSpends
+    go q [] = ([], q)
+    go q ((t, n) : rest) =
+      let (excess, q') = spendQuota qcQuota (msAt t) n q
+          (more, q'') = go q' rest
+      in ((t, n, excess) : more, q'')
+    lastAt = case qcSpends of
+      [] -> 0
+      _  -> fst (last qcSpends)
+    lateN = uqCapacity qcQuota `div` 2 + 1
+
+-- | A partner whose credit no reading refills, sending uncharged bytes once
+-- at the start and then a burst every period.
+data TierCase = TierCase {
+    rcQuota   :: UnchargedQuota,
+    rcFresh   :: Int,       -- ^ the allowance; the partner's own credit is its capacity
+    rcFirst   :: Int,       -- ^ the first read, at the start
+    rcBurst   :: Int,
+    rcPeriod  :: Integer,   -- ^ ms
+    rcRepeats :: Int
+  }
+  deriving Show
+
+instance Arbitrary TierCase where
+  arbitrary = do
+    rcQuota <- UnchargedQuota <$> choose (1000, 300_000) <*> choose (1000, 50_000)
+    rcFresh <- choose (1, 5000)
+    rcFirst <- choose (0, 300_000)
+    rcBurst <- choose (100, 100_000)
+    rcPeriod <- choose (10, 5000)
+    rcRepeats <- choose (0, 60)
+    return TierCase { rcQuota, rcFresh, rcFirst, rcBurst, rcPeriod, rcRepeats }
+  shrink c@TierCase { rcFresh, rcFirst, rcBurst, rcPeriod, rcRepeats } =
+       [ c { rcRepeats = n } | n <- shrink rcRepeats, n >= 0 ]
+    ++ [ c { rcFirst = n } | n <- shrink rcFirst, n >= 0 ]
+    ++ [ c { rcBurst = n } | n <- shrink rcBurst, n >= 100 ]
+    ++ [ c { rcPeriod = p } | p <- shrink rcPeriod, p >= 10 ]
+    ++ [ c { rcFresh = n } | n <- shrink rcFresh, n >= 1 ]
+
+-- | The requirement: a stream that keeps to the quota never costs a partner
+-- its tier, and one that exceeds it, in some window, by more than the
+-- partner's credit loses it -- the quota pays at most the burst plus the
+-- rate over any window, so the rest is charged.
+prop_quota_tier :: TierCase -> Property
+prop_quota_tier c@TierCase { rcQuota, rcFresh, rcFirst, rcBurst, rcPeriod, rcRepeats } =
+    classify conforming "keeps to the quota"
+  . classify beyond "beyond the quota by more than the credit"
+  $ counterexample (show (c, ranks, final)) $
+         counterexample "a stream within the quota cost the partner its tier"
+           (not conforming || all (== rankOf PartnerTier) ranks)
+    .&&. counterexample "a partner beyond the quota kept its tier"
+           (not beyond || final == Rank restTier)
+  where
+    al = Allowance rcFresh
+    spends = (0, rcFirst) : [ (toInteger k * rcPeriod, rcBurst) | k <- [1 .. rcRepeats] ]
+    windows = windowsOf spends
+    conforming = all (\w -> overBy rcQuota w <= 0) windows
+    beyond = any (\w -> overBy rcQuota w > 1000 * toInteger (capacity al)) windows
+    end = msAt (fst (last spends))
+    (ranks, final) = runSimOrThrow $ do
+      reading <- newTVarIO (Fresh 0)
+      pa <- newPoolAllowances (return al) (readTVar reading) 0
+      _ <- atomically $ rebuild pa [] Map.empty
+      (rule, sink) <- mkEgressRule pa [MiniProtocolNum 8] rcQuota ("peer" :: String)
+                                   (const (return Partner)) (Time 0)
+      atomically $ do
+        _ <- rule (Time 0)                        -- opens the own bucket, empty
+        writeTVar reading (Fresh (2 * rcFresh))   -- and fills it, for good
+      rs <- forM spends $ \(t, n) -> atomically $ do
+        rank <- rule (msAt t)
+        sink (msAt t) rank (Map.singleton (MiniProtocolNum 8) n)
+        return rank
+      f <- atomically (rule end)
+      return (rs, f)
 
 -- | One grant through the bucket, its standing changed, or its rank fixed,
 -- after the rule is installed: before a fast-path grant, or while the
@@ -284,14 +460,14 @@ prop_granted_rank c@GrantCase { gcFreshMax, gcNeed, gcPools, gcInitial, gcFinal,
     ownRemaining = credit al fresh ownCharged
     fallback = rankOf (if gcPools && credit al fresh poolCharged > 0 then PoolTier else RestTier)
     expected = (rankOf currentTier, [poolCharged | gcPools],
-                if ownRemaining > 0 then rankOf PartnerTier else fallback, fallback)
+                if ownRemaining > 0 then rankOf PartnerTier else fallback, fallback, True)
     got = runSimOrThrow $ do
       reading <- newTVarIO (Fresh 0)
       standing <- newTVarIO Partner
       pa <- newPoolAllowances (return al) (readTVar reading) 0
       _ <- atomically $ rebuild pa (relaysOf 0 (fromEnum gcPools))
                                    (Map.singleton ("peer" :: String) [0 | gcPools])
-      (rule, sink) <- mkEgressRule pa [] "peer" (const (readTVar standing)) (Time 0)
+      (rule, sink) <- mkEgressRule pa [] noQuota "peer" (const (readTVar standing)) (Time 0)
       atomically $ do
         _ <- rule (Time 0) -- open the private allowance before it earns credit
         writeTVar reading fresh
@@ -302,13 +478,14 @@ prop_granted_rank c@GrantCase { gcFreshMax, gcNeed, gcPools, gcInitial, gcFinal,
       h <- Bucket.registerBearer bucket
       chargedRank <- newEmptyTMVarIO
       let grant = Bucket.awaitGrantCharged Nothing 0 0
-            (\rank -> sink rank (Map.singleton (MiniProtocolNum 2) gcNeed)
-                        >> putTMVar chargedRank rank) h gcNeed
+            (\at' rank -> sink at' rank (Map.singleton (MiniProtocolNum 2) gcNeed)
+                            >> putTMVar chargedRank (at', rank)) h gcNeed
+                    >> getMonotonicTime
           change = atomically $ do
             writeTVar standing gcFinal
             when gcOverride $ Bucket.setRank h (rankOf currentTier)
       atomically $ Bucket.setRankSource h rule
-      if gcQueued then do
+      grantedAt <- if gcQueued then do
         atomically $ Bucket.takeOnCredit bucket (Time 0) gcNeed
         worker <- async grant
         atomically $ do
@@ -316,24 +493,23 @@ prop_granted_rank c@GrantCase { gcFreshMax, gcNeed, gcPools, gcInitial, gcFinal,
           check (queued == 1)
         threadDelay (fromIntegral gcChangeAt / 10)
         change
-        _ <- wait worker
-        return ()
+        wait worker
       else do
         change
-        _ <- grant
-        return ()
-      rank <- atomically $ readTMVar chargedRank
+        grant
+      (chargedAt, rank) <- atomically $ readTMVar chargedRank
       now <- getMonotonicTime
       pools <- readTVarIO (paBuckets pa)
       totals <- mapM (readTVarIO . snd) (IntMap.elems pools)
       (oneLeft, noneLeft) <- atomically $ do
         writeTVar standing Partner
-        sink (rankOf PartnerTier) (Map.singleton (MiniProtocolNum 2) (max 0 (ownRemaining - 1)))
+        sink now (rankOf PartnerTier) (Map.singleton (MiniProtocolNum 2) (max 0 (ownRemaining - 1)))
         one <- rule now
-        sink (rankOf PartnerTier) (Map.singleton (MiniProtocolNum 2) 1)
+        sink now (rankOf PartnerTier) (Map.singleton (MiniProtocolNum 2) 1)
         none <- rule now
         return (one, none)
-      return (rank, totals, oneLeft, noneLeft)
+      -- the charge is handed the grant's time
+      return (rank, totals, oneLeft, noneLeft, chargedAt == grantedAt)
 
 -- | A pool relay queues for a batch while its allowance is spent, behind
 -- two local roots that keep the budget busy, so at rest it never reaches
@@ -416,7 +592,7 @@ prop_refill_reaches_queued Refill { rfRate, rfCap, rfFloor, rfBatch, rfFresh, rf
         atomically $ writeTVar reading (freshAt rfFresh t0 now)
       pa <- newPoolAllowances (return (Allowance rfMax)) (readTVar reading) 1
       _ <- atomically $ rebuild pa (relaysOf 0 1) (Map.singleton ("relay" :: String) [0])
-      (rule, sink) <- mkEgressRule pa [] "relay" (const (return Other)) t0
+      (rule, sink) <- mkEgressRule pa [] noQuota "relay" (const (return Other)) t0
       roots <- forM [1 .. 2 :: Int] $ \_ -> do
         h <- Bucket.registerBearer budget
         atomically $ Bucket.setRank h (Rank 0)
@@ -427,7 +603,7 @@ prop_refill_reaches_queued Refill { rfRate, rfCap, rfFloor, rfBatch, rfFresh, rf
       entered <- atomically $ do
         rank <- rule now
         -- spent: whatever the first ticks granted is charged away
-        sink rank (Map.singleton (MiniProtocolNum 2) (capacity (Allowance rfMax)))
+        sink now rank (Map.singleton (MiniProtocolNum 2) (capacity (Allowance rfMax)))
         Bucket.setRankSource h rule
         rule now
       victim <- async $ Bucket.awaitGrant h rfBatch >> getMonotonicTime
@@ -504,7 +680,7 @@ prop_lock_is_time (FreshRate rate) (NonNegative lock) before (Positive delay) =
     (early, opening, later) = runSimOrThrow $ do
       readingVar <- newTVarIO (Fresh 0)
       pa <- newPoolAllowances (return allowance) (readTVar readingVar) (realToFrac lock)
-      (rule, _) <- mkEgressRule pa [] ("peer" :: String) (const (return Other)) (at 0)
+      (rule, _) <- mkEgressRule pa [] noQuota ("peer" :: String) (const (return Other)) (at 0)
       -- the rule asked at a time, with the clock's reading then
       let ask t = atomically (writeTVar readingVar (reading (at t)) >> rule (at t))
       e <- ask tEarly
@@ -539,22 +715,22 @@ prop_allowance_follows_reading (Positive big) (Positive small0) (Positive extra)
       buckets <- readTVarIO (paBuckets pa)
       -- the bucket full under the large allowance
       atomically $ writeTVar (snd (buckets IntMap.! 0)) (fullCharged large (Fresh 0))
-      (rule, sink) <- mkEgressRule pa [] key (const (return Other)) (at 0)
+      (rule, sink) <- mkEgressRule pa [] noQuota key (const (return Other)) (at 0)
       r0 <- atomically (rule (at 0))
       -- switch, charge, ask
       a <- atomically $ do
         writeTVar alVar tiny
         rank <- rule (at 0)
-        sink rank (Map.singleton (MiniProtocolNum 2) n)
+        sink (at 0) rank (Map.singleton (MiniProtocolNum 2) n)
         rule (at 0)
       -- the same from a full bucket under the large allowance alone
       pa' <- newPoolAllowances (return large) (return (Fresh 0)) 0
       _ <- atomically $ rebuild pa' (relaysOf 0 1) (Map.singleton key [0])
       buckets' <- readTVarIO (paBuckets pa')
       atomically $ writeTVar (snd (buckets' IntMap.! 0)) (fullCharged large (Fresh 0))
-      (rule', sink') <- mkEgressRule pa' [] key (const (return Other)) (at 0)
+      (rule', sink') <- mkEgressRule pa' [] noQuota key (const (return Other)) (at 0)
       b <- atomically $ do
         rank <- rule' (at 0)
-        sink' rank (Map.singleton (MiniProtocolNum 2) n)
+        sink' (at 0) rank (Map.singleton (MiniProtocolNum 2) n)
         rule' (at 0)
       return (if r0 == Rank 2 then a else Rank 0, b)

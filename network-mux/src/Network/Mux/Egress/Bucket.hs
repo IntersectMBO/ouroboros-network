@@ -711,18 +711,19 @@ awaitGrantWaited borrow_m waited wrote h need = fst <$> awaitGrantWith borrow_m 
 -- then, so a credit that another grant has just spent moves it to the place
 -- the rule gives now, before it is served; the fast path, with nobody
 -- waiting, is served whatever its rank and charged all the same. The charge
--- receives that grant's rank explicitly, including when a fixed rank has
--- replaced the original rule, and the caller gets it beside the source.
+-- receives the grant's time and its rank explicitly, including when a fixed
+-- rank has replaced the original rule, and the caller gets the rank beside
+-- the source.
 awaitGrantCharged :: forall m. (MonadTimer m, MonadMask m)
                   => Maybe (Bucket m)
                   -> DiffTime   -- ^ waited at the writability gate
                   -> DiffTime   -- ^ the previous batch's write
-                  -> (Rank -> STM m ())
+                  -> (Time -> Rank -> STM m ())
                   -> BucketHandle m -> Int -> m (GrantSource, Rank)
 awaitGrantCharged borrow_m waited wrote charge = awaitGrantWith borrow_m waited wrote (Just charge)
 
 awaitGrantWith :: forall m. (MonadTimer m, MonadMask m)
-               => Maybe (Bucket m) -> DiffTime -> DiffTime -> Maybe (Rank -> STM m ())
+               => Maybe (Bucket m) -> DiffTime -> DiffTime -> Maybe (Time -> Rank -> STM m ())
                -> BucketHandle m -> Int -> m (GrantSource, Rank)
 awaitGrantWith borrow_m waitedWritable wrote charge_m
                BucketHandle { bhBucket = bucket@Bucket { bWaiters, bTickets, bRotation, bStats
@@ -791,7 +792,7 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
                -> Map (FloorClass, Ticket) (StrictTVar m Bool) -> FloorState -> STM m ()
     floorGrant asked now key fl fkey c waiters fw st = do
       chargeCredit bucket now need
-      charge (tierOfKey key)
+      charge now (tierOfKey key)
       noteGrant asked now (tierOfKey key)
       leaveBudget now key waiters
       let fw' = Map.delete fkey fw
@@ -876,7 +877,7 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
              served <- case tier_m of
                             Just tier -> return tier
                             Nothing   -> tierOf <$> (readTVar bhRank >>= ($ now))
-             charge served
+             charge now served
              modifyTVar bStats
                ( recordServed served bhId now (now `diffTime` asked) ownTime
                . recordGrant served source need waitedWritable (now `diffTime` asked))
@@ -884,9 +885,9 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
              return (Right (source, served))
            Left ready -> return (Left ready)
 
-    -- what a grant charges, if anything
-    charge :: Word8 -> STM m ()
-    charge tier = maybe (return ()) (\f -> f (Rank tier)) charge_m
+    -- what a grant charges, if anything, at the grant's time
+    charge :: Time -> Word8 -> STM m ()
+    charge now tier = maybe (return ()) (\f -> f now (Rank tier)) charge_m
 
     takeOrBorrow' :: Time -> STM m (Either Time GrantSource)
     takeOrBorrow' now = do

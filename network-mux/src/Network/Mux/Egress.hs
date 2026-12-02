@@ -153,13 +153,13 @@ data LaneEgress m =
                !(StrictTVar m (ChargeSink m))   --   a batch carried is handed to the sink
 
 -- | Where the scheduled lane reports what a batch carries: bytes per
--- mini-protocol, SDU headers included, and the granted rank, in the
--- transaction that grants the batch, so the next grant's rank rule sees
--- it. The whole batch is reported at once, since its rank was chosen for
+-- mini-protocol, SDU headers included, the granted rank and the time of the
+-- grant, in the transaction that grants the batch, so the next grant's rank
+-- rule sees it. The whole batch is reported at once, since its rank was chosen for
 -- all of it. The policy that installs it decides what counts against which
 -- allowance; the mux only reports. Direct and slice batches are never
 -- reported, so what rides those lanes is never charged.
-type ChargeSink m = Rank -> Map.Map MiniProtocolNum Int -> STM m ()
+type ChargeSink m = Time -> Rank -> Map.Map MiniProtocolNum Int -> STM m ()
 
 -- | A bearer's egress queues, one per lane in use, and the lane of each
 -- mini-protocol. An unscheduled mux has one queue and every SDU goes to it.
@@ -439,10 +439,10 @@ muxer egressQueue tracer counters laneEgress
                getMonotonicTime
 
              Scheduled_ bucketHandle chargeVar -> do
-               let chargeNow :: Rank -> STM m ()
-                   chargeNow rank = do
+               let chargeNow :: Time -> Rank -> STM m ()
+                   chargeNow now rank = do
                      sink <- readTVar chargeVar
-                     sink rank $ Map.foldlWithKey'
+                     sink now rank $ Map.foldlWithKey'
                                      (\m (miniProtocolNum, _) BatchProtocol { protocolBytes } ->
                                        Map.insertWith (+) miniProtocolNum protocolBytes m
                                      )
