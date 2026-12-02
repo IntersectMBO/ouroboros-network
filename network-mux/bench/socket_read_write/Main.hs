@@ -10,7 +10,6 @@ import Control.Monad (forever, replicateM_, unless, when)
 import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadTimer.SI
 import Control.Tracer
-import Data.ByteString.Builder (toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor (void)
 import Data.Int
@@ -97,10 +96,10 @@ readDemuxerQueueBenchmark sndSizeV sndSize addr = do
    doRead :: Word8 -> Int64 -> IngressQueue IO -> IO ()
    doRead tag queuedLen queue = do
      msg <- atomically $ do
-       IngressQueueState l b _ <- readTVar queue
-       if l == queuedLen
+       q <- readTVar queue
+       if iqLength q == queuedLen
           then
-            return (toLazyByteString b)
+            return (fst (takeIngressQueue q))
           else
             retry
      if BL.all ( == tag) msg
@@ -135,12 +134,13 @@ readDemuxerBenchmark sndSizeV sndSize counted addr = do
    doRead _ maxData _ cnt | cnt >= maxData = return ()
    doRead tag maxData queue !cnt = do
      msg <- atomically $ do
-       q@(IngressQueueState l b _) <- readTVar queue
-       if l == 0
+       q <- readTVar queue
+       if iqLength q == 0
           then retry
           else do
-            writeTVar queue q { iqLength = 0, iqBuilder = mempty }
-            return (toLazyByteString b)
+            let (msg, q') = takeIngressQueue q
+            writeTVar queue q'
+            return msg
      if BL.all ( == tag) msg
         then doRead tag maxData queue (cnt + BL.length msg)
         else error "corrupt stream"
