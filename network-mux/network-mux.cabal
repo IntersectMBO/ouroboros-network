@@ -138,6 +138,7 @@ test-suite test
   main-is: Main.hs
   other-modules:
     Test.Mux
+    Test.Mux.IngressMemory
     Test.Mux.ReqResp
     Test.Mux.Timeout
 
