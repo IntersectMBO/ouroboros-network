@@ -187,8 +187,30 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
               bufferView <- if BS.null cachedView
                             then refillReadBuffer WaitingOnNextHeader (fromIntegral Mx.msHeaderLength)
                             else return cachedView
-              withSDUTimeout $ do
-                (header, bufferView') <- decodeHeader bufferView
+              if BS.length bufferView < fromIntegral Mx.msHeaderLength
+                then withSDUTimeout $ decodeHeader bufferView >>= readPayload
+                else do
+                  -- The whole header is buffered, so decoding it does not
+                  -- block.  When the whole payload is buffered too, copying
+                  -- it does not block either, and the SDU is read without
+                  -- the SDU timeout, which bounds only the wait for the
+                  -- socket.
+                  decoded@(header, bufferView') <- decodeHeader bufferView
+                  case header of
+                    Left e -> throwIO e
+                    Right Mx.SDU { Mx.msHeader }
+                      | BS.length bufferView'
+                          >= fromIntegral (Mx.mhLength msHeader)
+                      -> readPayload decoded
+                    Right _
+                      -> withSDUTimeout (readPayload decoded)
+
+            where
+              -- Copy the payload of the SDU whose header was decoded, and
+              -- store what is left of the read in 'Mx.rbVar'.
+              readPayload :: (Either Mx.Error Mx.SDU, BS.ByteString)
+                          -> IO (Mx.SDU, Time)
+              readPayload (header, bufferView') =
                 case header of
                   Left  e ->  throwIO e
                   Right sdu@Mx.SDU { Mx.msHeader } -> do
@@ -205,7 +227,6 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                     traceWith tracer (Mx.TraceRecvDeltaQObservation msHeader ts)
                     return (sdu', ts)
 
-            where
               -- Decode the next SDU header.  When the view of the read buffer
               -- holds all of it, it is decoded from the view, with no copy:
               -- 'Mx.decodeSDU''s result is evaluated here, before the view
