@@ -40,6 +40,7 @@ import Ouroboros.Network.ConnectionManager.Core (defaultProtocolIdleTimeout,
            defaultResetTimeout, defaultTimeWaitTimeout)
 import Ouroboros.Network.Diffusion.Policies (closeConnectionTimeout,
            deactivateTimeout, peerMetricsConfiguration)
+import Ouroboros.Network.Diffusion.PoolAllowances (UnchargedQuota (..))
 import Ouroboros.Network.Diffusion.Types (EgressScheduling (..))
 import Ouroboros.Network.DiffusionMode
 import Ouroboros.Network.PeerSelection.Governor.Types
@@ -142,7 +143,9 @@ defaultEgressSchedulingWith laneOf = EgressScheduling {
     -- not compete with them
     esStrangerLock        = 887,
     -- the protocol numbers are the application's to name
-    esUnchargedProtocols  = []
+    esUnchargedProtocols  = [],
+    -- a burst of 200 kB, refilled at a fortieth of it a second
+    esUnchargedQuota      = UnchargedQuota { uqCapacity = 200000, uqRate = 5000 }
   }
 
 -- | The tenure threshold for a deadline churn interval: two rounds at their
