@@ -212,7 +212,7 @@ prop_rule_follows_reindex (Reindexes n steps) =
     observed = runSimOrThrow $ do
       pa <- newPoolAllowances (return (Allowance 1_000)) (return (Fresh 0)) 1_000_000
       _  <- atomically $ rebuild pa (relaysOf 0 n) Map.empty
-      rules <- mapM (\a -> fst <$> mkEgressRule pa [] a (\_ -> return Other) (Time 0)) addresses
+      rules <- mapM (\a -> fst <$> mkEgressRule pa [] (UnchargedQuota 0 0) a (\_ -> return Other) (Time 0)) addresses
       -- every rule looks its buckets up once, before the first reindex
       mapM_ (\r -> atomically (r (Time 0))) rules
       forM steps $ \(idx, credited) -> do

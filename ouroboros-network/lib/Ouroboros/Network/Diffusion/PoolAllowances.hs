@@ -34,6 +34,10 @@ module Ouroboros.Network.Diffusion.PoolAllowances
   , hasCredit
   , chargeBuckets
     -- * A connection's rule and sink
+  , UnchargedQuota (..)
+  , QuotaLevel (..)
+  , fullQuota
+  , spendQuota
   , Standing (..)
   , restTier
   , rankFor
@@ -42,7 +46,7 @@ module Ouroboros.Network.Diffusion.PoolAllowances
 
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Monad (forM, forM_, when)
-import Control.Monad.Class.MonadTime.SI (DiffTime, Time, addTime)
+import Control.Monad.Class.MonadTime.SI (DiffTime, Time, addTime, diffTime)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List.NonEmpty (NonEmpty)
@@ -200,6 +204,42 @@ chargeBuckets PoolAllowances { paAllowance, paFresh } n tvs = do
     let ch' = charge al fresh n ch
     when (ch' /= ch) $ writeTVar tv ch'
 
+-- | What a connection may send free on the uncharged protocols: a burst of
+-- 'uqCapacity' bytes, refilled at 'uqRate' bytes a second. A connection opens
+-- with it full; beyond it the bytes are charged like any other.
+data UnchargedQuota = UnchargedQuota {
+    uqCapacity :: !Int,   -- ^ bytes
+    uqRate     :: !Int    -- ^ bytes a second
+  }
+  deriving (Eq, Show)
+
+-- | A quota's level as of a time, in picobytes: a rate in bytes a second over
+-- a time in picoseconds, so a refill is exact and a stream that keeps within
+-- the burst and the rate never pays for rounding.
+data QuotaLevel = QuotaLevel !Integer !Time
+  deriving (Eq, Show)
+
+picobytes :: Integer
+picobytes = 1000000000000
+
+-- | The quota full at a time.
+fullQuota :: UnchargedQuota -> Time -> QuotaLevel
+fullQuota UnchargedQuota { uqCapacity } = QuotaLevel (toInteger uqCapacity * picobytes)
+
+-- | Pay uncharged bytes from the quota at a time: the level, refilled since it
+-- was read and capped at the capacity, pays what it holds, and the rest is
+-- returned, to be charged, rounded up to whole bytes. A time before the last
+-- reading refills nothing.
+spendQuota :: UnchargedQuota -> Time -> Int -> QuotaLevel -> (Int, QuotaLevel)
+spendQuota UnchargedQuota { uqCapacity, uqRate } now n (QuotaLevel level t) =
+    (fromInteger ((need - paid + picobytes - 1) `div` picobytes),
+     QuotaLevel (refilled - paid) (max now t))
+  where
+    elapsed  = max 0 (floor (toRational (now `diffTime` t) * toRational picobytes))
+    refilled = min (toInteger uqCapacity * picobytes) (level + toInteger uqRate * elapsed)
+    need     = toInteger n * picobytes
+    paid     = min refilled need
+
 -- | What the governor says about a peer, read as its bearer queues.
 data Standing = LocalRoot | Partner | Other
   deriving (Eq, Show)
@@ -241,22 +281,26 @@ rankFor Other     own pools =
 -- an unknown rank. It does not depend on the last rule query, so overriding
 -- a bearer's rank also changes what its grant charges. Only the rule can
 -- open the own bucket; charging never opens it. Bytes on the uncharged
--- protocols are never charged. A batch's charged bytes are charged as one
--- sum, so a batch granted with credit is charged in full however its bytes
--- split among protocols.
+-- protocols are paid from the connection's quota, whatever the rank, at the
+-- grant's time; what the quota cannot pay is charged with the rest. A
+-- batch's charged bytes are charged as one sum, so a batch granted with
+-- credit is charged in full however its bytes split among protocols.
 mkEgressRule :: (MonadSTM m, Ord addr)
              => PoolAllowances m addr
              -> [MiniProtocolNum]
+             -> UnchargedQuota
              -> addr
              -> (Time -> STM m Standing)
              -> Time
              -> m (Time -> STM m Rank, ChargeSink m)
 mkEgressRule allowances@PoolAllowances { paAllowance, paFresh, paStrangerLock }
-             uncharged key standing t0 = do
+             uncharged quota key standing t0 = do
   -- the connection's own bucket: nothing until the lock has passed, then
   -- empty at the reading of its first use after that, filling at the fresh
   -- rate; a reconnection is a new rule and starts the wait over
   own <- newTVarIO Nothing
+  -- the uncharged protocols' free bytes, full at the connection's start
+  free <- newTVarIO (fullQuota quota t0)
   let unlockAt = paStrangerLock `addTime` t0
       ownAt now fresh = do
         mb <- readTVar own
@@ -289,9 +333,11 @@ mkEgressRule allowances@PoolAllowances { paAllowance, paFresh, paStrangerLock }
                                  [] -> return Nothing
                                  _  -> Just . any ((> 0) . credit al fresh) <$> mapM readTVar bs
                return (rankFor s ownCredit pools)
-      sink (Rank granted) batch
-        | n <= 0    = return ()
-        | otherwise = case numberTier granted of
+      sink now (Rank granted) batch = do
+        excess <- if unpaid <= 0 then return 0
+                                 else stateTVar free (spendQuota quota now unpaid)
+        let n = charged + excess
+        when (n > 0) $ case numberTier granted of
             Just LocalRootTier -> return ()
             Just PartnerTier   -> chargeOwn n
             Just PoolTier      -> bucketsFor allowances key >>= chargeBuckets allowances n
@@ -299,6 +345,10 @@ mkEgressRule allowances@PoolAllowances { paAllowance, paFresh, paStrangerLock }
             Just RestTier      -> return ()
             Nothing            -> return ()
         where
-          n = sum [ bytes | (num, bytes) <- Map.toList batch, num `notElem` uncharged ]
+          (unpaid, charged) =
+            Map.foldlWithKey' (\(u, c) num bytes -> if num `elem` uncharged
+                                                       then (u + bytes, c)
+                                                       else (u, c + bytes))
+                              (0, 0) batch
 
   return (rule, sink)

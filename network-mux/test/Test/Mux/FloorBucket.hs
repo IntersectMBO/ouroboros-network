@@ -1038,7 +1038,7 @@ prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
             c <- readTVar var
             if c > 0 then writeTVar var (c - fcBatch) >> modifyTVar log_ (name :)
                      else modifyTVar log_ ("nothing" :)
-          charge (Bucket.Rank t) = do
+          charge _ (Bucket.Rank t) = do
             case t of
                  1 -> spend own "own"
                  2 -> spend pool "pool"
@@ -1066,7 +1066,7 @@ runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit } = runSimOrThro
     let rule _ = do
           c <- readTVar credit
           return (Bucket.Rank (if c > 0 then 2 else 4))
-        charge rank = do
+        charge _ rank = do
           c <- readTVar credit
           modifyTVar charges ((c, rank) :)
           when (c > 0) $ writeTVar credit (c - scBatch)

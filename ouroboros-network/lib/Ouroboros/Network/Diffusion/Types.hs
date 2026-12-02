@@ -83,6 +83,7 @@ import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
 import Ouroboros.Network.Context
+import Ouroboros.Network.Diffusion.PoolAllowances (UnchargedQuota)
 import Ouroboros.Network.Diffusion.PoolRelays (TracePoolRelays)
 import Ouroboros.Network.DiffusionMode
 import Ouroboros.Network.Driver.Simple (TraceSendRecv)
@@ -672,9 +673,12 @@ data EgressScheduling = EgressScheduling {
     -- after that, filling at the fresh rate; a reconnection starts the wait
     -- over
     esUnchargedProtocols :: [MiniProtocolNum]
-    -- ^ scheduled-lane protocols whose bytes never count against a bucket:
-    -- only what a client cannot drive to volume, such as keep-alive;
-    -- everything else is charged
+    -- ^ scheduled-lane protocols whose bytes are free within the
+    -- connection's 'esUnchargedQuota', such as keep-alive; everything else
+    -- is charged
+  , esUnchargedQuota     :: UnchargedQuota
+    -- ^ what a connection may send free on those protocols: a burst, opening
+    -- full, and its refill; beyond it their bytes are charged with the rest
   }
 
 -- | Whether the slice's and the floor's shares fit the budget: each a
