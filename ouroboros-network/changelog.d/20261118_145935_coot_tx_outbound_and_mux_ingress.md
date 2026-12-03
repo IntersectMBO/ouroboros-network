@@ -13,7 +13,12 @@ For top level release notes, leave all the headers commented out.
   that the side which receives only small messages (e.g. a block-fetch
   responder) can have a much smaller ingress queue than the other side.
   `symmetricLimits` gives the same limits to both directions.
-
+- `connectToNodeWithMux` and `connectToNodeWithMux'` start the negotiated
+  mini-protocols before they start the mux, and pass their completion actions
+  (`[MiniProtocolCompletion mode m (Either a b)]`) to the callback as a new
+  last argument.  `simpleMuxCallback` is replaced by `registerMiniProtocols`
+  and `waitForFirstMiniProtocol`.  `Server.Simple.with` no longer requires
+  `NFData b`.
 
 ### Non-Breaking
 

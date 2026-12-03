@@ -32,6 +32,7 @@ module Ouroboros.Network.Socket
   , connectToNodeSocket
   , connectToNode'
   , connectToNodeWithMux'
+  , MiniProtocolCompletion
     -- * Socket configuration
   , configureSocket
   , configureSystemdSocket
@@ -54,7 +55,8 @@ module Ouroboros.Network.Socket
   , readValencyCounter
     -- * Auxiliary functions
   , sockAddrFamily
-  , simpleMuxCallback
+  , registerMiniProtocols
+  , waitForFirstMiniProtocol
   ) where
 
 import Codec.CBOR.Read qualified as CBOR
@@ -74,6 +76,7 @@ import Data.Bifunctor (first)
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (traverse_)
 import Data.Hashable
+import Data.Map.Strict qualified as Map
 import Data.Monoid.Synchronisation (FirstToFinish (..))
 import Data.Typeable (Typeable)
 import Data.Word (Word16)
@@ -89,6 +92,7 @@ import Control.Tracer
 import Network.Mux qualified as Mx
 import Network.Mux.Bearer qualified as Mx
 import Network.Mux.DeltaQ.TraceTransformer
+import Network.Mux.Types qualified as Mx (protocolDirEnum)
 import Network.TypedProtocol.Codec hiding (decode, encode)
 
 import Ouroboros.Network.ConnectionManager.Types (DataFlow (..),
@@ -299,12 +303,22 @@ connectToNode
   -- ^ remote address
   -> m (Either SomeException (Either a b))
 connectToNode sn mkBearer args configureSock versions negotiatedDataFlow localAddr remoteAddr =
-  connectToNodeWithMux sn mkBearer args configureSock versions
-                       negotiatedDataFlow localAddr remoteAddr simpleMuxCallback
+  connectToNodeWithMux sn mkBearer args configureSock versions negotiatedDataFlow
+                       localAddr remoteAddr
+                       $ \_ _ _ _ -> waitForFirstMiniProtocol
 
 
--- | A version `connectToNode` which allows one to control which mini-protocols
--- to execute on a given connection.
+-- | A repeatable completion action keyed by mini-protocol number and direction.
+-- It returns 'Right' with the handler's result or 'Left' with an exception.
+-- The action continues to refer to the same run after a restart.
+type MiniProtocolCompletion mode m a =
+    ( (MiniProtocolNum, Mx.MiniProtocolDirection mode)
+    , STM m (Either SomeException a)
+    )
+
+-- | Connect to a node, register the negotiated mini-protocol handlers and
+-- start the mux thread. The callback can restart a mini-protocol after a
+-- clean exit while the other mini-protocols keep running.
 connectToNodeWithMux
   :: forall muxMode vNumber vData fd addr m a b x.
      ( Alternative   (STM m)
@@ -331,7 +345,6 @@ connectToNodeWithMux
   -> ConnectToArgs m fd addr vNumber vData
   -> (fd -> m ()) -- ^ configure socket
   -> Versions vNumber vData (OuroborosApplicationWithMinimalCtx muxMode addr BL.ByteString m a b)
-  -- ^ application to run over the connection
   -> (vData -> DataFlow)
   -- ^ Unidirectional or Duplex based on handshake, ref. implementation 'ntnDataFlow'
   -> Maybe addr
@@ -339,20 +352,36 @@ connectToNodeWithMux
   -> addr
   -- ^ remote address
   -> (    ConnectionId addr
+       -- ^ local and remote addresses
        -> vNumber
+       -- ^ negotiated protocol version
        -> vData
+       -- ^ negotiated version data
        -> OuroborosApplicationWithMinimalCtx muxMode addr BL.ByteString m a b
+       -- ^ negotiated application callbacks
        -> Mx.Mux muxMode m
+       -- ^ running mux handle
        -> Async m ()
+       -- ^ mux thread
+       -> [MiniProtocolCompletion muxMode m (Either a b)]
+       -- ^ completion actions for the initially registered mini-protocols
        -> m x)
-  -- ^ callback which has access to ConnectionId, negotiated protocols, mux
-  -- handle created for that connection and an `Async` handle to the thread
-  -- which runs `Mx.runMux`.  The `Mux` handle allows schedule mini-protocols.
+  -- ^ Called as @k connectionId versionNumber agreedData app mux muxThread completions@.
   --
-  -- NOTE: when the callback returns or errors, the mux thread will be killed.
+  -- To restart a mini-protocol on this connection, wait for its completion
+  -- action with 'atomically'. After a 'Right' result, select the handler for
+  -- that number and direction from @app@. Apply 'runMiniProtocolCb' to the
+  -- handler and @MinimalInitiatorContext connectionId@ or @ResponderContext
+  -- connectionId@ according to its direction. Pass the resulting channel
+  -- action to 'Mx.runMiniProtocol' with the same mux, number and direction.
+  -- It returns a fresh completion action for the new run. An uncaught
+  -- mini-protocol exception terminates the mux.
+  --
+  -- The callback's result is returned to the caller. When the callback returns
+  -- or throws, any still-running mux thread is cancelled.
   -> m x
-connectToNodeWithMux sn mkBearer args configureSock versions negotiatedDataFlow localAddr remoteAddr k
-  =
+connectToNodeWithMux sn mkBearer args configureSock versions negotiatedDataFlow
+                     localAddr remoteAddr k =
   bracket
     (Snocket.openToConnect sn remoteAddr)
     (Snocket.close sn)
@@ -405,9 +434,11 @@ connectToNode'
   -> fd
   -> m (Either SomeException (Either a b))
 connectToNode' sn mkBearer args versions negotiatedDataFlow as =
-  connectToNodeWithMux' sn mkBearer args versions negotiatedDataFlow as simpleMuxCallback
+  connectToNodeWithMux' sn mkBearer args versions negotiatedDataFlow as
+                        $ \_ _ _ _ -> waitForFirstMiniProtocol
 
 
+-- | 'connectToNodeWithMux' on an already connected socket.
 connectToNodeWithMux'
   :: forall muxMode vNumber vData fd addr m a b x.
      ( Alternative   (STM m)
@@ -433,23 +464,28 @@ connectToNodeWithMux'
   -> Mx.MakeBearer m fd
   -> ConnectToArgs m fd addr vNumber vData
   -> Versions vNumber vData (OuroborosApplicationWithMinimalCtx muxMode addr BL.ByteString m a b)
-  -- ^ application to run over the connection
   -> (vData -> DataFlow)
   -- ^ Unidirectional or Duplex based on handshake, ref. implementation 'ntnDataFlow'
   -> fd
   -- ^ a configured socket to use to connect to a remote service provider
   -> (    ConnectionId addr
+       -- ^ local and remote addresses
        -> vNumber
+       -- ^ negotiated protocol version
        -> vData
+       -- ^ negotiated version data
        -> OuroborosApplicationWithMinimalCtx muxMode addr BL.ByteString m a b
+       -- ^ negotiated application callbacks
        -> Mx.Mux muxMode m
+       -- ^ running mux handle
        -> Async m ()
+       -- ^ mux thread
+       -> [MiniProtocolCompletion muxMode m (Either a b)]
+       -- ^ completion actions for the initially registered mini-protocols
        -> m x)
-  -- ^ callback which has access to ConnectionId, negotiated protocols, mux
-  -- handle created for that connection and an `Async` handle to the thread
-  -- which runs `Mx.runMux`.  The `Mux` handle allows schedule mini-protocols.
-  --
-  -- NOTE: when the callback returns or errors, the mux thread will be killed.
+  -- ^ Called as @k connectionId versionNumber agreedData app mux muxThread completions@.
+  -- See 'connectToNodeWithMux' for the arguments, mux thread lifetime and
+  -- how to restart a mini-protocol on this connection.
   -> m x
 connectToNodeWithMux'
   sn makeBearer
@@ -500,50 +536,27 @@ connectToNodeWithMux'
                                              (negotiatedDataFlow agreedOptions)
                                              app
            mux <- Mx.new muxTracers Nothing mpInfos
-           withAsync (Mx.run mux bearer) $ \aid ->
-             k connectionId versionNumber agreedOptions app mux aid
+           completions <- atomically $ registerMiniProtocols connectionId app mux
+           withAsync (Mx.run mux bearer) $ \muxThread ->
+             k connectionId versionNumber agreedOptions app mux muxThread completions
 
        Right (HandshakeQueryResult _vMap) -> do
          throwIO (QueryNotSupported @vNumber)
 
 
--- | An internal mux callback which starts all mini-protocols and blocks
--- until the first one terminates.  It returns the result (or error) of the
--- first terminated mini-protocol.
---
--- Mini-protocols are started according to their 'MiniProtocolInfo' (see
--- 'toMiniProtocolInfos'): initiators eagerly, responders according to
--- 'miniProtocolStart'.
---
-simpleMuxCallback
-  :: forall muxMode addr vNumber vData m a b.
-     ( Alternative (STM m)
-     , MonadAsync m
-     , MonadSTM   m
-     , MonadThrow m
-     , MonadThrow (STM m)
-     , NFData a
-     , NFData b
-     )
+-- | Register the negotiated application's handlers in the directions configured on the mux.
+-- Each handler follows the start mode in its 'Mx.MiniProtocolInfo'.
+registerMiniProtocols
+  :: (Alternative (STM m), MonadSTM m, MonadThrow (STM m))
   => ConnectionId addr
-  -> vNumber
-  -> vData
-  -> OuroborosApplicationWithMinimalCtx muxMode addr BL.ByteString m a b
-  -> Mx.Mux muxMode m
-  -> Async m ()
-  -> m (Either SomeException (Either a b))
-simpleMuxCallback connectionId _ _ app mux aid = do
-    let initCtx = MinimalInitiatorContext connectionId
-        respCtx = ResponderContext connectionId
-
-    resOps <- atomically $ sequence
-      [ Mx.runMiniProtocolSTM
-          mux
-          miniProtocolNum
-          miniProtocolDir
-          action
-      | MiniProtocol{miniProtocolNum, miniProtocolRun}
-          <- getOuroborosApplication app
+  -> OuroborosApplicationWithMinimalCtx mode addr BL.ByteString m a b
+  -> Mx.Mux mode m
+  -> STM m [MiniProtocolCompletion mode m (Either a b)]
+registerMiniProtocols connectionId app mux =
+    sequence
+      [ do completion <- Mx.runMiniProtocolSTM mux miniProtocolNum miniProtocolDir action
+           return ((miniProtocolNum, miniProtocolDir), completion)
+      | MiniProtocol{miniProtocolNum, miniProtocolRun} <- getOuroborosApplication app
       , (miniProtocolDir, action) <-
           case miniProtocolRun of
             InitiatorProtocolOnly initiator ->
@@ -553,16 +566,27 @@ simpleMuxCallback connectionId _ _ app mux aid = do
             InitiatorAndResponderProtocol initiator responder ->
               [(Mx.InitiatorDirection, fmap (first Left) . runMiniProtocolCb initiator initCtx)
               ,(Mx.ResponderDirection, fmap (first Right) . runMiniProtocolCb responder respCtx)]
+      -- A unidirectional connection configures only one side of a duplex protocol.
+      , Map.member (miniProtocolNum, Mx.protocolDirEnum miniProtocolDir) configured
       ]
-
-    -- Wait for the first MuxApplication to finish, then stop the mux.
-    r <- waitOnAny resOps
-    Mx.stop mux
-    wait aid
-    return r
   where
-    waitOnAny :: [STM m (Either SomeException x)] -> m (Either SomeException x)
-    waitOnAny = atomically . runFirstToFinish . foldMap FirstToFinish
+    initCtx = MinimalInitiatorContext connectionId
+    respCtx = ResponderContext connectionId
+    configured = Mx.miniProtocolStateMap mux
+
+-- | Wait for the first mini-protocol result, then stop the mux and wait
+-- for its thread to finish.
+waitForFirstMiniProtocol
+  :: (Alternative (STM m), MonadAsync m, MonadMask m)
+  => Mx.Mux mode m
+  -> Async m ()
+  -> [MiniProtocolCompletion mode m a]
+  -> m (Either SomeException a)
+waitForFirstMiniProtocol mux muxThread completions =
+    atomically (runFirstToFinish (foldMap (FirstToFinish . snd) completions))
+      `finally` do
+        Mx.stop mux
+        wait muxThread
 
 
 -- Wraps a Socket inside a Snocket and calls connectToNode'
