@@ -14,6 +14,9 @@ For top level release notes, leave all the headers commented out.
   `perasVoteDiffusionProtocolLimits`) return `DirectionalLimits`: separate
   ingress limits for the initiator and the responder side of
   a mini-protocol.
+- `Cardano.Network.NodeToClient.connectToWithMux`'s callback takes the
+  completion actions of the started mini-protocols as a new last argument;
+  see ouroboros-network's `connectToNodeWithMux`.
 
 ### Non-Breaking
 

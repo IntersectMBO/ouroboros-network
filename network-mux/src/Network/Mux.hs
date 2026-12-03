@@ -141,6 +141,13 @@ stopped Mux { muxStatus } =
 
 -- | Create a mux handle in `Mode` and register mini-protocols.
 --
+-- NOTE: `run` starts the demuxer.  Data received for a `StartEagerly`
+-- mini-protocol which is not running is an `UnexpectedIngress` error, so start
+-- such mini-protocols with `runMiniProtocol` (or `runMiniProtocolSTM`, to start
+-- several in one STM transaction) before calling `run`, which is safe.
+-- Mini-protocols started with `StartOnDemand` or `StartOnDemandAny` can be
+-- started after `run`: data received for them is queued.
+--
 new :: forall (mode :: Mode) m.
        MonadLabelledSTM m
     => Tracers m

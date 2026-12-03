@@ -59,8 +59,7 @@ with :: forall fd addr vNumber vData m a b.
           NFData vNumber,
           Ord vNumber,
           Typeable vNumber,
-          Show vNumber,
-          NFData b
+          Show vNumber
         )
      => Snocket m fd addr
      -- ^ low level snocket API
@@ -137,15 +136,16 @@ with sn tracer muxTracers makeBearer configureSock addr handshakeArgs versions n
                     Left (HandshakeProtocolLimit e) -> throwIO e
                     Left (HandshakeProtocolError e) -> throwIO e
                     Right HandshakeQueryResult {}   -> error "handshake query is not supported"
-                    Right (HandshakeNegotiationResult (SomeResponderApplication app) vNumber vData) -> do
+                    Right (HandshakeNegotiationResult (SomeResponderApplication app) _ vData) -> do
                       let mpInfos = toMiniProtocolInfos (runForkPolicy noBindForkPolicy remoteAddress)
                                                         Inbound
                                                         (negotiatedDataFlow vData)
                                                         app
                       mux <- Mx.new (connId `Mx.tracersWithBearer` muxTracers) Nothing
                                    mpInfos
-                      withAsync (Mx.run mux bearer) $ \aid -> do
-                        void $ simpleMuxCallback connId vNumber vData app mux aid
+                      completions <- atomically $ registerMiniProtocols connId app mux
+                      withAsync (Mx.run mux bearer) $ \muxThread ->
+                        void $ waitForFirstMiniProtocol mux muxThread completions
 
                 errorHandler = \e -> traceWith tracer (ConnectionHandlerException connId e)
                                   >> throwIO e
