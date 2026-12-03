@@ -198,9 +198,8 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                   decoded@(header, bufferView') <- decodeHeader bufferView
                   case header of
                     Left e -> throwIO e
-                    Right Mx.SDU { Mx.msHeader }
-                      | BS.length bufferView'
-                          >= fromIntegral (Mx.mhLength msHeader)
+                    Right Mx.SDUHeader { Mx.mhLength }
+                      | BS.length bufferView' >= fromIntegral mhLength
                       -> readPayload decoded
                     Right _
                       -> withSDUTimeout (readPayload decoded)
@@ -208,12 +207,12 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
             where
               -- Copy the payload of the SDU whose header was decoded, and
               -- store what is left of the read in 'Mx.rbVar'.
-              readPayload :: (Either Mx.Error Mx.SDU, BS.ByteString)
+              readPayload :: (Either Mx.Error Mx.SDUHeader, BS.ByteString)
                           -> IO (Mx.SDU, Time)
               readPayload (header, bufferView') =
                 case header of
                   Left  e ->  throwIO e
-                  Right sdu@Mx.SDU { Mx.msHeader } -> do
+                  Right msHeader -> do
                     traceWith tracer $ Mx.TraceRecvHeaderEnd msHeader
                     (!blob, bufferView'') <-
                       copyReadBuffer
@@ -223,28 +222,29 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                     writeReadBuffer readBuffer bufferView''
 
                     !ts <- getMonotonicTime
-                    let !sdu' = sdu {Mx.msBlob = BL.fromStrict blob}
+                    let !sdu' = Mx.SDU { Mx.msHeader,
+                                         Mx.msBlob = BL.fromStrict blob }
                     traceWith tracer (Mx.TraceRecvDeltaQObservation msHeader ts)
                     return (sdu', ts)
 
               -- Decode the next SDU header.  When the view of the read buffer
               -- holds all of it, it is decoded from the view, with no copy:
-              -- 'Mx.decodeSDU''s result is evaluated here, before the view
-              -- moves on, and every field of 'Mx.SDU''s header is strict, so
-              -- the header keeps no reference to the view.  A header split
+              -- 'Mx.decodeSDUHeader''s result is evaluated here, before the
+              -- view moves on, and every field of 'Mx.SDUHeader' is strict,
+              -- so the header keeps no reference to the view.  A header split
               -- across two reads is copied out first.  Returns the view of the
               -- bytes after the header.
               decodeHeader :: BS.ByteString
                            -- ^ a view/slice of `Mx.ReadBuffer`
-                           -> IO (Either Mx.Error Mx.SDU, BS.ByteString)
+                           -> IO (Either Mx.Error Mx.SDUHeader, BS.ByteString)
               decodeHeader bufferView = do
                 let headerLength = fromIntegral Mx.msHeaderLength
                 if BS.length bufferView >= headerLength
                   then do
                     traceWith tracer $ Mx.TraceRecvStart headerLength
                     let !header =
-                          case Mx.decodeSDU (BL.fromStrict bufferView) of
-                            Right !sdu -> Right sdu
+                          case Mx.decodeSDUHeader bufferView of
+                            Right !hdr -> Right hdr
                             Left e     -> Left e
                     traceWith tracer $ Mx.TraceRecvEnd headerLength
                     -- BSU.unsafeDrop is safe, bufferView must have at
@@ -252,7 +252,7 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                     return (header, BSU.unsafeDrop headerLength bufferView)
                   else do
                     (hbuf, bufferView') <- copyReadBuffer headerLength bufferView
-                    return (Mx.decodeSDU (BL.fromStrict hbuf), bufferView')
+                    return (Mx.decodeSDUHeader hbuf, bufferView')
 
               -- Copy the next @n@ bytes out of the read buffer into a new
               -- buffer of exactly @n@ bytes, refilling the read buffer from the
