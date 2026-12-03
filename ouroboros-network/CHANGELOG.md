@@ -2,6 +2,26 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-2.1.1.0'></a>
+## 2.1.1.0 -- 2026-12-01
+
+### Non-Breaking
+
+- `txSubmissionOutbound`: each entry of the unacknowledged txids can be
+  requested only once.  A request for a `txid` is served from its first
+  entry which was not requested yet, so a `txid` announced again (its tx left
+  the mempool and was added again) can be requested again.  Requesting
+  a `txid` all of whose entries were already requested is a protocol error
+  (`ProtocolErrorDuplicateTxIds`).
+- `mkMiniProtocolInfos` and `toMiniProtocolInfos` set the start mode of each
+  `MiniProtocolInfo`: initiators are started eagerly, responders according to
+  `miniProtocolStart`.
+- `Ouroboros.Network.Server.Simple` and `connectToNode` start responders
+  according to `miniProtocolStart` (on demand for `NodeToNode` and
+  `NodeToClient` protocols), rather than eagerly.
+- The `ToJSON` instance of `MiniProtocolInfo` includes
+  `miniProtocolStartMode`.
+
 <a id='changelog-2.1.0.0'></a>
 ## 2.1.0.0 -- 2026-11-24
 

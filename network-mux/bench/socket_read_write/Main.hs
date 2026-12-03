@@ -10,7 +10,6 @@ import Control.Monad (forever, replicateM_, unless, when)
 import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadTimer.SI
 import Control.Tracer
-import Data.ByteString.Builder (toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor (void)
 import Data.Int
@@ -41,6 +40,11 @@ numberOfPackets = 100000
 
 totalPayloadLen :: Int64 -> Int64
 totalPayloadLen sndSize = sndSize * numberOfPackets
+
+-- | The ingress queue length once all SDUs of the given payload size are
+-- queued: the demuxer counts each SDU's header as well as its payload.
+totalQueuedLen :: Int64 -> Int64
+totalQueuedLen sndSize = (sndSize + msHeaderLength) * numberOfPackets
 
 -- | Run a client that connects to the specified addr.
 -- Signals the message sndSize to the server by writing it
@@ -84,18 +88,18 @@ readDemuxerQueueBenchmark sndSizeV sndSize addr = do
         bearer <- getBearer makeSocketBearer sduTimeout sd buffer
         ms42 <- mkMiniProtocolState 42
         withAsync (demuxer [ms42] activeTracer bearer) $ \aid -> do
-          doRead 0xa5 (totalPayloadLen sndSize) (miniProtocolIngressQueue ms42)
+          doRead 0xa5 (totalQueuedLen sndSize) (miniProtocolIngressQueue ms42)
           cancel aid
        )
     )
  where
    doRead :: Word8 -> Int64 -> IngressQueue IO -> IO ()
-   doRead tag maxData queue = do
+   doRead tag queuedLen queue = do
      msg <- atomically $ do
-       IngressQueueState l b _ <- readTVar queue
-       if l == maxData
+       q <- readTVar queue
+       if iqLength q == queuedLen
           then
-            return (toLazyByteString b)
+            return (fst (takeIngressQueue q))
           else
             retry
      if BL.all ( == tag) msg
@@ -130,12 +134,13 @@ readDemuxerBenchmark sndSizeV sndSize counted addr = do
    doRead _ maxData _ cnt | cnt >= maxData = return ()
    doRead tag maxData queue !cnt = do
      msg <- atomically $ do
-       q@(IngressQueueState l b _) <- readTVar queue
-       if l == 0
+       q <- readTVar queue
+       if iqLength q == 0
           then retry
           else do
-            writeTVar queue q { iqLength = 0, iqBuilder = mempty }
-            return (toLazyByteString b)
+            let (msg, q') = takeIngressQueue q
+            writeTVar queue q'
+            return msg
      if BL.all ( == tag) msg
         then doRead tag maxData queue (cnt + BL.length msg)
         else error "corrupt stream"

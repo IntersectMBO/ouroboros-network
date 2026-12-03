@@ -13,8 +13,6 @@ module Network.Mux.Ingress
   ) where
 
 import Data.Array
-import Data.ByteString.Builder.Internal (lazyByteStringInsert,
-           lazyByteStringThreshold)
 import Data.ByteString.Lazy qualified as BL
 import Data.List (nub)
 
@@ -143,9 +141,10 @@ demuxer ptcls tracer bearer =
               StatusKilled  -> pure ()
               _ -> throwSTM $ UnexpectedIngress (msNum sdu)
                                                 (flipMiniProtocolDir $ msDir sdu)
-          IngressQueueState len buf received <- readTVar q
+          queued@IngressQueueState { iqLength = len, iqReceived = received }
+            <- readTVar q
           let !blobLen   = BL.length (msBlob sdu)
-              !len'      = len + blobLen
+              !len'      = len + msHeaderLength + blobLen
               -- The bytes read for the mini-protocol, header included and
               -- the blob as delivered, in the write that queues them.
               !received' = received + fromIntegral msHeaderLength + fromIntegral blobLen
@@ -154,15 +153,10 @@ demuxer ptcls tracer bearer =
              -- run again on this mux, but the peer does not know it and might
              -- still send a valid reply.  The data is discarded (but counted),
              -- rather than queued or treated as a protocol violation.
-             -> writeTVar q $ IngressQueueState len buf received'
+             -> writeTVar q queued { iqReceived = received' }
              | len' <= fromIntegral qMax
-             -> do
-                let !buf' = if len == 0
-                               then -- Don't copy the payload if the queue was empty
-                                 lazyByteStringInsert $ msBlob sdu
-                               else -- Copy payloads smaller than 128 bytes
-                                 buf <> lazyByteStringThreshold 128 (msBlob sdu)
-                writeTVar q $ IngressQueueState len' buf' received'
+             -> writeTVar q (queueIngress (msBlob sdu) queued)
+                              { iqLength = len', iqReceived = received' }
              | otherwise
              -> throwSTM $ IngressQueueOverRun (msNum sdu) (msDir sdu)
 
