@@ -21,7 +21,7 @@ import Test.Tasty.Bench
 
 import Network.Mux
 import Network.Mux.Bearer
-import Network.Mux.Codec (decodeSDU, encodeSDU)
+import Network.Mux.Codec (decodeSDUHeaderLazy, encodeSDU)
 import Network.Mux.Counters (ByteSlots, newByteSlots)
 import Network.Mux.Egress
 import Network.Mux.Ingress
@@ -218,15 +218,13 @@ wrap blob = SDU {
 mkSDU :: Int64 -> SDU
 mkSDU size = wrap $ BL.replicate size 0xa5
 
--- | An encoded 'SDU' header, input for the 'decodeSDU' benchmarks.
+-- | An encoded 'SDU' header, input for the 'decodeSDUHeaderLazy' benchmarks.
 hdrBytes :: Int64 -> BL.ByteString
 hdrBytes size = BL.take msHeaderLength $ encodeSDU $ mkSDU size
 
 -- | Decode an 'SDU' header, forcing the result.
 decodeHdr :: BL.ByteString -> Word16
-decodeHdr b = case decodeSDU b of
-                   Right sdu -> msLength sdu
-                   Left  _   -> 0
+decodeHdr = either (const 0) mhLength . decodeSDUHeaderLazy
 
 -- | Run a server that accept connections on `ad`.
 -- It will send streams of data over the 41 and 42 miniprotocol.
@@ -338,11 +336,11 @@ main = do
                     -- mirrors the batching used by writeMany
                   , bench "encodeSDU 10x12288 byte SDUs" $
                       nf (map encodeSDU) (replicate 10 $ mkSDU 12288)
-                  , bench "decodeSDU 12288 byte SDU" $
+                  , bench "decodeSDUHeaderLazy 12288 byte SDU" $
                       whnf decodeHdr (hdrBytes 12288)
-                  , bench "decodeSDU 10 byte SDU" $
+                  , bench "decodeSDUHeaderLazy 10 byte SDU" $
                       whnf decodeHdr (hdrBytes 10)
-                  , bench "decodeSDU 10x12288 byte SDUs" $
+                  , bench "decodeSDUHeaderLazy 10x12288 byte SDUs" $
                       nf (map decodeHdr) (replicate 10 $ hdrBytes 12288)
                   ]
 

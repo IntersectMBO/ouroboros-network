@@ -52,14 +52,17 @@ queueChannelAsBearer sduSize QueueChannel { writeQueue, readQueue } = do
       readMux tracer _ = do
           traceWith tracer Mx.TraceRecvHeaderStart
           buf <- atomically $ readTBQueue readQueue
-          let (hbuf, payload) = BL.splitAt 8 buf
-          case Mx.decodeSDU hbuf of
-              Left  e      -> throwIO e
-              Right header -> do
-                  traceWith tracer $ Mx.TraceRecvHeaderEnd (Mx.msHeader header)
+          let (hbuf, payload) = BL.splitAt Mx.msHeaderLength buf
+          case Mx.decodeSDUHeaderLazy hbuf of
+              Left e -> throwIO e
+              Right sduHeader -> do
+                  traceWith tracer $ Mx.TraceRecvHeaderEnd sduHeader
                   ts <- getMonotonicTime
-                  traceWith tracer $ Mx.TraceRecvDeltaQObservation (Mx.msHeader header) ts
-                  return (header {Mx.msBlob = payload}, ts)
+                  traceWith tracer $ Mx.TraceRecvDeltaQObservation sduHeader ts
+                  return (Mx.SDU { Mx.msHeader = sduHeader,
+                                   Mx.msBlob   = payload }
+                         , ts
+                         )
 
       writeMux :: Tracer m Mx.BearerTrace -> Mx.TimeoutFn m -> Mx.SDU -> m Time
       writeMux tracer _ sdu = do

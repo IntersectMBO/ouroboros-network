@@ -18,6 +18,9 @@ For top level release notes, leave all the headers commented out.
   `runMiniProtocol` and `runMiniProtocolSTM` no longer take a
   `StartOnDemandOrEagerly` argument.
 - Added `UnexpectedIngress` to `Network.Mux.Trace.Error`.
+- `Network.Mux.Codec` replaces `decodeSDU` with `decodeSDUHeaderLazy` and
+  `decodeSDUHeaderStrict`. Both return an `SDUHeader` for the caller to pair
+  with the payload.
 
 ### Non-Breaking
 

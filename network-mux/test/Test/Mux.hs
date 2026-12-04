@@ -1279,34 +1279,42 @@ instance Arbitrary SDUCodecCase where
         boundary :: Arbitrary a => [a] -> Gen a
         boundary xs = frequency ([(1, pure x) | x <- xs] ++ [(3, arbitrary)])
 
--- | Wire format and round-trip check of 'Mx.encodeSDU' / 'Mx.decodeSDU'.
+-- | Wire format and round-trip check of 'Mx.encodeSDU' and the header decoders.
 --
 -- The encoding must be byte identical to a reference 'Bin.runPut' based
--- encoder (the previous implementation of 'Mx.encodeSDU') and
--- 'Mx.decodeSDU' must recover the header exactly.  Note that
--- 'Mx.decodeSDU' rejects zero length SDUs and truncated headers.
+-- encoder. Both decoders must recover the header exactly and reject
+-- zero-length SDUs and truncated headers.
 --
 prop_sdu_codec :: SDUCodecCase -> Property
 prop_sdu_codec (SDUCodecCase ts num dir len) =
          counterexample "wire format differs from reference encoder"
            (encoded === reference)
-    .&&. forAll (choose (0, Mx.msHeaderLength - 1)) (\k ->
-           counterexample ("truncated header of length " ++ show k ++ " not rejected") $
-             case Mx.decodeSDU (BL.take k encoded) of
-               Left (Mx.SDUDecodeError _) -> True
-               _                          -> False)
-    .&&. case Mx.decodeSDU encoded of
-           Left (Mx.SDUDecodeError e) ->
-             counterexample ("unexpected decode error: " ++ e) (len === 0)
-           Left e ->
-             counterexample ("unexpected error: " ++ show e) False
-           Right sdu' ->
-                  len =/= 0
-             .&&. Mx.unRemoteClockModel (Mx.msTimestamp sdu') === ts
-             .&&. Mx.msNum sdu'    === Mx.MiniProtocolNum num
-             .&&. Mx.msDir sdu'    === dir
-             .&&. Mx.msLength sdu' === len
+    .&&. counterexample "strict decoder"
+           (checkDecoder (Mx.decodeSDUHeaderStrict . BL.toStrict) encoded)
+    .&&. counterexample "lazy decoder with one byte per header chunk"
+           (checkDecoder Mx.decodeSDUHeaderLazy chunked)
   where
+    checkDecoder :: (BL.ByteString -> Either Mx.Error Mx.SDUHeader)
+                 -> BL.ByteString
+                 -> Property
+    checkDecoder decodeHeader input =
+             forAll (choose (0, Mx.msHeaderLength - 1)) (\k ->
+               counterexample ("truncated header of length " ++ show k ++ " not rejected") $
+                 case decodeHeader (BL.take k input) of
+                   Left (Mx.SDUDecodeError _) -> True
+                   _                          -> False)
+        .&&. case decodeHeader input of
+               Left (Mx.SDUDecodeError e) ->
+                 counterexample ("unexpected decode error: " ++ e) (len === 0)
+               Left e ->
+                 counterexample ("unexpected error: " ++ show e) False
+               Right hdr ->
+                      len =/= 0
+                 .&&. Mx.unRemoteClockModel (Mx.mhTimestamp hdr) === ts
+                 .&&. Mx.mhNum hdr    === Mx.MiniProtocolNum num
+                 .&&. Mx.mhDir hdr    === dir
+                 .&&. Mx.mhLength hdr === len
+
     blob = BL.replicate (fromIntegral len) 0xa5
     sdu  = Mx.SDU {
         Mx.msHeader = Mx.SDUHeader {
@@ -1318,6 +1326,8 @@ prop_sdu_codec (SDUCodecCase ts num dir len) =
         Mx.msBlob = blob
       }
     encoded   = Mx.encodeSDU sdu
+    chunked   = BL.fromChunks (map BS.singleton (BL.unpack (BL.take Mx.msHeaderLength encoded)))
+             <> error "header decoder evaluated the payload"
     reference = Bin.runPut refPut `BL.append` blob
     refPut = do
         Bin.putWord32be ts

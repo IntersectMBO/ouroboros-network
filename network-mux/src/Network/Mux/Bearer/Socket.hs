@@ -228,9 +228,9 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                     return (sdu', ts)
 
               -- Decode the next SDU header.  When the view of the read buffer
-              -- holds all of it, it is decoded from the view, with no copy:
-              -- 'Mx.decodeSDUHeader''s result is evaluated here, before the
-              -- view moves on, and every field of 'Mx.SDUHeader' is strict,
+              -- holds all of it, 'Mx.decodeSDUHeaderStrict' decodes it directly
+              -- from the view. The header is evaluated here, before the view
+              -- moves on, and every field of 'Mx.SDUHeader' is strict,
               -- so the header keeps no reference to the view.  A header split
               -- across two reads is copied out first.  Returns the view of the
               -- bytes after the header.
@@ -243,7 +243,7 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                   then do
                     traceWith tracer $ Mx.TraceRecvStart headerLength
                     let !header =
-                          case Mx.decodeSDUHeader bufferView of
+                          case Mx.decodeSDUHeaderStrict bufferView of
                             Right !hdr -> Right hdr
                             Left e     -> Left e
                     traceWith tracer $ Mx.TraceRecvEnd headerLength
@@ -252,7 +252,7 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
                     return (header, BSU.unsafeDrop headerLength bufferView)
                   else do
                     (hbuf, bufferView') <- copyReadBuffer headerLength bufferView
-                    return (Mx.decodeSDUHeader hbuf, bufferView')
+                    return (Mx.decodeSDUHeaderStrict hbuf, bufferView')
 
               -- Copy the next @n@ bytes out of the read buffer into a new
               -- buffer of exactly @n@ bytes, refilling the read buffer from the
@@ -403,16 +403,17 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
           recvRem :: BL.ByteString -> IO (Mx.SDU, Time)
           recvRem !h0 = do
               hbuf <- recvLen' (Mx.msHeaderLength - BL.length h0) [h0]
-              case Mx.decodeSDU hbuf of
+              case Mx.decodeSDUHeaderLazy hbuf of
                    Left  e ->  throwIO e
-                   Right header@Mx.SDU { Mx.msHeader } -> do
-                       traceWith tracer $ Mx.TraceRecvHeaderEnd msHeader
-                       !blob <- recvLen' (fromIntegral $ Mx.mhLength msHeader) []
+                   Right sduHeader -> do
+                       traceWith tracer $ Mx.TraceRecvHeaderEnd sduHeader
+                       !blob <- recvLen' (fromIntegral $ Mx.mhLength sduHeader) []
 
                        !ts <- getMonotonicTime
-                       let !header' = header {Mx.msBlob = blob}
-                       traceWith tracer (Mx.TraceRecvDeltaQObservation msHeader ts)
-                       return (header', ts)
+                       let !sdu = Mx.SDU { Mx.msHeader = sduHeader,
+                                           Mx.msBlob   = blob }
+                       traceWith tracer (Mx.TraceRecvDeltaQObservation sduHeader ts)
+                       return (sdu, ts)
 
           recvLen' ::  Int64 -> [BL.ByteString] -> IO BL.ByteString
           recvLen' 0 bufs = return $ BL.concat $ reverse bufs
