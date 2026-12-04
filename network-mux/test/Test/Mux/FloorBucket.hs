@@ -359,8 +359,37 @@ prop_class_share fr =
       slack = fromIntegral (2 * maxBatch fr + frCapacity fr) :: Double
       bound = share - slack
   in k > 0 ==>
-     counterexample (show (Map.toList classes) ++ " each >= " ++ show bound)
-   $ all (\c -> fromIntegral (Map.findWithDefault 0 c classes) >= bound) present
+     (counterexample (show (Map.toList classes) ++ " each >= " ++ show bound)
+       (all (\c -> fromIntegral (Map.findWithDefault 0 c classes) >= bound) present)
+     .&&. maybe (property True) lateBanks (lateRun fr))
+  where
+    -- A class that arrives once the floor has served others starts the bank
+    -- behind the present: its first run of floor grants is at least the bank,
+    -- a capacity, and at most the bank, its own batch and the largest batch,
+    -- as in the pure core. Saturators are local roots, so only the floor
+    -- serves the credited; all but the last credited bearer are partners, the
+    -- last a pool relay starting once the floor has granted three capacities.
+    lateRun r =
+      let cap    = frCapacity r
+          secs n = fromIntegral (ceiling (1e6 * fromIntegral n / floorRate r :: Double) :: Integer) / 1e6 :: DiffTime
+          sats   = [ b { fbTier = 0 } | b <- frBearers r, fbBatch b == cap ]
+          others = [ b | b <- frBearers r, fbBatch b /= cap ]
+          early  = [ b { fbTier = 1 } | b <- init others ]
+          t0     = maximum (0 : map fbStart (sats ++ early))
+          late   = (last others) { fbTier = 2, fbStart = t0 + secs (3 * cap) }
+      in if length others < 2 || length sats < 2 then Nothing
+         else Just (length sats + length early,
+                    r { frBearers = sats ++ early ++ [late], frDuration = secs (4 * cap) + 0.01 })
+    lateBanks (n, r) =
+      let (gs, _) = runFloor True r
+          fl  = [ g | g <- gs, gSource g == FromFloor ]
+          run = takeWhile ((== n) . gBearer) (dropWhile ((/= n) . gBearer) fl)
+          got = sum (map gBytes run)
+          bs  = [ fbBatch b | b <- frBearers r, fbBatch b /= frCapacity r ]
+          hi  = frCapacity r + last bs + maximum bs
+      in counterexample ("late class's first floor run " ++ show got ++ " not in bank "
+                         ++ show (frCapacity r) ++ " .. " ++ show hi)
+       $ got >= frCapacity r && got <= hi
 
 -- | Within a class, backlogged bearers get floor turns in rotation: their
 -- counts over the window differ by at most one. Stated for a saturated
@@ -384,8 +413,9 @@ prop_class_turns fr =
 -- | Every wait of a credited bearer ends within the round the floor needs
 -- to reach it: the bearers ahead of it in its class a batch each and its own
 -- batch; as many bytes again for each other class, plus two batches, since
--- fair queuing keeps two backlogged classes within a batch of each; and the
--- floor's capacity to refill, all at the floor's rate. A request still
+-- fair queuing keeps two backlogged classes within a batch of each, and the
+-- bank, a capacity, a returning class may start ahead; and the floor's
+-- capacity to refill, all at the floor's rate. A request still
 -- waiting at the end counts with the wait it has had: a bearer the floor
 -- never reaches shows up there and nowhere else.
 prop_bounded_wait :: FloorRun -> Property
@@ -397,7 +427,7 @@ prop_bounded_wait fr =
       boundFor tier need =
         let nc    = Map.findWithDefault 1 (maybe (error "class") id (classOf tier)) classes
             own   = (nc - 1) * maxBatch fr + need
-            bytes = k * own + 2 * (k - 1) * maxBatch fr + frCapacity fr
+            bytes = k * own + (k - 1) * (2 * maxBatch fr + frCapacity fr) + frCapacity fr
         in realToFrac (fromIntegral bytes / floorRate fr :: Double) + 0.001 :: DiffTime
       bound g = boundFor (gTier g) (gBytes g)
       late = [ (g, gAt g `diffTime` gAsked g, bound g) | g <- gs, gAt g `diffTime` gAsked g > bound g ]
