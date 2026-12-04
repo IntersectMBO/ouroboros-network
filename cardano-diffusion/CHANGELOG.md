@@ -32,6 +32,22 @@
   from the node joining the network, or none at an interval of zero, counts
   that never go down, no protocol error anywhere, and chain-sync bytes
   counted as each chain-sync initiator and responder starts.
+- The mini-protocol limits of `Cardano.Network.NodeToNode`
+  (`chainSyncProtocolLimits`, `blockFetchProtocolLimits`,
+  `txSubmissionProtocolLimits`, `keepAliveProtocolLimits`,
+  `peerSharingProtocolLimits`, `perasCertDiffusionProtocolLimits` and
+  `perasVoteDiffusionProtocolLimits`) return `DirectionalLimits`: separate
+  ingress limits for the initiator and the responder side of
+  a mini-protocol.
+
+### Non-Breaking
+
+- The side of a node-to-node mini-protocol which receives only small
+  requests has a much smaller ingress queue: the chain-sync, block-fetch and
+  peer-sharing responders, and the tx-submission initiator (the outbound
+  side).  The other side keeps its previous limit; keep-alive and the Peras
+  certificate and vote diffusion protocols have the same limit in both
+  directions.
 
 <a id='changelog-1.3.0.1'></a>
 ## 1.3.0.1 -- 2026-10-21
