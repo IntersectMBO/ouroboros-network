@@ -161,6 +161,44 @@ runM
                     ntcAddr ntcVersion ntcVersionData
                     extraFlags m a
     -> m Void
+{-# SPECIALISE runM
+    :: ( Typeable   ntnAddr
+       , Hashable   ntnAddr
+       , PrettyShow ntnAddr
+       , NFData     ntnVersion
+       , Typeable   ntnVersion
+       , Ord        ntnVersion
+       , Show       ntnVersion
+       , NFData     ntnVersionData
+       , Show       ntnVersionData
+       , Typeable   ntcAddr
+       , Ord        ntcAddr
+       , PrettyShow ntcAddr
+       , NFData     ntcVersion
+       , Ord        ntcVersion
+       , NFData     ntcVersionData
+       , Monoid extraPeers
+       , Eq extraFlags
+       , Exception exception
+       , NFData a
+       , SupportsPeerSelectionState extraPeers ntnAddr
+       )
+    => Interfaces ntnFd ntnAddr ntcFd ntcAddr resolver IO
+    -> Tracers ntnAddr ntnVersion ntnVersionData
+               ntcAddr ntcVersion ntcVersionData
+               extraState extraDebugState extraFlags
+               extraPeers IO
+    -> Arguments extraState extraDebugState extraFlags
+                 extraPeers extraAPI extraChurnArgs
+                 exception resolver IO
+                 ntnFd ntnAddr ntnVersion ntnVersionData
+                       ntcAddr ntcVersion ntcVersionData
+    -> Configuration extraFlags IO ntnFd ntnAddr ntcFd ntcAddr
+    -> Applications ntnAddr ntnVersion ntnVersionData
+                    ntcAddr ntcVersion ntcVersionData
+                    extraFlags IO a
+    -> IO Void
+  #-}
 runM Interfaces
        { diNtnSnocket
        , diNtnBearer

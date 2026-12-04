@@ -5,6 +5,7 @@
 {-# LANGUAGE RankNTypes          #-}
 {-# LANGUAGE RecordWildCards     #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications    #-}
 
 {-# OPTIONS_GHC -Wno-redundant-constraints #-}
 
@@ -55,6 +56,14 @@ withTimeoutSerial, withTimeoutSerialNative
                   MonadMonotonicTime m, MonadTimer m,
                   MonadMask m, MonadThrow (STM m))
   => (TimeoutFn m -> m b) -> m b
+
+-- GHC 9.14 rejects the type signature form for the rank-N 'TimeoutFn'
+-- argument, and earlier GHCs cannot parse the type application form.
+#if __GLASGOW_HASKELL__ >= 914
+{-# SPECIALISE withTimeoutSerial @IO #-}
+#else
+{-# SPECIALISE withTimeoutSerial :: (TimeoutFn IO -> IO b) -> IO b #-}
+#endif
 
 #if defined(mingw32_HOST_OS)
 withTimeoutSerial = withTimeoutSerialAlternative
@@ -114,6 +123,11 @@ withTimeoutSerialAlternative
                   MonadMonotonicTime m, MonadTimer m,
                   MonadMask m, MonadThrow (STM m))
   => (TimeoutFn m -> m b) -> m b
+#if __GLASGOW_HASKELL__ >= 914
+{-# SPECIALISE withTimeoutSerialAlternative @IO #-}
+#else
+{-# SPECIALISE withTimeoutSerialAlternative :: (TimeoutFn IO -> IO b) -> IO b #-}
+#endif
 withTimeoutSerialAlternative body = do
 
     -- State shared between the timeouts and the monitoring thread.
