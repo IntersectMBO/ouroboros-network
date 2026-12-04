@@ -355,8 +355,9 @@ prop_class_turns fr =
 -- | Every wait of a credited bearer ends within the round the floor needs
 -- to reach it: the bearers ahead of it in its class a batch each and its own
 -- batch; as many bytes again for each other class, plus two batches, since
--- fair queuing keeps two backlogged classes within a batch of each; and the
--- floor's capacity to refill, all at the floor's rate. A request still
+-- fair queuing keeps two backlogged classes within a batch of each, and the
+-- bank, a capacity, a returning class may start ahead; and the floor's
+-- capacity to refill, all at the floor's rate. A request still
 -- waiting at the end counts with the wait it has had: a bearer the floor
 -- never reaches shows up there and nowhere else.
 prop_bounded_wait :: FloorRun -> Property
@@ -368,7 +369,7 @@ prop_bounded_wait fr =
       boundFor tier need =
         let nc    = Map.findWithDefault 1 (maybe (error "class") id (classOf tier)) classes
             own   = (nc - 1) * maxBatch fr + need
-            bytes = k * own + 2 * (k - 1) * maxBatch fr + frCapacity fr
+            bytes = k * own + (k - 1) * (2 * maxBatch fr + frCapacity fr) + frCapacity fr
         in realToFrac (fromIntegral bytes / floorRate fr :: Double) + 0.001 :: DiffTime
       bound g = boundFor (gTier g) (gBytes g)
       late = [ (g, gAt g `diffTime` gAsked g, bound g) | g <- gs, gAt g `diffTime` gAsked g > bound g ]

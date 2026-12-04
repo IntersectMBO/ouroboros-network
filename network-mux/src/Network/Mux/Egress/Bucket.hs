@@ -454,7 +454,8 @@ takeBurstsWith finish Bucket { bRate, bCapacity, bDetector } now = do
 
 -- | Hang a floor on a budget: its own bucket at @share@ of the budget's
 -- rate, following it through 'setBucketRate', with the budget's capacity,
--- shared fairly in bytes across the credited classes. Once per budget,
+-- shared fairly in bytes across the credited classes, with a bank of that
+-- capacity. Once per budget,
 -- before any bearer waits: a waiting request keeps the floor it joined,
 -- and a refresh reads the budget's current one. A share of zero or less
 -- attaches nothing: a bucket at a zero rate grants without limit.
@@ -466,7 +467,7 @@ attachFloor Bucket { bRate, bCapacity, bFloor } share
   rate      <- readTVarIO bRate
   flBucket  <- newBucket (rate * share) bCapacity Nothing
   flWaiters <- newTVarIO Map.empty
-  flState   <- newTVarIO newFloorState
+  flState   <- newTVarIO (newFloorState bCapacity)
   atomically $ writeTVar bFloor (Just $! Floor { flShare = share, flBucket, flWaiters, flState })
 
 -- | How many bearers wait in the floor's queue; for tests.
