@@ -21,13 +21,15 @@
 --
 -- The sharing is start-time fair queuing over the classes: every class has a
 -- virtual finish time in bytes, a grant starts at the later of that and the
--- floor's virtual time, the start of the last grant, and advances the class
--- by its bytes; the next grant goes to the waiting head with the earliest
--- start. Two backlogged classes never differ by more than a batch of each,
--- a class that was idle starts again at the present and banks nothing, and
--- the gap between a bearer being granted and asking again, during which its
--- class is momentarily empty, changes nothing. Deficit round-robin was tried
--- first and degenerated to turns on exactly that gap.
+-- floor's virtual time, the latest grant's start, less a bank, and advances
+-- the class by its bytes; the next grant goes to the waiting head with the
+-- earliest start. Two backlogged classes never differ by more than a batch
+-- of each, and a class that was idle banks at most the bank. The bank, one
+-- capacity of the floor, covers the gap between a bearer being granted and
+-- asking again, its batch's write, during which its class may be empty and
+-- other classes served: without it, a class of one bearer would lose those
+-- grants' bytes at every gap. Deficit round-robin was tried first and
+-- degenerated to turns on exactly that gap.
 --
 -- This module decides who is next and keeps the virtual times; it knows
 -- nothing of real time, tokens or threads. "Network.Mux.Egress.Bucket"
@@ -85,22 +87,25 @@ classHeads q =
     , Just ((c', t), a) <- [Map.lookupMin (Map.dropWhileAntitone ((< c) . fst) q)]
     , c' == c ]
 
--- | The virtual clock, in bytes: the start of the last grant, and each
--- class's finish, the start of its last grant plus its bytes.
+-- | The virtual clock, in bytes: the latest start of a grant, each class's
+-- finish, the start of its last grant plus its bytes, and the bank.
 data FloorState = FloorState {
     fsVirtual :: !Integer,
-    fsFinish  :: !(Map FloorClass Integer)
+    fsFinish  :: !(Map FloorClass Integer),
+    fsBank    :: !Integer
   }
   deriving (Eq, Show, Generic)
 
-newFloorState :: FloorState
-newFloorState = FloorState { fsVirtual = 0, fsFinish = Map.empty }
+-- | A floor with nothing granted, and a bank of this many bytes.
+newFloorState :: Int -> FloorState
+newFloorState bank = FloorState { fsVirtual = 0, fsFinish = Map.empty, fsBank = toInteger bank }
 
 -- | When a grant to the class would start: after its last one, and not
--- before the present, so an idle class returns with nothing banked.
+-- earlier than the bank before the present, so an idle class returns with
+-- at most the bank.
 startTag :: FloorState -> FloorClass -> Integer
-startTag FloorState { fsVirtual, fsFinish } c =
-  max fsVirtual (Map.findWithDefault 0 c fsFinish)
+startTag FloorState { fsVirtual, fsFinish, fsBank } c =
+  max (fsVirtual - fsBank) (Map.findWithDefault 0 c fsFinish)
 
 -- | The bearer the floor serves next, given each non-empty class's head by
 -- its ticket: the class with the earliest start, the lower class on a tie,
@@ -117,9 +122,9 @@ floorPick st heads =
     earlier best@(s, _) cand@(s', _) = if s' < s then cand else best
 
 -- | A bearer of the class was granted its batch: the grant started at the
--- class's start tag, which becomes the present, and the class finishes its
--- bytes later.
+-- class's start tag, which becomes the present unless a banked start lies
+-- behind it, and the class finishes its bytes later.
 floorGranted :: FloorClass -> Int -> FloorState -> FloorState
 floorGranted c need st =
   let s = startTag st c
-  in st { fsVirtual = s, fsFinish = Map.insert c (s + fromIntegral need) (fsFinish st) }
+  in st { fsVirtual = max (fsVirtual st) s, fsFinish = Map.insert c (s + fromIntegral need) (fsFinish st) }
