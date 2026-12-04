@@ -304,17 +304,57 @@ window = frDuration
 -- Laws
 --
 
--- | Everything granted, by any lane, is within the budget's rate times the
--- elapsed time, one capacity to start full, and one batch the floor may be
--- in debt by.
-prop_ceiling :: FloorRun -> Property
-prop_ceiling fr =
-  let (gs, _) = runFloor True fr
-      granted = sum (map gBytes gs)
-      elapsed = realToFrac (endTime fr `diffTime` Time 0) :: Double
-      bound   = frRate fr * elapsed + fromIntegral (frCapacity fr) + fromIntegral (maxBatch fr)
-  in counterexample ("granted " ++ show granted ++ " bound " ++ show bound)
-   $ fromIntegral granted <= bound
+-- | A run for the ceiling: bearers of any tier, each with a batch of its
+-- own up to the capacity, and whole-capacity saturators or none, so the
+-- budget is at times dry with the floor full and at times never short.
+data CeilingRun = CeilingRun Bool FloorRun
+  deriving Show
+
+instance Arbitrary CeilingRun where
+  arbitrary = do
+    rate    <- choose (1e5, 2e6)
+    cap     <- elements [4096, 16384, 65536, 131072, 262144]
+    percent <- choose (5, 30)
+    dur     <- fromIntegral <$> choose (1, 2 :: Int)
+    nSat    <- frequency [ (2, pure 0), (1, choose (1, 3)) ]
+    satTier <- choose (0, 4)
+    n       <- choose (1, 6)
+    bs      <- vectorOf n ((,) <$> choose (0, 4) <*> frequency [ (3, choose (cap `div` 64, cap `div` 4)), (1, choose (cap `div` 8, cap)) ])
+    starts  <- genStarts (nSat + n)
+    floored <- frequency [ (4, pure True), (1, pure False) ]
+    let bearers = zipWith ($) (replicate nSat (FBearer satTier cap) ++ [ FBearer t b | (t, b) <- bs ]) starts
+    return $ CeilingRun floored
+      FloorRun { frRate = rate, frCapacity = cap, frPercent = percent, frDuration = dur,
+                 frRotation = Nothing, frBearers = bearers, frDirect = [] }
+  shrink (CeilingRun floored fr@FloorRun { frBearers, frDuration }) =
+       [ CeilingRun floored fr { frBearers = bs } | bs <- shrinkList (const []) frBearers, not (null bs) ]
+    ++ [ CeilingRun floored fr { frDuration = 1 } | frDuration > 1 ]
+
+-- | Everything granted by any instant is within the budget's rate times the
+-- time so far and one capacity, the budget starting full; and, with a floor,
+-- one capacity more: the floor's bucket has the budget's capacity and lends
+-- what it holds while the budget is dry, on the budget's credit, which the
+-- budget then repays by granting nothing of its own.
+prop_ceiling :: CeilingRun -> Property
+prop_ceiling (CeilingRun floored fr) =
+  let (gs, _) = runFloor floored fr
+      cap     = fromIntegral (frCapacity fr) :: Double
+      debt    = if floored then cap else 0
+      sofar   = drop 1 (scanl (+) 0 (map gBytes gs))
+      over    = [ (gAt g, granted, bound)
+                | (g, granted) <- zip gs sofar
+                , let bound = frRate fr * realToFrac (gAt g `diffTime` Time 0) + cap + debt
+                , fromIntegral granted > bound ]
+      lent    = sum [ gBytes g | g <- gs, gSource g == FromFloor ]
+      -- granted past what a budget alone could have, at some instant
+      borrowed = or [ fromIntegral granted > frRate fr * realToFrac (gAt g `diffTime` Time 0) + cap
+                    | (g, granted) <- zip gs sofar ]
+  in checkCoverage
+   . cover 10 (floored && lent > 0) "the floor lent"
+   . cover 5  borrowed "more granted than a budget alone holds"
+   . cover 5  (not floored) "no floor"
+   . counterexample ("first over the bound (at, granted, bound): " ++ show (take 1 over))
+   $ null over
 
 -- | Only tiers 1 to 3 are served by the floor, over every rank a bearer can
 -- hold: the run's non-saturators are re-ranked, some to the unranked (255,
@@ -359,8 +399,37 @@ prop_class_share fr =
       slack = fromIntegral (2 * maxBatch fr + frCapacity fr) :: Double
       bound = share - slack
   in k > 0 ==>
-     counterexample (show (Map.toList classes) ++ " each >= " ++ show bound)
-   $ all (\c -> fromIntegral (Map.findWithDefault 0 c classes) >= bound) present
+     (counterexample (show (Map.toList classes) ++ " each >= " ++ show bound)
+       (all (\c -> fromIntegral (Map.findWithDefault 0 c classes) >= bound) present)
+     .&&. maybe (property True) lateBanks (lateRun fr))
+  where
+    -- A class that arrives once the floor has served others starts the bank
+    -- behind the present: its first run of floor grants is at least the bank,
+    -- a capacity, and at most the bank, its own batch and the largest batch,
+    -- as in the pure core. Saturators are local roots, so only the floor
+    -- serves the credited; all but the last credited bearer are partners, the
+    -- last a pool relay starting once the floor has granted three capacities.
+    lateRun r =
+      let cap    = frCapacity r
+          secs n = fromIntegral (ceiling (1e6 * fromIntegral n / floorRate r :: Double) :: Integer) / 1e6 :: DiffTime
+          sats   = [ b { fbTier = 0 } | b <- frBearers r, fbBatch b == cap ]
+          others = [ b | b <- frBearers r, fbBatch b /= cap ]
+          early  = [ b { fbTier = 1 } | b <- init others ]
+          t0     = maximum (0 : map fbStart (sats ++ early))
+          late   = (last others) { fbTier = 2, fbStart = t0 + secs (3 * cap) }
+      in if length others < 2 || length sats < 2 then Nothing
+         else Just (length sats + length early,
+                    r { frBearers = sats ++ early ++ [late], frDuration = secs (4 * cap) + 0.01 })
+    lateBanks (n, r) =
+      let (gs, _) = runFloor True r
+          fl  = [ g | g <- gs, gSource g == FromFloor ]
+          run = takeWhile ((== n) . gBearer) (dropWhile ((/= n) . gBearer) fl)
+          got = sum (map gBytes run)
+          bs  = [ fbBatch b | b <- frBearers r, fbBatch b /= frCapacity r ]
+          hi  = frCapacity r + last bs + maximum bs
+      in counterexample ("late class's first floor run " ++ show got ++ " not in bank "
+                         ++ show (frCapacity r) ++ " .. " ++ show hi)
+       $ got >= frCapacity r && got <= hi
 
 -- | Within a class, backlogged bearers get floor turns in rotation: their
 -- counts over the window differ by at most one. Stated for a saturated
@@ -384,8 +453,9 @@ prop_class_turns fr =
 -- | Every wait of a credited bearer ends within the round the floor needs
 -- to reach it: the bearers ahead of it in its class a batch each and its own
 -- batch; as many bytes again for each other class, plus two batches, since
--- fair queuing keeps two backlogged classes within a batch of each; and the
--- floor's capacity to refill, all at the floor's rate. A request still
+-- fair queuing keeps two backlogged classes within a batch of each, and the
+-- bank, a capacity, a returning class may start ahead; and the floor's
+-- capacity to refill, all at the floor's rate. A request still
 -- waiting at the end counts with the wait it has had: a bearer the floor
 -- never reaches shows up there and nowhere else.
 prop_bounded_wait :: FloorRun -> Property
@@ -397,7 +467,7 @@ prop_bounded_wait fr =
       boundFor tier need =
         let nc    = Map.findWithDefault 1 (maybe (error "class") id (classOf tier)) classes
             own   = (nc - 1) * maxBatch fr + need
-            bytes = k * own + 2 * (k - 1) * maxBatch fr + frCapacity fr
+            bytes = k * own + (k - 1) * (2 * maxBatch fr + frCapacity fr) + frCapacity fr
         in realToFrac (fromIntegral bytes / floorRate fr :: Double) + 0.001 :: DiffTime
       bound g = boundFor (gTier g) (gBytes g)
       late = [ (g, gAt g `diffTime` gAsked g, bound g) | g <- gs, gAt g `diffTime` gAsked g > bound g ]

@@ -25,7 +25,8 @@ tests =
     , testProperty "a grant starts at the start tag and moves the clock forward" prop_grant_clock
     , testProperty "grant sequence matches the reference" prop_matches_reference
     , testProperty "bytes across classes are fair"        prop_bytes_fair
-    , testProperty "an idle class banks nothing"          prop_idle_banks_nothing
+    , testProperty "without a bank, an idle class banks nothing" prop_idle_banks_nothing
+    , testProperty "a returning class's run is at most the bank and two batches" prop_idle_banks_at_most
     , testProperty "the class heads are the first of each class" prop_class_heads
     ]
 
@@ -41,6 +42,10 @@ instance Arbitrary Scale where
   arbitrary = Scale <$> frequency [ (3, choose (1, 200_000)), (1, choose (1, 10)) ]
   shrink (Scale q) = [ Scale q' | q' <- shrink q, q' >= 1 ]
 
+-- | A bank: none, or up to a couple of bulk batches.
+genBank :: Int -> Gen Int
+genBank q = frequency [ (1, pure 0), (2, choose (0, 2 * q)) ]
+
 -- | A batch: a single SDU of control, a chunk, or bulk, relative to a scale.
 genNeed :: Int -> Gen Int
 genNeed q = frequency [ (4, choose (1, max 1 (q `div` 16)))
@@ -51,7 +56,8 @@ data Op = Arrive Word8 Int   -- ^ a bearer of the class joins with a batch of th
         | Serve              -- ^ the floor grants one batch
   deriving (Eq, Show)
 
-data Schedule = Schedule Int [Op] deriving Show
+-- | A scale, a bank and the operations.
+data Schedule = Schedule Int Int [Op] deriving Show
 
 instance Arbitrary Schedule where
   arbitrary = do
@@ -60,28 +66,31 @@ instance Arbitrary Schedule where
     ops <- vectorOf n $ frequency
              [ (2, Arrive <$> choose (0, 2) <*> genNeed q)
              , (3, pure Serve) ]
-    return (Schedule q ops)
-  shrink (Schedule q ops) =
-       [ Schedule q' ops | Scale q' <- shrink (Scale q) ]
-    ++ [ Schedule q ops' | ops' <- shrinkList shrinkOp ops ]
+    bank <- genBank q
+    return (Schedule q bank ops)
+  shrink (Schedule q bank ops) =
+       [ Schedule q' bank ops | Scale q' <- shrink (Scale q) ]
+    ++ [ Schedule q bank' ops | bank' <- shrink bank, bank' >= 0 ]
+    ++ [ Schedule q bank ops' | ops' <- shrinkList shrinkOp ops ]
     where
       shrinkOp (Arrive c need) = [ Arrive c need' | need' <- shrink need, need' >= 1 ]
       shrinkOp Serve           = []
 
 --
--- The reference: textbook start-time fair queuing over lists. Written
--- without the module under test: its own queues, its own tags, its own
--- virtual time.
+-- The reference: textbook start-time fair queuing over lists, a start
+-- held back no further than the bank behind the latest one. Written without
+-- the module under test: its own queues, its own tags, its own virtual time.
 --
 
 data Ref = Ref {
     rVirtual :: Integer,
     rFinish  :: Map Int Integer,
-    rQueues  :: Map Int [Int]           -- ^ per class, needs in arrival order
+    rQueues  :: Map Int [Int],          -- ^ per class, needs in arrival order
+    rBank    :: Integer
   }
 
-refNew :: Ref
-refNew = Ref 0 Map.empty Map.empty
+refNew :: Int -> Ref
+refNew bank = Ref 0 Map.empty Map.empty (toInteger bank)
 
 refArrive :: Int -> Int -> Ref -> Ref
 refArrive c need r = r { rQueues = Map.insertWith (flip (++)) c [need] (rQueues r) }
@@ -89,17 +98,17 @@ refArrive c need r = r { rQueues = Map.insertWith (flip (++)) c [need] (rQueues 
 -- | One grant, or Nothing when every queue is empty.
 refServe :: Ref -> Maybe ((Int, Int), Ref)
 refServe r =
-  case [ (max (rVirtual r) (Map.findWithDefault 0 c (rFinish r)), c, need)
+  case [ (max (rVirtual r - rBank r) (Map.findWithDefault 0 c (rFinish r)), c, need)
        | (c, need : _) <- Map.toAscList (rQueues r) ] of
        [] -> Nothing
        candidates ->
          let (s, c, need) = minimum candidates      -- earliest start, then lowest class
-         in Just ((c, need), r { rVirtual = s
+         in Just ((c, need), r { rVirtual = max (rVirtual r) s
                                 , rFinish  = Map.insert c (s + fromIntegral need) (rFinish r)
                                 , rQueues  = Map.adjust (drop 1) c (rQueues r) })
 
 refRun :: Schedule -> [(Int, Int)]
-refRun (Schedule _ ops) = go refNew ops
+refRun (Schedule _ bank ops) = go (refNew bank) ops
   where
     go _ [] = []
     go r (Arrive c need : rest) = go (refArrive (fromIntegral c) need r) rest
@@ -125,7 +134,7 @@ headNeed qs c = case Map.lookup c qs of
                      _                    -> 0
 
 floorRun :: Schedule -> [(Int, Int)]
-floorRun (Schedule _ ops) = go newFloorState Map.empty (0 :: Int) ops
+floorRun (Schedule _ bank ops) = go (newFloorState bank) Map.empty (0 :: Int) ops
   where
     go _ _ _ [] = []
     go st qs t (Arrive c need : rest) =
@@ -220,9 +229,10 @@ prop_matches_reference sched = floorRun sched === refRun sched
 -- than a batch of its own and a batch of the other's behind another.
 prop_bytes_fair :: Scale -> Positive Int -> Property
 prop_bytes_fair (Scale q) (Positive n) =
+  forAll (genBank q) $ \bank ->
   forAllShrink (vectorOf 3 (listOf1 (genNeed q))) (filter (all (not . null)) . shrink) $ \backlogs ->
     let maxNeed = maximum (concat backlogs)
-        sched  = Schedule q ([ Arrive c need | (c, bl) <- zip [0 ..] backlogs, need <- cycleTo n bl ]
+        sched  = Schedule q bank ([ Arrive c need | (c, bl) <- zip [0 ..] backlogs, need <- cycleTo n bl ]
                              ++ replicate n Serve)
         grants = floorRun sched
         totals = scanl (\m (c, need) -> Map.insertWith (+) c need m) Map.empty grants
@@ -232,14 +242,15 @@ prop_bytes_fair (Scale q) (Positive n) =
   where
     cycleTo k xs = take k (cycle xs)
 
--- | A class that returns after sitting out some grants is served as if it
--- had just arrived: within its own batch and one of each other class.
+-- | Without a bank, a class that returns after sitting out some grants is
+-- served as if it had just arrived: within its own batch and one of each
+-- other class.
 prop_idle_banks_nothing :: Scale -> Positive Int -> Property
 prop_idle_banks_nothing (Scale q) (Positive k) =
   forAll ((,) <$> genNeed q <*> genNeed q) $ \(a, b) ->
     let busy   = [ Arrive 0 a, Arrive 1 b ]
         -- class 2 arrives, is served once, then sits out k rounds of the others
-        sched  = Schedule q (busy ++ [Arrive 2 a, Serve, Serve, Serve]
+        sched  = Schedule q 0 (busy ++ [Arrive 2 a, Serve, Serve, Serve]
                              ++ concat (replicate k (busy ++ [Serve, Serve]))
                              ++ [Arrive 2 a] ++ busy ++ [Serve, Serve, Serve])
         grants = floorRun sched
@@ -248,9 +259,45 @@ prop_idle_banks_nothing (Scale q) (Positive k) =
     in counterexample (show lastThree)
      $ length (filter ((== 2) . fst) lastThree) === 1
 
+-- | A class that returns after sitting out some grants, while the others
+-- stay backlogged, is served in a run of at most the bank, its own batch
+-- and the largest batch: it starts no earlier than the bank behind the
+-- present, and the others' starts are at most a batch past it. Its backlog
+-- is longer than that, so a run the bank lengthens shows.
+prop_idle_banks_at_most :: Scale -> Positive Int -> Property
+prop_idle_banks_at_most (Scale q) (Positive k) =
+  forAll gen $ \(bank, a, b) ->
+    let busy   = [ Arrive 0 a, Arrive 1 b ]
+        maxNeed = max a b
+        m      = (bank + 2 * maxNeed) `div` a + 2
+        -- class 2 arrives, is served once, sits out k rounds of the others,
+        -- who arrive faster than they are served and stay backlogged, and
+        -- returns with m batches
+        sched  = Schedule q bank (busy ++ [Arrive 2 a, Serve, Serve, Serve]
+                                  ++ concat (replicate k (busy ++ busy ++ [Serve, Serve]))
+                                  ++ replicate m (Arrive 2 a)
+                                  ++ concat (replicate (3 * m) (busy ++ [Serve])))
+        grants = drop (3 + 2 * k) (floorRun sched)
+        runs   = [ length r * a | r <- runsOf 2 grants ]
+        longest = maximum (0 : runs)
+    in classify (longest > a + maxNeed) "the bank lengthened the run"
+     $ counterexample (show (runs, bank, a, b))
+     $ longest <= bank + a + maxNeed
+  where
+    -- the others' batch within eight of the returning class's and the bank
+    -- within three batches, so its backlog stays short
+    gen = do
+      a <- genNeed q
+      b <- choose (1, 8 * a)
+      bank <- frequency [ (1, pure 0), (3, choose (0, 3 * max a b)) ]
+      return (bank, a, b)
+    runsOf c gs = case dropWhile ((/= c) . fst) gs of
+                    [] -> []
+                    gs' -> let (r, rest) = span ((== c) . fst) gs' in r : runsOf c rest
+
 -- | The floor state and queues after a schedule, for the pick laws.
 stateAfter :: Schedule -> (FloorState, Queues)
-stateAfter (Schedule _ ops) = List.foldl' step (newFloorState, Map.empty) (zip [0 ..] ops)
+stateAfter (Schedule _ bank ops) = List.foldl' step (newFloorState bank, Map.empty) (zip [0 ..] ops)
   where
     step (st, qs) (t, Arrive c need) = (st, Map.insertWith (flip (++)) (FloorClass c) [(t, need)] qs)
     step (st, qs) (_, Serve) =
@@ -262,16 +309,16 @@ stateAfter (Schedule _ ops) = List.foldl' step (newFloorState, Map.empty) (zip [
                   (_, need) : others -> (floorGranted c need st, Map.insert c others qs)
 
 -- | The transition the pick is measured against. Granting the pick @n@ bytes
--- makes the floor's virtual time the class's start tag, moves that class's
--- next start exactly @n@ bytes past it, and never moves any other class's
--- start backwards. This is what lets a wrong start tag fail here rather than
+-- makes the floor's virtual time the later of itself and the class's start
+-- tag, moves that class's next start exactly @n@ bytes past it, and never
+-- moves any other class's start backwards. This is what lets a wrong start tag fail here rather than
 -- only in the grant sequence.
 prop_grant_clock :: Schedule -> Property
-prop_grant_clock (Schedule q ops0) =
+prop_grant_clock (Schedule q bank ops0) =
   -- end on an arrival, so there is always a head to grant and nothing to
   -- discard
   forAll ((,) <$> choose (0, 2) <*> genNeed q) $ \(cl, need0) ->
-  let sched = Schedule q (ops0 ++ [Arrive cl need0])
+  let sched = Schedule q bank (ops0 ++ [Arrive cl need0])
       (st, qs) = stateAfter sched
       hs = heads qs
   in case floorPick st hs of
@@ -282,7 +329,7 @@ prop_grant_clock (Schedule q ops0) =
                 s0   = startTag st c
             in counterexample (show (st, c, need, st'))
              $ conjoin
-                 [ fsVirtual st' === s0
+                 [ fsVirtual st' === max (fsVirtual st) s0
                  , startTag st' c === s0 + fromIntegral need
                  , property (fsVirtual st' >= fsVirtual st)
                  , conjoin [ property (startTag st' c' >= startTag st c') | c' <- floorClasses ]
