@@ -22,6 +22,9 @@ For top level release notes, leave all the headers commented out.
   fields.  The socket bearer keeps in it a view of its receive buffer, which
   the next read from the socket overwrites, so only a bearer may read it.
   Get a `ReadBuffer` from `withReadBufferIO`.
+- `Network.Mux.Codec` replaces `decodeSDU` with `decodeSDUHeaderLazy` and
+  `decodeSDUHeaderStrict`. Both return an `SDUHeader` for the caller to pair
+  with the payload.
 
 ### Non-Breaking
 

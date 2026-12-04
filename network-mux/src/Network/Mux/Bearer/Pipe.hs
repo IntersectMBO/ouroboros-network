@@ -1,7 +1,6 @@
 {-# LANGUAGE CPP                 #-}
 {-# LANGUAGE DataKinds           #-}
 {-# LANGUAGE FlexibleContexts    #-}
-{-# LANGUAGE NamedFieldPuns      #-}
 {-# LANGUAGE PolyKinds           #-}
 {-# LANGUAGE RankNTypes          #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -87,14 +86,17 @@ pipeAsBearer sduSize channel =
       readPipe tracer _ = do
           traceWith tracer Mx.TraceRecvHeaderStart
           hbuf <- recvLen' (fromIntegral Mx.msHeaderLength) []
-          case Mx.decodeSDU hbuf of
+          case Mx.decodeSDUHeaderLazy hbuf of
               Left e -> throwIO e
-              Right header@Mx.SDU { Mx.msHeader } -> do
-                  traceWith tracer $ Mx.TraceRecvHeaderEnd msHeader
-                  blob <- recvLen' (fromIntegral $ Mx.mhLength msHeader) []
+              Right sduHeader -> do
+                  traceWith tracer $ Mx.TraceRecvHeaderEnd sduHeader
+                  blob <- recvLen' (fromIntegral $ Mx.mhLength sduHeader) []
                   ts <- getMonotonicTime
-                  traceWith tracer (Mx.TraceRecvDeltaQObservation msHeader ts)
-                  return (header {Mx.msBlob = blob}, ts)
+                  traceWith tracer (Mx.TraceRecvDeltaQObservation sduHeader ts)
+                  return ( Mx.SDU { Mx.msHeader = sduHeader,
+                                    Mx.msBlob   = blob }
+                         , ts
+                         )
         where
           recvLen' :: Int -> [BL.ByteString] -> IO BL.ByteString
           recvLen' 0 bufs = return $ BL.concat $ reverse bufs

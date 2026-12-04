@@ -58,7 +58,7 @@ import Network.Mux.Types
 -- | Enumeration of error conditions.
 --
 data Error = UnknownMiniProtocol MiniProtocolNum
-           -- ^ returned by 'decodeSDUHeader', thrown by 'Bearer'.
+           -- ^ The demuxer received an SDU for an unknown mini-protocol.
            | BearerClosed String
            -- ^ thrown by 'Bearer' when received a null byte.
            | IngressQueueOverRun MiniProtocolNum MiniProtocolDir
@@ -75,7 +75,7 @@ data Error = UnknownMiniProtocol MiniProtocolNum
            -- ^ 'IOException' thrown by
 
            | SDUDecodeError String
-           -- ^ return by 'decodeSDUHeader', thrown by 'Bearer'.
+           -- ^ The bearer could not decode the SDU header.
            | SDUReadTimeout
            -- ^ thrown when reading of a single SDU takes too long
            | SDUWriteTimeout
