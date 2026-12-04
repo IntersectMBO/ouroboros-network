@@ -262,6 +262,7 @@ run :: forall m (mode :: Mode).
     => Mux mode m
     -> Bearer m
     -> m ()
+{-# SPECIALISE run :: Mux mode IO -> Bearer IO -> IO () #-}
 run Mux { muxMiniProtocols,
           muxControlCmdQueue,
           muxStatus,

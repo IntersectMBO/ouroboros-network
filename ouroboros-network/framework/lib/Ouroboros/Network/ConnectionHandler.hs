@@ -270,6 +270,24 @@ makeConnectionHandler
     -> MkMuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr versionNumber versionData ByteString m a b
     -> MuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr
                             versionNumber versionData ByteString m a b
+{-# SPECIALISE makeConnectionHandler
+      :: ( NFData   versionData
+         , NFData   versionNumber
+         , Ord      versionNumber
+         , PrettyShow peerAddr
+         , Typeable peerAddr
+         )
+      => Mx.TracersWithBearer (ConnectionId peerAddr) IO
+      -> ForkPolicy peerAddr
+      -> Maybe (Mx.Counters IO)
+      -> HandshakeArguments (ConnectionId peerAddr) versionNumber versionData IO
+      -> Versions versionNumber versionData
+                  (OuroborosBundle muxMode initiatorCtx responderCtx ByteString IO a b)
+      -> (ThreadId IO, RethrowPolicy)
+      -> MkMuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr versionNumber versionData ByteString IO a b
+      -> MuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr
+                              versionNumber versionData ByteString IO a b
+  #-}
 makeConnectionHandler muxTracers forkPolicy muxCounters
                       handshakeArguments
                       versionedApplication

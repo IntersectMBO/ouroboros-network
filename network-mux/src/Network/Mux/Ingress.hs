@@ -107,6 +107,10 @@ demuxer :: (MonadAsync m, MonadFork m, MonadMask m, MonadThrow (STM m),
       -> Tracer m BearerTrace
       -> Bearer m
       -> m void
+{-# SPECIALISE demuxer :: [MiniProtocolState mode IO]
+                       -> Tracer IO BearerTrace
+                       -> Bearer IO
+                       -> IO void #-}
 demuxer ptcls tracer bearer =
   let !dispatchTable = setupDispatchTable ptcls in
   -- The loop runs masked, as the muxer's is, so nothing lands between the

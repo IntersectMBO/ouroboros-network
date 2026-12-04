@@ -193,6 +193,11 @@ muxer
     -- ^ This mux's byte slots, one per mini-protocol and direction it runs.
     -> Bearer m
     -> m void
+{-# SPECIALISE muxer :: EgressQueue IO
+                     -> Tracer IO BearerTrace
+                     -> ByteSlots IO
+                     -> Bearer IO
+                     -> IO void #-}
 muxer egressQueue tracer byteSlots Bearer { writeMany, sduSize, batchSize, egressInterval } =
     withTimeoutSerial $ \timeout ->
     -- The loop runs masked, so a count means bytes handed to the kernel:
