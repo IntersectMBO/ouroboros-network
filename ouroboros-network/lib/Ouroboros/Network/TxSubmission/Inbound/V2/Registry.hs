@@ -42,6 +42,7 @@ module Ouroboros.Network.TxSubmission.Inbound.V2.Registry
   , snapshotCountersWith
   , retirePeerCounters
   , registerPeerCells
+  , nextDue
     -- re-exports
   , RegisteredDelay
   ) where
@@ -428,16 +429,6 @@ txCountersThreadV2 policy config countersTracer sharedStateTracer retiredCounter
                     more <- sweepWith (State.expireSharedStateUpTo sweepBatch now')
                     drain Backlog { expiryBehind = more, walkBehind = False } tickAt cursor doomed
 
-    -- The next time something on a period is due: a period after the time
-    -- it was due, so that a drain delaying this one does not delay the
-    -- next; or, were that already past, a period after now.
-    nextDue :: DiffTime -> Time -> Time -> Time
-    nextDue period now dueAt
-      | next > now = next
-      | otherwise  = addTime period now
-      where
-        next = addTime period dueAt
-
 -- | How often the counters thread sweeps: a quarter of the retention
 -- lifetime, kept between 100 ms and 1 s, as the policy's
 -- 'minTierRotation' computes it, the coin's rotation being served at
@@ -474,6 +465,16 @@ sweepBatch = 1000
 -- backlog drains.  Well under the shortest 'sweepInterval'.
 drainPause :: DiffTime
 drainPause = 0.01
+
+-- | The next time something on a period is due: a period after the time
+-- it was due, so that a drain delaying this one does not delay the
+-- next; or, were that already past, a period after now.
+nextDue :: DiffTime -> Time -> Time -> Time
+nextDue period now dueAt
+  | next > now = next
+  | otherwise  = addTime period now
+  where
+    next = addTime period dueAt
 
 
 -- | Aggregate the V2 counters for emission: the retired-peers

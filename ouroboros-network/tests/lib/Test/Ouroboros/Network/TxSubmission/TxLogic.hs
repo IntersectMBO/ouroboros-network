@@ -94,8 +94,8 @@ import Ouroboros.Network.TxSubmission.Inbound.V2.Registry (CounterMirrors (..),
            TxIdRequestKind (..), TxSubmissionCountersVar, askRoot,
            awaitMirrorChange, doomGrace, drainPause, joinTier, leaveTier,
            newPeerTxRegistry, newSharedTxStateVar, newTxSubmissionCountersVar,
-           refreshRoots, refreshTierRoots, registerPeerCells, registerPeerTier,
-           resolvePeerAction, retirePeerCounters, rotateTiers,
+           nextDue, refreshRoots, refreshTierRoots, registerPeerCells,
+           registerPeerTier, resolvePeerAction, retirePeerCounters, rotateTiers,
            scrubFromPeerInFlight, snapshotCountersWith, snapshotRoots,
            sweepBatch, sweepInterval, tierCensus, txCountersThreadV2,
            updateCountersForAction, withPeer, withTier,
@@ -190,6 +190,7 @@ tests =
     , localOption (QuickCheckTests 20) $ testProperty "under a backlog the counters thread's sweeps are at most an interval apart" prop_thread_drainCap
     , localOption (QuickCheckTests 20) $ testProperty "a drain expires nothing before its time" prop_thread_drainNotEarly
     , localOption (QuickCheckTests 20) $ testProperty "an emission does not delay the counters thread's next sweep" prop_thread_emissionCost
+    , testProperty "the next due time on a period keeps the schedule while its next time lies ahead, else starts one a period from now" prop_nextDue
     , testProperty "the shared state's counts are traced under every field's name, each the count its name says" prop_countFields_everyField
     , testProperty "nanosecond deadlines never expire early, and expire within 1 ns" prop_retainDeadline_rounding
     , testProperty "counters snapshot counts every peer exactly once" prop_snapshotCounters_exactlyOnce
@@ -211,6 +212,7 @@ tests =
     , testProperty "nextPeerAction keeps non-owner txids unacked until resolved" prop_nextPeerAction_nonOwnerWaitsUntilResolved
     , testProperty "a txid request without acks comes only on an empty unacked queue; an ackable prefix is acked with the window room requested" prop_nextPeerAction_blockingOnlyWhenEmpty
     , testProperty "nextPeerAction claims a claimable tx for the best idle advertiser" prop_nextPeerAction_claimsClaimableTx
+    , testProperty "nextPeerAction requests no body for a key in flight that the peer re-advertises" prop_nextPeerAction_skipsInFlightReadvertised
     , testGroup "Tiers"
         [ testProperty "a fast peer is served as under a zero cadence" prop_tier_fastIgnoresCadence
         , testProperty "a slow peer's txid request sets the gate within the jitter band; a gated park is on the claimable counter with a live key, on none without" prop_tier_slowSetsGate
@@ -1765,9 +1767,10 @@ prop_handleReceivedTxIds_repeatCountsOnce (Positive repeats) secondReply kind =
 -- | What became of a key this peer requested by the time the reply comes:
 -- still live; dead, its lookup entries gone; re-interned under a fresh
 -- key another peer advertises; re-interned under a fresh key this peer
--- requested again in a later batch; or still live but its txid already in
--- the mempool.
-data KeyFate = LiveKey | DeadKey | Reinterned | RequestedAgain | MempoolKey
+-- requested again in a later batch; still live but its txid already in
+-- the mempool; or retained since, another peer's body accepted while
+-- this peer's lease was out, the entry out of the table.
+data KeyFate = LiveKey | DeadKey | Reinterned | RequestedAgain | MempoolKey | RetainedKey
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | A key of the batch answered: its fate, and whether its body is in the
@@ -1788,6 +1791,8 @@ instance Arbitrary RequestedKey where
 -- request for the same txid stays outstanding; its absence is an
 -- omission.  A body for a key whose txid the mempool already holds is
 -- late too, and moves the entry from the table into the retained set.
+-- A body for a key retained since is late and leaves the retained
+-- deadline as it is; its absence is an omission that releases nothing.
 -- The peer is done with the batch but for the buffered keys, and the
 -- shared state changes only where a lease was released or the mempool
 -- already held the tx.
@@ -1799,24 +1804,34 @@ prop_handleReceivedTxs_keyFates (NonEmpty requested) =
       -- the txid again, claimable and another peer's otherwise.
       shared0 = mkActiveSharedState [peerAddr, other] peerAddr []
                   [ (txid, 64) | (txid, RequestedKey fate _) <- txids, fate /= DeadKey ]
+      -- the entries retained since are out of the table, their keys in
+      -- the retained set under a deadline of their own, under the lifetime
+      -- a body taken for a mempool one would write
+      retainedBefore = retainDeadline (addTime 1 now)
       shared1 = shared0 {
           sharedTxTable =
             IntMap.fromList
               [ (k, if fate == Reinterned then e { txLease = TxClaimable now, txAttempt = 0 } else e)
               | (txid, RequestedKey fate _) <- txids
-              , fate /= DeadKey
+              , fate /= DeadKey && fate /= RetainedKey
               , let k = unTxKey (lookupKeyOrFail txid shared0)
               , Just e <- [IntMap.lookup k (sharedTxTable shared0)]
-              ]
+              ],
+          sharedRetainedTxs =
+            retainedFromList
+              [ (unTxKey (lookupKeyOrFail txid shared0), retainedBefore)
+              | (txid, RequestedKey RetainedKey _) <- txids ]
         }
       freshKey txid = unTxKey (lookupKeyOrFail txid shared1)
       -- The key the batch holds: the live key, or a key no txid maps to.
-      batchKey (txid, RequestedKey LiveKey _)    = freshKey txid
-      batchKey (txid, RequestedKey MempoolKey _) = freshKey txid
-      batchKey (txid, _)                         = 1000 + txid
+      batchKey (txid, RequestedKey LiveKey _)     = freshKey txid
+      batchKey (txid, RequestedKey MempoolKey _)  = freshKey txid
+      batchKey (txid, RequestedKey RetainedKey _) = freshKey txid
+      batchKey (txid, _)                          = 1000 + txid
       batchKeys = map batchKey txids
       laterKeys = [ freshKey txid | (txid, RequestedKey RequestedAgain _) <- txids ]
-      mempoolTxIds = [ txid | (txid, RequestedKey MempoolKey _) <- txids ]
+      -- a retained tx is one the mempool holds
+      mempoolTxIds = [ txid | (txid, RequestedKey fate _) <- txids, fate == MempoolKey || fate == RetainedKey ]
       mempoolHasTx txid = txid `elem` mempoolTxIds
       batchOf ks = RequestedTxBatch { requestedTxBatchSet = IntSet.fromList ks
                                     , requestedTxBatchSize = 64 * fromIntegral (length ks) }
@@ -1843,6 +1858,8 @@ prop_handleReceivedTxs_keyFates (NonEmpty requested) =
       buffered = IntSet.fromList [ freshKey txid | (txid, RequestedKey LiveKey True) <- txids ]
       kept     = buffered `IntSet.union` IntSet.fromList laterKeys
       liveOmitted = or [ True | (_, RequestedKey LiveKey False) <- txids ]
+      mempoolOmitted  = or [ True | (_, RequestedKey MempoolKey False) <- txids ]
+      retainedOmitted = or [ True | (_, RequestedKey RetainedKey False) <- txids ]
       mempoolArrived = or [ True | (_, RequestedKey MempoolKey True) <- txids ]
       -- a mempool key's body is late and its entry moves to the retained set
       retainedNow = IntSet.fromList [ freshKey txid | (txid, RequestedKey MempoolKey True) <- txids ]
@@ -1859,6 +1876,8 @@ prop_handleReceivedTxs_keyFates (NonEmpty requested) =
        cover 10 (any (\(RequestedKey fate _) -> fate == DeadKey) requested) "has a dead key" $
        cover 10 (any (\(RequestedKey fate _) -> fate == Reinterned) requested) "has a re-interned key" $
        cover 10 (any (\(RequestedKey fate _) -> fate == RequestedAgain) requested) "requests a key again" $
+       cover 10 (any (\(RequestedKey fate _) -> fate == RetainedKey) requested) "has a key retained since" $
+       cover 1 (retainedOmitted && not liveOmitted && not mempoolOmitted) "omits a retained key and no live or mempool key" $
        counterexample "omitted"
          (omitted === length [ () | RequestedKey _ False <- requested ])
      .&&. counterexample "late"
@@ -1876,6 +1895,12 @@ prop_handleReceivedTxs_keyFates (NonEmpty requested) =
             (conjoin [ counterexample (show txid)
                          (retainedLookup (freshKey txid) (sharedRetainedTxs shared') === Just retainUntil)
                      | (txid, RequestedKey MempoolKey True) <- txids ])
+     .&&. counterexample "a key retained since keeps its deadline"
+            (conjoin [ counterexample (show txid)
+                         (retainedLookup (freshKey txid) (sharedRetainedTxs shared') === Just retainedBefore)
+                     | (txid, RequestedKey RetainedKey _) <- txids ])
+     .&&. counterexample "the claimable counter moves by one exactly when a live or mempool key was omitted"
+            (sharedClaimable shared' === sharedClaimable shared1 + (if liveOmitted || mempoolOmitted then 1 else 0))
      .&&. counterexample "the shared state changes exactly when a lease was released or the mempool held the tx"
             ((sharedRevision shared' > sharedRevision shared1) === sharedChanged
              .&&. (sharedGeneration shared' > sharedGeneration shared1) === sharedChanged)
@@ -3901,6 +3926,29 @@ instance Arbitrary EmissionShare where
   arbitrary = EmissionShare <$> choose (1, 33)
   shrink (EmissionShare p) = [ EmissionShare p' | p' <- shrink p, p' >= 1 ]
 
+-- | The next time something on a period is due keeps the schedule while
+-- its next time lies ahead, whatever delayed this one, and starts one a
+-- period from now once the schedule is past; either way it lies ahead.
+prop_nextDue :: Positive Int -> NonNegative Int -> Int -> Property
+prop_nextDue (Positive periodMs) (NonNegative dueMs) offsetMs =
+      checkCoverage
+    $ cover 30 (offsetMs < 0) "the schedule's next time ahead"
+    $ cover 30 (offsetMs > 0) "the schedule's next time past"
+    $ cover 1 (offsetMs == 0) "the schedule's next time exactly now"
+    $ counterexample (show due')
+    $ conjoin
+        [ counterexample "not ahead of now" (due' > at)
+        , counterexample "the schedule"
+            (due' === if offsetMs < 0 then next else addTime period at)
+        ]
+  where
+    period = fromIntegral periodMs / 1000 :: DiffTime
+    due    = Time (fromIntegral dueMs / 1000)
+    next   = addTime period due
+    -- now, around the schedule's next time
+    at     = addTime (fromIntegral offsetMs / 1000) next
+    due'   = nextDue period at due
+
 -- | An emission, however long its traces take, does not delay the sweep
 -- after it: the counters thread's sweeps stay at most an interval apart
 -- across the first emission.  An entry due each tick makes every sweep
@@ -5788,6 +5836,133 @@ prop_nextPeerAction_blockingOnlyWhenEmpty (ArbTxDecisionPolicy policy)
   where
     peerAddr    = 1 :: PeerAddr
     leaseholder = 2 :: PeerAddr
+
+-- | The fixture of 'prop_nextPeerAction_skipsInFlightReadvertised': the
+-- sizes of the claimable keys the peer advertises before the in-flight
+-- key and after it, the latter advertised before the reply or in it; the
+-- in-flight key's own size; the batch's size budget; and how often the
+-- reply names the in-flight key again.
+data InFlightReadvertised = InFlightReadvertised
+  { irBefore   :: [SizeInBytes]
+  , irAfter    :: [SizeInBytes]
+  , irViaReply :: Bool
+  , irSize     :: SizeInBytes
+  , irBatch    :: SizeInBytes
+  , irRepeats  :: Int
+  } deriving Show
+
+instance Arbitrary InFlightReadvertised where
+  arbitrary = do
+    nBefore <- choose (0, 3)
+    nAfter  <- choose (0, 3)
+    InFlightReadvertised
+      <$> vectorOf nBefore size
+      <*> vectorOf nAfter size
+      <*> arbitrary
+      <*> size
+      <*> (fromIntegral <$> choose (50, 200 :: Int))
+      <*> choose (1, 3)
+    where
+      size = fromIntegral <$> choose (1, 100 :: Int)
+  shrink ir@InFlightReadvertised { irBefore, irAfter, irViaReply, irSize, irBatch, irRepeats } =
+       [ ir { irBefore = xs } | xs <- shrinkList shrinkSize irBefore ]
+    ++ [ ir { irAfter = xs } | xs <- shrinkList shrinkSize irAfter ]
+    ++ [ ir { irViaReply = False } | irViaReply ]
+    ++ [ ir { irSize = x } | x <- shrinkSize irSize ]
+    ++ [ ir { irBatch = fromIntegral x } | x <- shrink (fromIntegral irBatch :: Int), x >= 50 ]
+    ++ [ ir { irRepeats = r } | r <- shrink irRepeats, r >= 1 ]
+    where
+      shrinkSize x = [ fromIntegral x' | x' <- shrink (fromIntegral x :: Int), x' >= 1 ]
+
+-- | A peer that advertises again a txid whose body it has in flight keeps
+-- the key in its available set, requested still; the decision after the
+-- reply, pipelined or not, requests no body for it: the claimable keys it
+-- advertises before and after that key are requested in queue order as
+-- far as the batch's size budget allows, the first always, and the
+-- in-flight key never, whatever the budget would make of its size.
+prop_nextPeerAction_skipsInFlightReadvertised :: InFlightReadvertised -> Property
+prop_nextPeerAction_skipsInFlightReadvertised
+    InFlightReadvertised { irBefore, irAfter, irViaReply, irSize, irBatch, irRepeats } =
+  let policy = (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2) { txsSizePerBatch = irBatch }
+      config = defaultTxSubmissionConfigV2
+      inFlightTxId = 1 :: TxId
+      beforeTxIds  = [2 .. 1 + length irBefore] :: [TxId]
+      afterTxIds   = [2 + length irBefore .. 1 + length irBefore + length irAfter] :: [TxId]
+      sizeOf = Map.fromList (zip beforeTxIds irBefore ++ zip afterTxIds irAfter ++ [(inFlightTxId, irSize)])
+      -- the in-flight entry leased to this peer, one attempt under a cap
+      -- of two, so that nothing but the peer's own attempt stands in the
+      -- way of a second request; the other txids interned, their entries
+      -- claimable and nobody's
+      st0 = mkActiveSharedState [peerAddr] peerAddr [] [(inFlightTxId, irSize)]
+      st1 = snd (internTxIds (beforeTxIds ++ afterTxIds) st0)
+      keyOf txid = unTxKey (lookupKeyOrFail txid st1)
+      k          = keyOf inFlightTxId
+      beforeKeys = map keyOf beforeTxIds
+      afterKeys  = map keyOf afterTxIds
+      sizeOfKey k' = sizeOf Map.! (k' - k + inFlightTxId)
+      claimable = TxEntry { txLease = TxClaimable now, txAttempt = 0, txDoom = Undoomed
+                          , txInSubmission = False, currentMaxInflightMultiplicity = 2 }
+      st2 = st1 { sharedTxTable =
+                    IntMap.union (IntMap.fromList [ (k', claimable) | k' <- beforeKeys ++ afterKeys ])
+                                 (IntMap.adjust (\e -> e { currentMaxInflightMultiplicity = 2 }) k
+                                                (sharedTxTable st1)) }
+      -- the queue before the reply: the keys advertised before the
+      -- in-flight key, that key, requested and available still, and the
+      -- keys after it unless they come with the reply
+      queue0 = beforeKeys ++ [k] ++ (if irViaReply then [] else afterKeys)
+      batch  = RequestedTxBatch { requestedTxBatchSet = IntSet.singleton k, requestedTxBatchSize = irSize }
+      ps0 = (emptyPeerTxLocalState :: PeerTxLocalState (Tx TxId))
+              { peerUnacknowledgedTxIds = StrictSeq.fromList (map TxKey queue0)
+              , peerAvailableTxIds      = IntMap.fromList [ (k', sizeOfKey k') | k' <- queue0 ]
+              , peerRequestedTxs        = IntSet.singleton k
+              , peerRequestedTxBatches  = StrictSeq.singleton batch
+              , peerRequestedTxsSize    = irSize }
+      pif0 = emptyPeerTxInFlight { pifAdvertised = IntSet.fromList queue0
+                                 , pifLeased     = IntSet.singleton k
+                                 , pifAttempting = IntSet.singleton k }
+      reply = replicate irRepeats (inFlightTxId, irSize)
+           ++ [ (txid, sizeOf Map.! txid) | irViaReply, txid <- afterTxIds ]
+      (ps1, pif1, st3) =
+        handleReceivedTxIds (const False) now policy (fromIntegral (length reply)) reply
+                            ps0 { peerRequestedTxIds = fromIntegral (length reply) } pif0 st2
+      decide f = f now policy config peerAddr ps1 pif1 st3
+      (action, ps2, pif2, st4)     = decide nextPeerAction
+      (actionP, ps2P, pif2P, st4P) = decide nextPeerActionPipelined
+      requestedOf a = case a of
+        PeerRequestTxs keys -> Just (map unTxKey keys)
+        _                   -> Nothing
+      -- the claimable keys in queue order as far as the batch's budget
+      -- allows: the first always, the rest while the total stays within it
+      candidates = beforeKeys ++ afterKeys
+      budgeted _ [] = []
+      budgeted used (c : cs)
+        | used == 0 || used + sizeOfKey c <= irBatch = c : budgeted (used + sizeOfKey c) cs
+        | otherwise = []
+      expected = budgeted 0 candidates
+      expect   = if null expected then Nothing else Just expected
+      inFlight = lookupEntryOrFail (TxKey k) st3
+      peers ps pif = Map.singleton peerAddr (ps, pif)
+  in counterexample (show (action, actionP, ps1, st3)) $
+       checkCoverage $
+       cover 30 (not (null beforeKeys) && not (null afterKeys)) "the in-flight key between claimable keys" $
+       cover 20 (length expected < length candidates) "the batch cut by its budget" $
+       cover 30 (irRepeats > 1) "advertised again more than once" $
+       cover 5 (null candidates) "no claimable key" $
+       cover 30 (irViaReply && not (null afterKeys)) "claimable keys in the same reply" $
+          counterexample "the in-flight entry's attempt under its cap"
+            (txAttempt inFlight < currentMaxInflightMultiplicity inFlight)
+     .&&. counterexample "the key in the available set still, requested still"
+            (IntMap.member k (peerAvailableTxIds ps1) .&&. IntSet.member k (peerRequestedTxs ps1))
+     .&&. counterexample "the bodies requested" (requestedOf action === expect)
+     .&&. counterexample "the bodies requested, pipelined" (requestedOf actionP === expect)
+     .&&. peerActionInvariant ps1 action ps2
+     .&&. peerActionInvariant ps1 actionP ps2P
+     .&&. combinedStateInvariant policy (peers ps1 pif1) st3
+     .&&. combinedStateInvariant policy (peers ps2 pif2) st4
+     .&&. combinedStateInvariant policy (peers ps2P pif2P) st4P
+  where
+    peerAddr :: PeerAddr
+    peerAddr = 1
 
 -- | Roles for 'prop_nextPeerAction_claimsClaimableTx': 'Good' has no
 -- score and can claim immediately; 'Bad' has a non-zero score that
