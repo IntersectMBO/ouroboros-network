@@ -304,7 +304,8 @@ run Mux { muxMiniProtocols,
         )
     -- Only handle async exceptions, 'monitor' sets 'muxStatus' before throwing
     -- an exception.  Setting 'muxStatus' is necessary to resolve a possible
-    -- deadlock of mini-protocol completion action.
+    -- deadlock of mini-protocol completion action, which blocks while the
+    -- mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').
     `catch` \(SomeAsyncException e) -> do
       atomically $ writeTVar muxStatus (Failed $ toException e)
       traceWith tracer_ $ TraceState Dead
@@ -996,6 +997,9 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
     -- If the mux was stopped through a call to 'stop' (Stopped)
     -- or in case of an error (Failed) we return the result of
     -- the miniprotocol, or a `Error` if it was still running.
+    -- While the mux is stopping, we wait until it has stopped or failed:
+    -- until then it is not known whether it fails, and with what, and the
+    -- result must not change once it was returned.
     completionAction :: StrictTMVar m (Either SomeException b)
                      -> STM m (Either SomeException b)
     completionAction completionVar = do
@@ -1003,7 +1007,6 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
       case st of
            Ready    -> readTMVar completionVar
            Stopping -> readTMVar completionVar
-                   <|> return (Left $ toException (Shutdown Nothing st))
            Stopped  -> readTMVar completionVar
                    <|> return (Left $ toException (Shutdown Nothing st))
            Failed e -> readTMVar completionVar
@@ -1030,7 +1033,9 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
 -- It is safe to call this completion action multiple times: it will always
 -- return the same result once the protocol thread completes.
 -- In case the Mux has stopped, either due to an exception or because of a call
--- to muxStop a `Left Error` will be returned from the STM action.
+-- to muxStop a `Left Error` will be returned from the STM action.  While the
+-- Mux is stopping, the STM action blocks until it has stopped or failed, so
+-- that the `Left Error` carries the Mux's failure, if any.
 --
 -- It is an error to start a new protocol thread while one is still running,
 -- for the same 'MiniProtocolNum' and 'MiniProtocolDirection'. This can easily be

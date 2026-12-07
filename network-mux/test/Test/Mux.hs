@@ -130,6 +130,11 @@ tests =
   , testProperty "async exception in cleanup (IO)"  unit_mux_async_exception_in_cleanup_io
   , testProperty "kill before the peer closes (Sim)" unit_mux_kill_then_close_iosim
   , testProperty "kill before the peer closes (IO)"  unit_mux_kill_then_close_io
+  , testGroup "completion during teardown" $ concat
+      [ [ testProperty (show teardown ++ " (Sim)") (unit_mux_completion_in_teardown_iosim teardown)
+        , testProperty (show teardown ++ " (IO)")  (unit_mux_completion_in_teardown_io teardown)
+        ]
+      | teardown <- [minBound .. maxBound] ]
   , testGroup "unexpected ingress" $ concat
       [ [ testProperty (show ingressCase ++ " (Sim)") (prop_mux_ingress_not_running_iosim ingressCase)
         , testProperty (show ingressCase ++ " (IO)")  (prop_mux_ingress_not_running_io ingressCase)
@@ -4101,6 +4106,157 @@ unit_mux_kill_then_close_iosim =
 unit_mux_kill_then_close_io :: Property
 unit_mux_kill_then_close_io =
     once $ ioProperty (unit_mux_kill_then_close 0.1)
+
+
+-- | How the test tears the mux down, see 'unit_mux_completion_in_teardown'.
+data Teardown =
+    TeardownKill
+    -- ^ kill the mini-protocol's thread: the mux stops and fails with
+    -- 'Mx.MiniProtocolAsyncException'
+  | TeardownStop
+    -- ^ call 'Mx.stop': the mux cancels the mini-protocol and stops
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The completion action of a mini-protocol which still runs when the mux
+-- starts to tear down has no result while the mux is stopping.  Once the mux
+-- has ended, it returns 'Mx.Shutdown' with the mux's failure, if any.
+--
+-- The mini-protocol never completes, so its result is made from the mux's
+-- status.  While the status is 'Mx.Stopping', it is not known yet whether the
+-- mux fails, and with what: a result returned then could not carry the
+-- failure, and would differ from the one returned once the mux has failed.
+-- Once the mux has ended, its status does not change, so the test reads the
+-- result once.
+--
+-- 'Mx.Stopping' lasts only while the mux tears down, so the test does not
+-- wait for it from outside: it tries the completion action from code which
+-- the teardown runs, the tracer after a kill and the mini-protocol's
+-- exception handler after 'Mx.stop'.
+--
+unit_mux_completion_in_teardown
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => Teardown
+  -> m Property
+unit_mux_completion_in_teardown teardown = do
+    -- Nothing is written to `readQueue`, so the mini-protocol blocks on
+    -- `recv` until it is killed or cancelled.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns.  The tracer
+    -- goes to `Mx.new`, before the action exists, so `sampleCompletion`
+    -- reads the action from here.
+    completionActionVar <- newEmptyTMVarIO
+    -- What the completion action returned when it was tried while the mux
+    -- was stopping.  `Nothing`: it was not tried; `Just Nothing`: it had no
+    -- result.
+    sampleVar <- newEmptyTMVarIO
+    let -- Try the completion action without blocking, and record what it
+        -- returned.  It runs once per test, while the mux is stopping.
+        sampleCompletion :: m ()
+        sampleCompletion = atomically $ do
+          completion <- readTMVar completionActionVar
+          r <- (Just <$> completion) <|> pure Nothing
+          putTMVar sampleVar r
+        -- After a kill, the monitor writes `Stopping`, traces
+        -- `TraceMiniProtocolKilled`, and only then cancels the
+        -- mini-protocols and drains the egress queue.  The tracer runs in
+        -- the monitor's thread, so the mux is stopping while it samples.
+        tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              Mx.TraceMiniProtocolKilled {} | teardown == TeardownKill -> sampleCompletion
+              _                                                        -> return ()
+          }
+    mux <- Mx.new tracers Nothing [info]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      tidVar <- newEmptyTMVarIO
+      -- Start the mini-protocol: it publishes its thread id, then blocks on
+      -- `recv` until it is killed or cancelled.
+      --
+      -- After `Mx.stop`, the monitor writes `Stopping`, then cancels the
+      -- mini-protocol and waits until its thread has ended, so the exception
+      -- handler samples while the mux is stopping.  After a kill, the
+      -- handler runs before the mux learns of the kill, while the mux is
+      -- still `Ready`, so it does not sample: the tracer does.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan ->
+        (do myThreadId >>= atomically . putTMVar tidVar
+            _ <- Mx.recv chan
+            return ((), Nothing))
+        `onException` when (teardown == TeardownStop) sampleCompletion
+      -- Hand the completion action to `sampleCompletion`, before the test
+      -- tears the mux down.
+      atomically $ putTMVar completionActionVar completion
+      -- Wait until the mini-protocol's thread runs, then tear the mux down.
+      tid <- atomically $ readTMVar tidVar
+      case teardown of
+        TeardownKill -> killThread tid
+        TeardownStop -> Mx.stop mux
+      -- Wait until the mux has ended.  By then it has written its final
+      -- status, `Failed` or `Stopped`, and the completion action was tried.
+      muxRes <- waitCatch muxA
+      -- The mini-protocol never completed, so the completion action returns
+      -- a `Shutdown` made from the final status, see `expected`.
+      res <- atomically completion
+      sampled <- atomically $ tryReadTMVar sampleVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("sampled while stopping: " ++ show sampled)
+             $ counterexample ("result: " ++ show res)
+             $      (case sampled of
+                       Nothing ->
+                         counterexample "not sampled while the mux was stopping" False
+                       Just (Just _) ->
+                         counterexample "a result while the mux was stopping" False
+                       Just Nothing ->
+                         property True)
+               .&&. counterexample "an unexpected result once the mux has ended"
+                      (expected res)
+  where
+    num :: Mx.MiniProtocolNum
+    num = Mx.MiniProtocolNum 2
+
+    info :: MiniProtocolInfo Mx.InitiatorMode
+    info = MiniProtocolInfo {
+        miniProtocolNum        = num,
+        miniProtocolDir        = Mx.InitiatorDirectionOnly,
+        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+        miniProtocolCapability = Nothing,
+        miniProtocolStartMode  = Mx.StartEagerly
+      }
+
+    -- The completion action's result once the mux has ended.
+    expected :: Either SomeException () -> Bool
+    expected (Left e) = case teardown of
+      -- the mux failed with the kill of the mini-protocol
+      TeardownKill
+        | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+        , Just (Mx.MiniProtocolAsyncException n d _) <- fromException e'
+        -> n == num && d == Mx.InitiatorDir
+      -- the mux stopped without a failure
+      TeardownStop
+        | Just (Mx.Shutdown Nothing Mx.Stopped) <- fromException e
+        -> True
+      _ -> False
+    -- the mini-protocol never completes
+    expected (Right ()) = False
+
+unit_mux_completion_in_teardown_iosim :: Teardown -> Property
+unit_mux_completion_in_teardown_iosim teardown =
+    once $ runSimOrThrow (unit_mux_completion_in_teardown teardown)
+
+unit_mux_completion_in_teardown_io :: Teardown -> Property
+unit_mux_completion_in_teardown_io teardown =
+    once $ ioProperty (unit_mux_completion_in_teardown teardown)
 
 
 filler :: Int -> BL.ByteString
