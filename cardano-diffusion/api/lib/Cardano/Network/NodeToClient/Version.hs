@@ -71,6 +71,8 @@ data NodeToClientVersion
     = NodeToClientV_23
     -- ^ added @QueryDRepsDelegations@,
     -- LedgerPeerSnapshot CBOR encoding contains block hash and NetworkMagic
+    | NodeToClientV_24
+    -- ^ added @QueryStakePoolState@ and @QueryLeiosCommittee@
   deriving stock (Eq, Ord, Enum, Bounded, Show, Generic)
   deriving anyclass (NFData, PrettyShow)
 
@@ -86,6 +88,7 @@ nodeToClientVersionCodec = CodecCBORTerm { encodeTerm, decodeTerm }
     where
       encodeTerm = \case
           NodeToClientV_23 -> enc 23
+          NodeToClientV_24 -> enc 24
         where
           enc :: Int -> CBOR.Term
           enc = CBOR.TInt . (`setBit` nodeToClientVersionBit)
@@ -93,6 +96,7 @@ nodeToClientVersionCodec = CodecCBORTerm { encodeTerm, decodeTerm }
       decodeTerm =
           dec >=> \case
             23 -> Right NodeToClientV_23
+            24 -> Right NodeToClientV_24
             n  -> Left (unknownTag n)
         where
           dec :: CBOR.Term -> Either (Text, Maybe Int) Int

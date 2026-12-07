@@ -19,8 +19,8 @@ versionTable = { * versionNumber => nodeToClientVersionData }
 
 
 ; as of version 2 (which is no longer supported) we set 16th bit to 1
-;               23
-versionNumber = 32791
+;               23    / 24
+versionNumber = 32791 / 32792
 
 ; As of version 15 and higher
 nodeToClientVersionData = [networkMagic, query]

@@ -80,12 +80,14 @@ instance ToJSON NodeToNodeVersion where
 instance FromJSON NodeToClientVersion where
   parseJSON = \case
     Number 23 -> pure NodeToClientV_23
+    Number 24 -> pure NodeToClientV_24
     Number x  -> fail $ "FromJSON.NodeToClientVersion: unsupported node-to-client protocol version " ++ show x
     x         -> fail $ "FromJSON.NodeToClientVersion: error parsing NodeToClientVersion: " ++ show x
 
 instance ToJSON NodeToClientVersion where
   toJSON = \case
     NodeToClientV_23 -> Number 23
+    NodeToClientV_24 -> Number 24
 
 instance ToJSON NodeToNodeVersionData where
   toJSON (NodeToNodeVersionData (NetworkMagic m) dm ps q ps') = object
