@@ -228,13 +228,13 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
         let configured = receiveLimits scope
             -- Take the minimum while widened; the configured Word32 bound
             -- proves the subsequent narrowing safe even for a native Word max.
-            messageLimit = min (widen (progressMessageBytes configured))
+            messageLimit = min (word32to64 (progressMessageBytes configured))
               (fromIntegral (sizeLimitForState sizes (stateToken @st)))
             limits = configured { progressMessageBytes = fromIntegral messageLimit }
             driver = annotatedDriver (codec stateVar scope limits) (input stateVar scope limits)
         flip catch (abort stateVar scope) $ do
-          when (chunkLimit == 0 || supplied > widen chunkLimit || supplied > maximumCounter
-                || sum (fmap (widen . inputBytes) spans) /= supplied) (throwIO InvalidProgressTrailing)
+          when (chunkLimit == 0 || supplied > word32to64 chunkLimit || supplied > maximumCounter
+                || sum (fmap (word32to64 . inputBytes) spans) /= supplied) (throwIO InvalidProgressTrailing)
           receiveStarted scope
           mapM_ (receiveInput scope) spans
           (message, _) <- restore (recvMessage driver agency trailing)
@@ -291,10 +291,10 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
                 end = fromIntegral rawEnd
             when (start < cursorOffset state) $
               throwSTM (InvalidProgressRange rawStart rawEnd)
-            when (end > widen (progressMessageBytes limits)) $
-              throwSTM (ProgressMessageLimit end (widen (progressMessageBytes limits)))
-            when (end - start > widen (progressElementBytes limits)) $
-              throwSTM (ProgressElementLimit (end - start) (widen (progressElementBytes limits)))
+            when (end > word32to64 (progressMessageBytes limits)) $
+              throwSTM (ProgressMessageLimit end (word32to64 (progressMessageBytes limits)))
+            when (end - start > word32to64 (progressElementBytes limits)) $
+              throwSTM (ProgressElementLimit (end - start) (word32to64 (progressElementBytes limits)))
             when (elementCount state >= progressElements limits) $
               throwSTM (ProgressCountLimit (progressElements limits))
             (at, next) <- either throwSTM pure (advance end state)
@@ -320,7 +320,7 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
                     restoreRead yield
                     readNonempty
                   Just len -> do
-                    when (len > widen chunkLimit) (throwIO (ProgressInputLimit len (widen chunkLimit)))
+                    when (len > word32to64 chunkLimit) (throwIO (ProgressInputLimit len (word32to64 chunkLimit)))
                     receiveInputStarting scope
                     observedAt <- getMonotonicTime
                     atomically $ do
@@ -333,7 +333,7 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
                       -- addition here can approach overflow.
                       let total = suppliedBytes state + len
                           bound = min maximumCounter
-                                      (widen (progressMessageBytes limits) + widen chunkLimit)
+                                      (word32to64 (progressMessageBytes limits) + word32to64 chunkLimit)
                       when (total > bound) (throwSTM (ProgressInputLimit total bound))
                       writeTVar stateVar state
                         { suppliedBytes = total
@@ -363,8 +363,8 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
               let remaining = maybe 0 byteLength rest
               when (remaining > suppliedBytes state) (throwSTM InvalidProgressTrailing)
               let consumed = suppliedBytes state - remaining
-              when (consumed > widen (progressMessageBytes limits)) $
-                throwSTM (ProgressMessageLimit consumed (widen (progressMessageBytes limits)))
+              when (consumed > word32to64 (progressMessageBytes limits)) $
+                throwSTM (ProgressMessageLimit consumed (word32to64 (progressMessageBytes limits)))
               (at, next) <- either throwSTM pure (advance consumed state)
               let receipt = MessageReceipt (fromIntegral consumed) at
                   trailingState = ProgressState rest (inputSpans next)
@@ -379,8 +379,8 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
                     -> Driver ps pr (Maybe bytes) m
     annotatedDriver codec = annotatedDriverWithLimits tracer timeoutFn codec sizes times
 
-widen :: Word32 -> Word64
-widen = fromIntegral
+word32to64 :: Word32 -> Word64
+word32to64 = fromIntegral
 
 -- Counters must also fit the existing driver's Word and signed byte-span offsets.
 maximumCounter :: Word64
@@ -403,7 +403,7 @@ advance end state
     walk n spans = case Seq.viewl spans of
       EmptyL -> Left InvalidProgressTrailing
       InputObservation len32 at :< rest ->
-        let len = widen len32 in
+        let len = word32to64 len32 in
         if n < len
           then Right (at, InputObservation (fromIntegral (len - n)) at Seq.<| rest)
           else if n == len then Right (at, rest) else walk (n - len) rest
