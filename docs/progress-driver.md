@@ -8,10 +8,9 @@ behavior. Protocol states, element values and transport input are generic.
 There is no Leios import, new mux runner, channel-observer API or
 typed-protocols core modification.
 
-The caller supplies a codec builder taking a `ProgressEmitter`, protocol size
-and fatal time limits, a byte-prefix operation, a physical input-chunk bound,
-a state-specific receive scope acquisition action, a send-completion hook and
-the ordinary channel.
+The caller supplies a `ProgressCodec`, protocol size and fatal time limits, a
+byte-prefix operation, a physical input-chunk bound, a state-specific receive
+scope acquisition action, a send-completion hook and the ordinary channel.
 Run the resulting driver with the existing peer interpreter. Its opaque
 `ProgressState bytes` carries trailing bytes and their observations. Return
 `progressTrailingBytes` at the usual mux continuation boundary.
@@ -31,11 +30,19 @@ signed CBOR offsets are checked before conversion to unsigned byte counters.
 Fresh staged decoders must rebase their local spans to the message origin.
 
 A pipelined receiver installs its immutable request context in `ReceiverEffect`
-before `ReceiverAwait`. The factory acquires that context once for each receive.
-The codec must genuinely parse complete elements incrementally and call its
-bound emitter with their half-open encoded-byte ranges. Staged monadic CBOR
-decoding already supports this; wrapping an unchanged whole-vector decoder
-cannot manufacture element progress.
+before `ReceiverAwait`. The factory acquires that context once for each receive
+and passes the emitter bound to it to `progressDecode`. The decoder must
+genuinely parse complete elements incrementally and call that emitter with
+their half-open encoded-byte ranges. Staged monadic CBOR decoding already
+supports this; wrapping an unchanged whole-vector decoder cannot manufacture
+element progress.
+
+A `ProgressCodec` serves both directions. `progressEncode` is an ordinary
+encoder, so sending needs no emitter: the driver writes the encoded message,
+observes its completion and traces it as the annotated driver does.
+`progressDecode` takes the emitter of the message it decodes, next to its state
+token, and each decoder continuation closes over it. An emitter retained past
+its message fails with `ProgressScopeClosed` rather than reaching a later reply.
 
 The codec still returns the ordinary final typed message and annotation. That
 message retains its normal invariants, including any final element vector;
