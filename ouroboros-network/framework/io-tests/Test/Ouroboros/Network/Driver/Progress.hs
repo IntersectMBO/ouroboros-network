@@ -123,19 +123,20 @@ progressStart event = let WithByteSpan (_, start, _) = progressElement event in 
 progressEnd :: ProgressEvent a -> Int64
 progressEnd event = let WithByteSpan (_, _, end) = progressElement event in end
 
--- This compiles the proposed factory shape: the receiver installs a scope,
--- decode snapshots it once, and each monadic continuation closes over it.
+-- One codec for both directions: decode receives the emitter bound to the
+-- message it decodes, and each monadic continuation closes over it.
 -- CBOR's ST decoder handles one syntactic stage at a time. Effects occur
 -- between stages, without changing the core DecodeStep or Peer interpreter.
-progressCodec :: IO Emitter -> AnnotatedCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-progressCodec getEmitter = Codec
-    { encode = \case
+progressCodec :: (ProgressEmitter IO Word -> IO Emitter)
+              -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+progressCodec getEmitter = ProgressCodec
+    { progressEncode = \case
         MsgReq () -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 0
         MsgResp (Batch values _) -> encodeReply values
         MsgDone -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 2
-    , decode = \case
+    , progressDecode = \emitter -> \case
         SingBusy -> do
-          emit <- getEmitter
+          emit <- getEmitter emitter
           header <- stage $ do
             outer <- CBOR.decodeListLen
             tag <- CBOR.decodeWord
@@ -320,9 +321,9 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
             , receiveComplete = \receipt buffered -> atomically $ modifyTVar receipts (++
                 [(name, receipt, buffered)])
             }
-        codec emit = let lazyCodec = productionCodec emit in Codec
-          { encode = BL.toStrict . encode lazyCodec
-          , decode = \tok -> decode lazyCodec tok >>= strictStep
+        codec = ProgressCodec
+          { progressEncode = BL.toStrict . progressEncode productionCodec
+          , progressDecode = \emit tok -> progressDecode productionCodec emit tok >>= strictStep
           }
         channel = raw
           { send = \bytes -> atomically $ modifyTVar sends (++ [bytes])
@@ -361,10 +362,14 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
       DecodeDone (Annotator (annotate . BL.fromStrict)) (BL.toStrict <$> rest)
     strictStep (DecodeFail failure) = pure $ DecodeFail failure
 
-productionCodec :: ProgressEmitter IO Word
-                -> AnnotatedCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-productionCodec emit = progressCodec $ pure $ \start end value ->
-    emit (WithByteSpan (value, fromIntegral start, fromIntegral end))
+productionCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+productionCodec = rewritingCodec id
+
+-- Rewrite each element's span before it reaches the driver's emitter.
+rewritingCodec :: (WithByteSpan Word -> WithByteSpan Word)
+               -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+rewritingCodec rewrite = progressCodec $ \emit -> pure $ \start end value ->
+    emit (rewrite (WithByteSpan (value, fromIntegral start, fromIntegral end)))
 
 quietScope :: ReceiveScope IO Word
 quietScope = ReceiveScope
@@ -402,8 +407,8 @@ withMuxPair tracer adapt action = do
                        (Mux.MiniProtocolLimits 1048576) Nothing
         serverInfo = Mux.MiniProtocolInfo (Mux.MiniProtocolNum 2) Mux.ResponderDirectionOnly
                        (Mux.MiniProtocolLimits 1048576) Nothing
-    client <- Mux.new (Mux.TracersI nullTracer tracer nullTracer) [clientInfo]
-    server <- Mux.new Mux.nullTracers [serverInfo]
+    client <- Mux.new (Mux.TracersI nullTracer tracer nullTracer) Nothing [clientInfo]
+    server <- Mux.new Mux.nullTracers Nothing [serverInfo]
     withAsync (Mux.run client bearerA) $ \ca ->
       withAsync (Mux.run server bearerB) $ \sa -> do
         link ca
@@ -494,7 +499,7 @@ blockedSend = do
         payload = encodeReply values
         final = encodeReply [2]
         tracer = mkTracer $ \case
-          Mux.TraceChannelSendStart _ _ -> atomically $ do
+          Mux.TraceChannelSendStart _ -> atomically $ do
             n <- readTVar calls
             writeTVar calls (n + 1)
             if n == 1 then putTMVar attemptedSecond () else pure ()
@@ -570,7 +575,7 @@ malformedTail = do
       , property $ case result of Left _ -> True; Right _ -> False
       ]
 
-receiveOne :: (ProgressEmitter IO Word -> AnnotatedCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString)
+receiveOne :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
            -> ReceiveScope IO Word -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO ()
 receiveOne codec scope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
     let driver :: Driver BatchProtocol AsClient (ProgressState BL.ByteString) IO
@@ -601,7 +606,7 @@ fragmentation cuts = do
 -- One physical read also contains the following reply. Limits must apply to
 -- this message's consumption rather than indiscriminately charging that tail.
 checkReceiveFailure
-    :: (ProgressEmitter IO Word -> AnnotatedCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString)
+    :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
     -> ProgressLimits -> Word -> Int -> ProgressFailure -> [Word] -> IO Property
 checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
     progress <- newTVarIO []
@@ -636,16 +641,16 @@ progressLimits = conjoin <$> sequence
 
 invalidRanges :: IO Property
 invalidRanges = conjoin <$> sequence
-    [ checkReceiveFailure (\emit -> productionCodec (\(WithByteSpan (value, _, _)) -> emit (WithByteSpan (value, 3, 99))))
+    [ checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) -> WithByteSpan (value, 3, 99)))
         (ProgressLimits 1024 512 8) 1024 4096 (ProgressBeyondInput 99 11) []
-    , checkReceiveFailure (\emit -> productionCodec (\spanValue@(WithByteSpan (value, _, _)) ->
-          emit (if value == 25 then WithByteSpan (value, 0, 1) else spanValue)))
+    , checkReceiveFailure (rewritingCodec (\spanValue@(WithByteSpan (value, _, _)) ->
+          if value == 25 then WithByteSpan (value, 0, 1) else spanValue))
         (ProgressLimits 1024 512 8) 1024 4096 (InvalidProgressRange 0 1) [24]
-    , checkReceiveFailure (\emit -> productionCodec (\(WithByteSpan (value, _, _)) ->
-          emit (WithByteSpan (value, -1, 1))))
+    , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
+          WithByteSpan (value, -1, 1)))
         (ProgressLimits 1024 512 8) 1024 4096 (InvalidProgressRange (-1) 1) []
-    , checkReceiveFailure (\emit -> productionCodec (\(WithByteSpan (value, _, _)) ->
-          emit (WithByteSpan (value, 3, 4294967297))))
+    , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
+          WithByteSpan (value, 3, 4294967297)))
         (ProgressLimits maxBound maxBound maxBound) maxBound 4096
         (ProgressMessageLimit 4294967297 4294967295) [] ]
 
@@ -721,7 +726,7 @@ lateEmitter :: IO Property
 lateEmitter = do
     saved <- newTVarIO Nothing
     values <- newTVarIO []
-    let codec emit = progressCodec $ do
+    let codec = progressCodec $ \emit -> do
           atomically $ writeTVar saved (Just emit)
           pure $ \start end value -> emit (WithByteSpan (value, fromIntegral start, fromIntegral end))
         scope = quietScope { receiveProgress = \event -> atomically $ modifyTVar values (++ [progressValue event]) }
@@ -753,7 +758,7 @@ cancelledSend = do
 noElementProgress :: IO Property
 noElementProgress = do
     receipts <- newTVarIO []
-    let codec _ = progressCodec (pure $ \_ _ _ -> pure ())
+    let codec = progressCodec (\_ -> pure $ \_ _ _ -> pure ())
         scope = quietScope
           { receiveLimits = ProgressLimits 1024 0 0
           , receiveProgress = const $ fail "no-element context received progress"
