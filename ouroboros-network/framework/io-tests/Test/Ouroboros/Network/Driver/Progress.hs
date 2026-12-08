@@ -335,8 +335,8 @@ withMuxPair tracer adapt action = do
                        (Mux.MiniProtocolLimits 1048576) Nothing
         serverInfo = Mux.MiniProtocolInfo (Mux.MiniProtocolNum 2) Mux.ResponderDirectionOnly
                        (Mux.MiniProtocolLimits 1048576) Nothing
-    client <- Mux.new (Mux.TracersI nullTracer tracer nullTracer) [clientInfo]
-    server <- Mux.new Mux.nullTracers [serverInfo]
+    client <- Mux.new (Mux.TracersI nullTracer tracer nullTracer) Nothing [clientInfo]
+    server <- Mux.new Mux.nullTracers Nothing [serverInfo]
     withAsync (Mux.run client bearerA) $ \ca ->
       withAsync (Mux.run server bearerB) $ \sa -> do
         link ca
@@ -427,7 +427,7 @@ blockedSend = do
         payload = encodeReply values
         final = encodeReply [2]
         tracer = mkTracer $ \case
-          Mux.TraceChannelSendStart _ _ -> atomically $ do
+          Mux.TraceChannelSendStart _ -> atomically $ do
             n <- readTVar calls
             writeTVar calls (n + 1)
             if n == 1 then putTMVar attemptedSecond () else pure ()
