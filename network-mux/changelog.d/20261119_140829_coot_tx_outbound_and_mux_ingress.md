@@ -28,6 +28,15 @@ For top level release notes, leave all the headers commented out.
   changed the result of its completion action from `Shutdown (Just e)
   (Failed e)` to its own.  The mux is `Stopping` until they are cancelled,
   so `runMiniProtocol` then throws `Shutdown Nothing Stopping`.
+- `run` marks the mux `Failed` with any exception which ends it while the
+  mux is still `Ready` or `Stopping`, e.g. one a tracer throws, and traces
+  `TraceState Dead`.  It used to do so only for asynchronous exceptions:
+  after any other, `stopped` and the completion actions `runMiniProtocol`
+  returns blocked forever.  A mux which has stopped or failed keeps its
+  status.  When the thread which runs `run` was killed after that, the
+  status used to become `Failed` with the asynchronous exception, which
+  changed the result of the completion actions, and of `stopped`, after
+  they had returned the mux's own.
 
 <!--
 ### Patch

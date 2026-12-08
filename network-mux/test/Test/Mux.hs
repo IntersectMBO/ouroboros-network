@@ -141,6 +141,16 @@ tests =
         , testProperty (show failure ++ " (IO)")  (unit_mux_completion_after_failure_io failure)
         ]
       | failure <- [minBound .. maxBound] ]
+  , testGroup "completion once run is killed" $ concat
+      [ [ testProperty (show end ++ " (Sim)") (unit_mux_completion_run_killed_iosim end)
+        , testProperty (show end ++ " (IO)")  (unit_mux_completion_run_killed_io end)
+        ]
+      | end <- [minBound .. maxBound] ]
+  , testGroup "exception which ends run" $ concat
+      [ [ testProperty (show source ++ " (Sim)") (unit_mux_run_exception_iosim source)
+        , testProperty (show source ++ " (IO)")  (unit_mux_run_exception_io source)
+        ]
+      | source <- [minBound .. maxBound] ]
   , testGroup "unexpected ingress" $ concat
       [ [ testProperty (show ingressCase ++ " (Sim)") (prop_mux_ingress_not_running_iosim ingressCase)
         , testProperty (show ingressCase ++ " (IO)")  (prop_mux_ingress_not_running_io ingressCase)
@@ -4448,6 +4458,291 @@ unit_mux_completion_after_failure_iosim failure =
 unit_mux_completion_after_failure_io :: FailureCase -> Property
 unit_mux_completion_after_failure_io failure =
     once $ ioProperty (unit_mux_completion_after_failure 0.1 failure)
+
+
+-- | How 'unit_mux_completion_run_killed' ends the mux.  Either way, the mux
+-- cancels its mini-protocols, then writes its final status, then traces it.
+data MuxEnd =
+    EndFailed
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux becomes
+    -- 'Mx.Failed' with its exception and traces 'Mx.TraceState' 'Mx.Dead'.
+  | EndStopped
+    -- ^ The test calls 'Mx.stop'.  The mux becomes 'Mx.Stopped' and traces
+    -- 'Mx.TraceStopped'.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The result of a mini-protocol's completion action does not change once
+-- it was returned, also when the thread which runs the mux is killed after
+-- the mux has ended.
+--
+-- When the thread which runs 'Mx.run' gets an asynchronous exception,
+-- 'Mx.run' marks the mux 'Mx.Failed' with it, so that no completion action
+-- blocks forever.  But the mux may have ended already: after it writes its
+-- final status, the thread still traces and closes the mux's job pool before
+-- 'Mx.run' returns.  A kill in that window must leave the status alone.
+-- Otherwise a completion action which returned 'Mx.Shutdown' with
+-- 'Mx.Stopped', or with the mux's own failure, would later return it with
+-- the asynchronous exception.
+--
+-- The test uses the tracer to hold the thread in that window:
+--
+-- 1. Mini-protocol @num@ starts and blocks; it never completes.
+-- 2. The test ends the mux, see 'MuxEnd'.
+-- 3. On the trace which follows the final status, the tracer reads @num@'s
+--    completion action and blocks.  The tracer runs in the thread which runs
+--    'Mx.run', so that thread stays in the window.
+-- 4. The test kills the thread with 'cancel', which returns once the thread
+--    has exited, and reads the completion action again.
+--
+-- Both reads must return 'Mx.Shutdown' with the status the mux ended with.
+--
+unit_mux_completion_run_killed
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => MuxEnd
+  -> m Property
+unit_mux_completion_run_killed end = do
+    -- Neither mini-protocol sends or receives anything, so the bearer only
+    -- has to exist.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                        QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns, see
+    -- `unit_mux_completion_after_failure`.
+    completionActionVar <- newEmptyTMVarIO
+    -- The result of the read in step 3.  `Nothing`: the completion action
+    -- had no result yet.
+    sampleVar <- newEmptyTMVarIO
+    -- Nothing sets this: `num`, and the tracer after step 3, block on it
+    -- until they are killed.
+    blockVar <- newTVarIO False
+    let -- The trace which follows the final status: `Mx.Dead` for
+        -- `EndFailed`, `Mx.TraceStopped` for `EndStopped`.
+        tracers = Mx.nullTracers {
+              Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+                Mx.TraceState Mx.Dead -> sampleCompletion
+                Mx.TraceStopped       -> sampleCompletion
+                _                     -> return ()
+            }
+          where
+            -- Step 3, in the thread which runs `Mx.run`.  Only the first call
+            -- reads the completion action and blocks.  Once killed, `Mx.run`
+            -- traces `Mx.Dead` again; that call finds `sampleVar` full and
+            -- returns at once, so the thread can exit.
+            sampleCompletion :: m ()
+            sampleCompletion = do
+              completion <- atomically $ readTMVar completionActionVar
+              first <- atomically $ do
+                a <- (Just <$> completion) `orElse` pure Nothing
+                tryPutTMVar sampleVar a
+              when first $
+                atomically $ readTVar blockVar >>= check
+    mux <- Mx.new tracers Nothing [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      runningVar <- newEmptyTMVarIO
+      -- Step 1: `num` signals that it runs, then blocks.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \_ -> do
+        atomically $ putTMVar runningVar ()
+        atomically $ readTVar blockVar >>= check
+        return ((), Nothing)
+      atomically $ putTMVar completionActionVar completion
+      -- Step 2: end the mux once `num` runs.
+      atomically $ takeTMVar runningVar
+      case end of
+        EndFailed ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \_ ->
+            throwIO (userError "mini-protocol failed")
+              :: m ((), Maybe BL.ByteString)
+        EndStopped ->
+          Mx.stop mux
+      -- Step 4: once the tracer has read the completion action, kill the
+      -- thread which runs `Mx.run`, and read the completion action again.
+      sampled <- atomically $ readTMVar sampleVar
+      cancel muxA
+      res <- atomically completion
+      -- `SomeException` has no `Eq` instance, so the two reads are compared
+      -- by `show`, which includes the exception the `Shutdown` carries.
+      return $ counterexample ("tried once the mux had ended: " ++ show sampled)
+             $ counterexample ("result: " ++ show res)
+             $      counterexample "an unexpected result once the mux had ended"
+                      (fmap expected sampled == Just True)
+               .&&. counterexample "a different result once run was killed"
+                      (show sampled == show (Just res))
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol which fails the mux, for `EndFailed`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- The mini-protocol never completes, so its result is a `Shutdown` with
+    -- the status the mux ended with.
+    expected :: Either SomeException () -> Bool
+    expected (Left e) = case (end, fromException e) of
+      (EndFailed,  Just (Mx.Shutdown (Just e') Mx.Failed {}))
+                    -> isJust (fromException e' :: Maybe IOException)
+      (EndStopped, Just (Mx.Shutdown Nothing Mx.Stopped))
+                    -> True
+      _             -> False
+    expected Right {} = False
+
+unit_mux_completion_run_killed_iosim :: MuxEnd -> Property
+unit_mux_completion_run_killed_iosim end =
+    once $ runSimOrThrow (unit_mux_completion_run_killed end)
+
+unit_mux_completion_run_killed_io :: MuxEnd -> Property
+unit_mux_completion_run_killed_io end =
+    once $ ioProperty (unit_mux_completion_run_killed end)
+
+
+-- | Where the exception which ends 'Mx.run' in 'unit_mux_run_exception'
+-- comes from.
+data ExceptionSource =
+    TracerOnStart
+    -- ^ The tracer throws on 'Mx.TraceStartEagerly' for a second
+    -- mini-protocol.  The mux traces it while it is 'Mx.Ready', before it
+    -- starts that mini-protocol.
+  | TracerOnKill
+    -- ^ The test kills the mini-protocol's thread, and the tracer throws on
+    -- 'Mx.TraceMiniProtocolKilled'.  The mux traces it while it is
+    -- 'Mx.Stopping'.
+  | MiniProtocolThrows
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux's
+    -- monitor marks the mux 'Mx.Failed' with its exception, and traces
+    -- 'Mx.TraceState' 'Mx.Dead', before it rethrows it.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The mux fails with the exception which ends 'Mx.run', and traces
+-- 'Mx.TraceState' 'Mx.Dead' once.
+--
+-- The mux's monitor marks the mux 'Mx.Failed' with its own exceptions, and
+-- traces 'Mx.Dead', before it throws them.  An exception which a tracer
+-- throws leaves the mux 'Mx.Ready' or 'Mx.Stopping', see 'ExceptionSource',
+-- so 'Mx.run' marks it 'Mx.Failed' and traces 'Mx.Dead'.  Otherwise the
+-- completion action of a mini-protocol which has not completed, and
+-- 'Mx.stopped', would block forever: both block while the mux is 'Mx.Ready'
+-- or 'Mx.Stopping'.  After the monitor's own exceptions, 'Mx.run' must not
+-- trace 'Mx.Dead' again.
+--
+-- Mini-protocol @num@ runs, and never completes.  Once 'Mx.run' has thrown,
+-- the test tries @num@'s completion action and 'Mx.stopped' without
+-- blocking: both must return the exception.
+--
+unit_mux_run_exception
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => ExceptionSource
+  -> m Property
+unit_mux_run_exception source = do
+    -- Nothing is written to `readQueue`, so `num` blocks on `recv` until it
+    -- is killed or cancelled.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                        QueueChannel { writeQueue, readQueue } Nothing
+    -- How many times the mux traced `Mx.Dead`.
+    deadVar <- newTVarIO (0 :: Int)
+    let -- The tracer throws only on the trace which `source` names.  It never
+        -- throws on `Mx.Dead`: `Mx.run` traces it before it rethrows the
+        -- exception, which a second exception would replace.
+        tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              Mx.TraceStartEagerly pnum _
+                | source == TracerOnStart, pnum == failingNum
+                -> throwIO failure
+              Mx.TraceMiniProtocolKilled {}
+                | source == TracerOnKill
+                -> throwIO failure
+              Mx.TraceState Mx.Dead
+                -> atomically $ modifyTVar deadVar succ
+              _ -> return ()
+          }
+    mux <- Mx.new tracers Nothing
+                  [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      tidVar <- newEmptyTMVarIO
+      -- `num` publishes its thread id, then blocks on `recv`.
+      completion <-
+        Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan -> do
+          myThreadId >>= atomically . putTMVar tidVar
+          _ <- Mx.recv chan
+          return ((), Nothing)
+      -- End the mux once `num` runs.  For `TracerOnStart`, `failingNum`
+      -- never starts: the tracer throws first.
+      tid <- atomically $ readTMVar tidVar
+      case source of
+        TracerOnKill ->
+          killThread tid
+        _ ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $
+            \_ -> throwIO failure :: m ((), Maybe BL.ByteString)
+      -- Once `Mx.run` has thrown, the mux has ended, so neither read should
+      -- block.  A read which would block returns `Nothing` instead.
+      muxRes <- waitCatch muxA
+      res <- atomically $ (Just <$> completion) `orElse` pure Nothing
+      st <- atomically $ (Just <$> Mx.stopped mux) `orElse` pure Nothing
+      dead <- readTVarIO deadVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("completion: " ++ show res)
+             $ counterexample ("stopped: " ++ show st)
+             $ counterexample ("Dead traced: " ++ show dead)
+             $      counterexample "run did not throw the exception"
+                      (either isFailure (const False) muxRes)
+               .&&. counterexample "an unexpected completion result"
+                      (maybe False isShutdown res)
+               .&&. counterexample "an unexpected result of stopped"
+                      (maybe False (maybe False isFailure) st)
+               .&&. counterexample "Dead not traced once"
+                      (dead == 1)
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol whose start the tracer fails, for
+    -- `TracerOnStart`, or which throws, for `MiniProtocolThrows`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- The exception which the tracer, or `failingNum`, throws.
+    failure :: IOException
+    failure = userError "failure"
+
+    isFailure :: SomeException -> Bool
+    isFailure e = fromException e == Just failure
+
+    -- `num` never completes, so its result is a `Shutdown` with the mux's
+    -- failure.
+    isShutdown :: Either SomeException () -> Bool
+    isShutdown (Left e)
+      | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+      = isFailure e'
+    isShutdown _ = False
+
+unit_mux_run_exception_iosim :: ExceptionSource -> Property
+unit_mux_run_exception_iosim source =
+    once $ runSimOrThrow (unit_mux_run_exception source)
+
+unit_mux_run_exception_io :: ExceptionSource -> Property
+unit_mux_run_exception_io source =
+    once $ ioProperty (unit_mux_run_exception source)
 
 -- | An initiator mini-protocol started eagerly.
 eagerInitiator :: Mx.MiniProtocolNum -> MiniProtocolInfo Mx.InitiatorMode

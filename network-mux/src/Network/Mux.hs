@@ -76,7 +76,7 @@ import Data.Foldable (traverse_)
 import Data.Int (Int64)
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing, listToMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Monoid.Synchronisation (FirstToFinish (..))
 
 import Control.Applicative
@@ -302,15 +302,33 @@ run Mux { muxMiniProtocols,
                     muxControlCmdQueue
                     muxStatus
         )
-    -- Only handle async exceptions, 'monitor' sets 'muxStatus' before throwing
-    -- an exception.  Setting 'muxStatus' is necessary to resolve a possible
-    -- deadlock of mini-protocol completion action, which blocks while the
-    -- mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').  The job pool
-    -- has cancelled the mini-protocols by then, as 'monitor' does before it
-    -- sets 'Failed', so none completes once the mux has failed.
-    `catch` \(SomeAsyncException e) -> do
-      atomically $ writeTVar muxStatus (Failed $ toException e)
-      traceWith tracer_ $ TraceState Dead
+    -- Before 'monitor' throws or returns, it writes the final status, 'Failed'
+    -- or 'Stopped', and then traces the end of the mux.  So the mux is still
+    -- 'Ready' or 'Stopping' only after an exception which 'monitor' does not
+    -- throw itself, e.g. an asynchronous one, or one a tracer throws.  The mux
+    -- then fails with it.  Otherwise the completion actions of its
+    -- mini-protocols, and 'stopped', would block forever: they block while
+    -- the mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').  The job
+    -- pool has cancelled the mini-protocols by then, as 'monitor' does before
+    -- it writes 'Failed', so none completes once the mux has failed.  A mux
+    -- which has already stopped or failed keeps its status: a completion
+    -- action might have returned it.
+    --
+    -- 'TraceState' 'Dead' follows the status written here.  After an
+    -- asynchronous exception it is traced in any case: the exception might
+    -- have interrupted 'monitor' between the final status and its trace.
+    `catch` \(e :: SomeException) -> do
+      ended <- atomically $ do
+        st <- readTVar muxStatus
+        case st of
+          Ready    -> writeTVar muxStatus (Failed e)
+                   >> pure False
+          Stopping -> writeTVar muxStatus (Failed e)
+                   >> pure False
+          Stopped  -> pure True
+          Failed _ -> pure True
+      when (not ended || isJust (fromException e :: Maybe SomeAsyncException)) $
+        traceWith tracer_ $ TraceState Dead
       throwIO e
   where
 
@@ -1014,8 +1032,8 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
     -- The mux stops or fails only once none of its mini-protocols can
     -- complete any more: it has cancelled them, or none was running.
     -- While the mux is stopping, we wait until it has stopped or failed:
-    -- until then it is not known whether it fails, and with what, and the
-    -- result must not change once it was returned.
+    -- until then it is not known whether it fails, and with what.  So the
+    -- result does not change once it was returned.
     completionAction :: StrictTMVar m (Either SomeException b)
                      -> STM m (Either SomeException b)
     completionAction completionVar = do
@@ -1046,8 +1064,8 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
 -- is a protocol error ('UnexpectedIngress'): the mux terminates.
 --
 -- The result is a STM action to block and wait on the protocol completion.
--- It is safe to call this completion action multiple times: it will always
--- return the same result once the protocol thread completes.
+-- It is safe to call this completion action multiple times: once it has
+-- returned a result, it always returns the same one.
 -- In case the Mux has stopped, either due to an exception or because of a call
 -- to muxStop a `Left Error` will be returned from the STM action.  While the
 -- Mux is stopping, the STM action blocks until it has stopped or failed, so
