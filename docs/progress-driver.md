@@ -3,25 +3,21 @@
 ## Adapter and codec
 
 `Ouroboros.Network.Driver.Progress.progressDriverWithLimits` is an opt-in factory
-around `annotatedDriverWithLimits`. Existing drivers and runners keep their
+around `driverWithLimits`. Existing drivers and runners keep their
 behavior. Protocol states, element values and transport input are generic.
 There is no Leios import, new mux runner, channel-observer API or
 typed-protocols core modification.
 
 The caller supplies a `ProgressCodec`, protocol size and fatal time limits, a
-byte-prefix operation, a physical input-chunk bound, a state-specific receive
-scope acquisition action, a send-completion hook and the ordinary channel.
+physical input-chunk bound, a state-specific receive scope acquisition action,
+a send-completion hook and the ordinary channel.
 Run the resulting driver with the existing peer interpreter. Its opaque
 `ProgressState bytes` carries trailing bytes and their observations. Return
 `progressTrailingBytes` at the usual mux continuation boundary.
 
-The byte representation must form a `Monoid`. The existing size limits
-supply `dataSize`, which must count encoded bytes and be additive under
-concatenation. The supplied prefix operation takes the first requested
-number of encoded bytes (or all input when shorter), preserving the original
-encoding. For lazy bytestrings use `BL.take . fromIntegral`; for strict
-bytestrings use `BS.take . fromIntegral`. The driver uses the same size
-function for read bounds, empty-input detection and trailing-input accounting.
+The existing size limits supply `dataSize`, which must count encoded bytes and
+be additive under concatenation. The driver uses the same size function for
+read bounds, empty-input detection and trailing-input accounting.
 
 The emitter accepts the existing `Codec.Utils.WithByteSpan element` wrapper.
 That utility now belongs to the common `api` component and is re-exported by
@@ -39,12 +35,12 @@ element progress.
 
 A `ProgressCodec` serves both directions. `progressEncode` is an ordinary
 encoder, so sending needs no emitter: the driver writes the encoded message,
-observes its completion and traces it as the annotated driver does.
+observes its completion and traces it as `driverWithLimits` does.
 `progressDecode` takes the emitter of the message it decodes, next to its state
 token, and each decoder continuation closes over it. An emitter retained past
 its message fails with `ProgressScopeClosed` rather than reaching a later reply.
 
-The codec still returns the ordinary final typed message and annotation. That
+The codec still returns the ordinary final typed message. That
 message retains its normal invariants, including any final element vector;
 the terminal handler does remaining accounting rather than ingesting the same
 elements again. Protocol-specific framing, declared counts, hashes, sizes and
@@ -149,18 +145,17 @@ Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time
 is retained for a terminal coincident with the final element. The number of
 spans is bounded by the represented nonempty input bytes; empty reads cannot
-grow the ledger or annotation collector. The adapter skips an empty read and
+grow the ledger. The adapter skips an empty read and
 reads again without yielding, so the channel must block for input rather than
 return empty input repeatedly. Mux channels block until bytes arrive, and the
 socket channel reports an empty read as EOF. Completed scopes clear their
 temporary state.
 
-The existing annotated driver retains its decoding, byte-limit, timeout and
-tracing loops. A small decoder-outcome decorator trims the annotation's input
-at the checked current-message endpoint, excluding the following reply without
-re-encoding. Shared slices can retain an underlying input chunk; the physical
-chunk bound caps that excess for bytestrings. Consumers must account for their
-own retained decoded values, annotations and storage handoffs.
+The existing `driverWithLimits` retains its decoding, byte-limit, timeout and
+tracing loops. A small decoder-outcome decorator checks the current message's
+endpoint, records it as the terminal receipt, and carries the following reply's
+bytes and their observations to the next receive. Consumers must account for
+their own retained decoded values and storage handoffs.
 
 ## Receive lifetime
 
@@ -200,7 +195,7 @@ bounded; the existing decoder guard is not a general callback watchdog.
 ## Validation and consumer integration
 
 The framework driver tests exercise staged CBOR, ordinary mux runners,
-fragmentation, coalescing, original annotations with lazy and strict bytestring
+fragmentation, coalescing, lazy and strict bytestring
 input, pre-callback limits, callback failures, fatal timeouts and cancellation.
 Protocol-specific codec validation and storage ownership remain consumer
 integration responsibilities.

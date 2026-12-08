@@ -59,17 +59,17 @@ tests :: TestTree
 tests = testGroup "Progress adapter"
     [ testProperty "complete elements precede the tail and retain their scope" $
         once $ ioProperty $ bounded fragmented
-    , testProperty "coalesced replies retain separate scopes and original bytes" $
+    , testProperty "coalesced replies retain separate scopes and original byte spans" $
         once $ ioProperty $ bounded coalesced
-    , testProperty "strict byte input preserves fragmented annotations and buffered reply times" $
+    , testProperty "strict byte input preserves fragmented messages and buffered reply times" $
         once $ ioProperty $ bounded strictByteInput
-    , testProperty "annotated driver preserves read times across trailing replies" $
-        once $ ioProperty $ bounded annotatedReadTimes
+    , testProperty "the driver preserves read times across trailing replies" $
+        once $ ioProperty $ bounded trailingReadTimes
     , testProperty "blocked sends are timestamped only after send returns" $
         once $ ioProperty $ bounded blockedSend
     , testProperty "a malformed tail aborts the original scope after useful progress" $
         once $ ioProperty $ bounded malformedTail
-    , testProperty "generated fragmentation and empty chunks preserve elements and annotations" $
+    , testProperty "generated fragmentation and empty chunks preserve elements and messages" $
         forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (fragmentation cuts)
     , testProperty "message, protocol, element, count and input bounds precede callbacks" $
         once $ ioProperty $ bounded progressLimits
@@ -103,13 +103,11 @@ tests = testGroup "Progress adapter"
         Nothing -> counterexample "progress probe timed out" False
         Just p  -> p
 
--- 'Batch' deliberately retains an annotation so the test catches re-encoding
--- instead of preserving the message's actual (possibly non-canonical) bytes.
-data Batch = Batch [Word] BL.ByteString
+newtype Batch = Batch [Word]
   deriving (Eq, Show)
 
 instance NFData Batch where
-    rnf (Batch values raw) = rnf values `seq` rnf raw
+    rnf (Batch values) = rnf values
 
 type BatchProtocol = ReqResp () Batch
 type Emitter = Word64 -> Word64 -> Word -> IO ()
@@ -132,7 +130,7 @@ progressCodec :: (ProgressEmitter IO Word -> IO Emitter)
 progressCodec getEmitter = ProgressCodec
     { progressEncode = \case
         MsgReq () -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 0
-        MsgResp (Batch values _) -> encodeReply values
+        MsgResp (Batch values) -> encodeReply values
         MsgDone -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 2
     , progressDecode = \emitter -> \case
         SingBusy -> do
@@ -150,15 +148,15 @@ progressCodec getEmitter = ProgressCodec
           _ <- CBOR.decodeListLenOf 1
           tag <- CBOR.decodeWord
           case tag of
-            0 -> pure $ Annotator $ \_ -> SomeMessage $ MsgReq ()
-            2 -> pure $ Annotator $ \_ -> SomeMessage MsgDone
+            0 -> pure $ SomeMessage $ MsgReq ()
+            2 -> pure $ SomeMessage MsgDone
             _ -> fail "invalid idle message"
         tok@SingDone -> notActiveState tok
     }
   where
     items :: Emitter -> Int -> Word64 -> [Word] -> Maybe BL.ByteString
           -> IO (DecodeStep BL.ByteString CBOR.DeserialiseFailure IO
-                    (Annotator BL.ByteString (StBusy :: BatchProtocol)))
+                    (SomeMessage (StBusy :: BatchProtocol)))
     items emit count pos acc trailing = do
       next <- stage (Utils.decodeWithByteSpan CBOR.decodeWord)
       supplied <- supply trailing next
@@ -167,9 +165,7 @@ progressCodec getEmitter = ProgressCodec
         let end = pos + fromIntegral localEnd
         emit (pos + fromIntegral start) end value
         if count == 1
-          then pure $ DecodeDone
-                 (Annotator $ \raw -> SomeMessage $ MsgResp $ Batch (reverse (value : acc)) raw)
-                 rest
+          then pure $ DecodeDone (SomeMessage $ MsgResp $ Batch (reverse (value : acc))) rest
           else items emit (count - 1) end (value : acc) rest
 
     stage :: (forall s. CBOR.Decoder s a) -> IO (DecodeStep BL.ByteString CBOR.DeserialiseFailure IO a)
@@ -269,13 +265,13 @@ fragmented = do
     pure $ counterexample (show (before, observed, replies)) $ conjoin
       [ before === []
       , observed === [("A", 5, 24), ("A", 7, 25), ("B", 4, 3)]
-      , replies === [Batch [24, 25] (encodeReply [24, 25]), Batch [3] (encodeReply [3])]
+      , replies === [Batch [24, 25], Batch [3]]
       ]
 
 coalesced :: IO Property
 coalesced = do
-    -- Encode 1 with a longer valid CBOR representation. A re-encoded annotation
-    -- would lose the extra byte. Both replies arrive through one channel read.
+    -- Encode 1 with a longer valid CBOR representation, so its element ends at
+    -- byte 5 rather than 4. Both replies arrive through one channel read.
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
         second = encodeReply [7, 8]
     events <- newTVarIO []
@@ -296,12 +292,12 @@ coalesced = do
     pure $ counterexample (show (observed, replies, count)) $ conjoin
       [ count === 1
       , observed === [("A", 5, 1), ("B", 4, 7), ("B", 5, 8)]
-      , replies === [Batch [1] first, Batch [7, 8] second]
+      , replies === [Batch [1], Batch [7, 8]]
       ]
 
 -- Exercise another byte representation through the same staged CBOR codec.
 -- Conversion belongs to the fixture: the driver only sees strict input and
--- must return strict trailing bytes without changing annotations or read times.
+-- must return strict trailing bytes without changing messages or read times.
 strictByteInput :: IO Property
 strictByteInput = withTimeoutSerial $ \timeoutFn -> do
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
@@ -334,7 +330,7 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
         driver :: Driver BatchProtocol AsClient (ProgressState BS.ByteString) IO
         driver = progressDriverWithLimits nullTracer timeoutFn codec
           (ProtocolSizeLimits (const 1024) (fromIntegral . BS.length))
-          (BS.take . fromIntegral) (ProtocolTimeLimits $ const $ Just 2)
+          (ProtocolTimeLimits $ const $ Just 2)
           4096 (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
     (replies, state) <- runPipelinedPeerWithDriver driver $ PeerPipelined $ twoRequests install
     observed <- atomically $ readTVar events
@@ -345,7 +341,7 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
       case (observed, terminal) of
         ([("A", 1, a), ("B", 7, b), ("B", 8, c)],
          [("A", ra, True), ("B", rb, False)]) -> conjoin
-          [ replies === [Batch [1] first, Batch [7, 8] second]
+          [ replies === [Batch [1], Batch [7, 8]]
           , a === b, b === c, a === receiptObservedAt ra, a === receiptObservedAt rb
           , map receiptBytes [ra, rb] === [5, 5]
           , readCount === 4
@@ -354,12 +350,12 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
           ]
         _ -> property False
   where
-    strictStep :: DecodeStep BL.ByteString failure IO (Annotator BL.ByteString (st :: BatchProtocol))
-               -> IO (DecodeStep BS.ByteString failure IO (Annotator BS.ByteString st))
+    strictStep :: DecodeStep BL.ByteString failure IO a
+               -> IO (DecodeStep BS.ByteString failure IO a)
     strictStep (DecodePartial more) = pure $ DecodePartial $ \input ->
       more (BL.fromStrict <$> input) >>= strictStep
-    strictStep (DecodeDone (Annotator annotate) rest) = pure $
-      DecodeDone (Annotator (annotate . BL.fromStrict)) (BL.toStrict <$> rest)
+    strictStep (DecodeDone message rest) = pure $
+      DecodeDone message (BL.toStrict <$> rest)
     strictStep (DecodeFail failure) = pure $ DecodeFail failure
 
 productionCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
@@ -390,7 +386,6 @@ fixtureDriver :: TimeoutFn IO -> IO (ReceiveScope IO Word)
 fixtureDriver timeoutFn getScope tracer sent =
     progressDriverWithLimits tracer timeoutFn productionCodec
       (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
-      (BL.take . fromIntegral)
       (ProtocolTimeLimits $ const $ Just 2) 4096 (const getScope) (const sent)
 
 -- Exercise the existing mux protocol runner and MiniProtocolCb signature.
@@ -435,8 +430,8 @@ receiveBytes n channel
         Nothing -> fail "unexpected EOF"
         Just bytes -> receiveBytes (n - BL.length bytes) channel
 
-annotatedReadTimes :: IO Property
-annotatedReadTimes = do
+trailingReadTimes :: IO Property
+trailingReadTimes = do
     installed <- newTVarIO quietScope
     events <- newTVarIO []
     terminals <- newTVarIO []
@@ -497,7 +492,7 @@ annotatedReadTimes = do
           , totalReads === 1
           , remaining === [("A", True), ("B", False)]
           , property (a <= da && da < db)
-          , replies === [Batch [1] first, Batch [7, 8] second]
+          , replies === [Batch [1], Batch [7, 8]]
           ]
         _ -> property False
 
@@ -536,9 +531,9 @@ blockedSend = do
             $ \raw -> withTimeoutSerial $ \timeoutFn -> do
               let driver :: Driver BatchProtocol AsServer (ProgressState BL.ByteString) IO
                   driver = fixtureDriver timeoutFn (pure quietScope) nullTracer sent raw
-              sendMessage driver ReflServerAgency (MsgResp (Batch values BL.empty))
+              sendMessage driver ReflServerAgency (MsgResp (Batch values))
               atomically $ putTMVar returnedFirst ()
-              sendMessage driver ReflServerAgency (MsgResp (Batch [2] BL.empty))
+              sendMessage driver ReflServerAgency (MsgResp (Batch [2]))
               ts <- getMonotonicTime
               pure (ts, Nothing)
       atomically $ readTMVar returnedFirst >> readTMVar attemptedSecond
@@ -597,7 +592,6 @@ receiveOne codec scope messageLimit inputLimit fatal channel = withTimeoutSerial
     let driver :: Driver BatchProtocol AsClient (ProgressState BL.ByteString) IO
         driver = progressDriverWithLimits nullTracer timeoutFn codec
           (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
-          (BL.take . fromIntegral)
           (ProtocolTimeLimits $ const fatal)
           (fromIntegral inputLimit) (const $ pure scope) (\_ _ -> pure ()) channel
     void $ recvMessage driver @StBusy ReflServerAgency (initialDState driver)
@@ -616,7 +610,7 @@ fragmentation cuts = do
     replies <- runFixture (atomically $ readTVar installed) install channel
     observed <- atomically $ readTVar events
     pure $ counterexample (show (cuts, replies, observed)) $ conjoin
-      [ replies === [Batch [24, 25] (encodeReply [24, 25]), Batch [1] (encodeReply [1])]
+      [ replies === [Batch [24, 25], Batch [1]]
       , observed === [("A", 5, 24), ("A", 7, 25), ("B", 4, 1)] ]
 
 -- One physical read also contains the following reply. Limits must apply to
