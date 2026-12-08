@@ -20,7 +20,7 @@ module Ouroboros.Network.KeepAlive.Registry
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
-import Data.Set.Strict qualified as Set
+import Data.Set qualified as Set
 
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (assert)
