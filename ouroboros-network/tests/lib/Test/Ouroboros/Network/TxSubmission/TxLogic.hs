@@ -211,6 +211,7 @@ tests =
     , testCaseSteps "nextPeerAction requests other work despite a blocked buffered tx" unit_nextPeerAction_requestsOtherWorkDespiteBlockedBufferedTx
     , testCaseSteps "nextPeerAction submits buffered bodies across a resolved-elsewhere gap" unit_nextPeerAction_submitsBufferedAcrossResolvedGap
     , testProperty "nextPeerAction keeps non-owner txids unacked until resolved" prop_nextPeerAction_nonOwnerWaitsUntilResolved
+    , testProperty "an advertiser doubles a stuck entry's cap its claim delay after the timeout; a bumped entry is claimed without the lease's spacing" prop_nextPeerAction_stuckCap
     , testProperty "a txid request without acks comes only on an empty unacked queue; an ackable prefix is acked with the window room requested" prop_nextPeerAction_blockingOnlyWhenEmpty
     , testProperty "nextPeerAction claims a claimable tx for the best idle advertiser" prop_nextPeerAction_claimsClaimableTx
     , testProperty "nextPeerAction requests no body for a key in flight that the peer re-advertises" prop_nextPeerAction_skipsInFlightReadvertised
@@ -5879,6 +5880,174 @@ unit_nextPeerAction_requestsOtherWorkDespiteBlockedBufferedTx step = do
     _ <- pure (submittingPeer :: PeerAddr)
     pure ()
 
+-- | The cap an entry starts 'prop_nextPeerAction_stuckCap' with: the
+-- policy's, one bumped already, or one a doubling would overflow.
+data StuckCap = BaseCap | BumpedCap | TopCap
+  deriving (Eq, Show)
+
+-- | A peer that advertises an entry leased 'inflightTimeout' ago or
+-- longer, its attempts at the cap, and has nothing else to do, doubles
+-- the cap once its own claim delay has passed as well, and requests the
+-- body; before that it parks until then at the latest.  With another
+-- body to request it requests that one and leaves the cap.  Below the
+-- cap it requests the body of a bumped entry from its claim delay after
+-- the leaseholder's claim, and of any other from its claim delay after
+-- the lease's end, parking until then.  A peer with an attempt of its
+-- own on the entry neither bumps nor requests, and parks for the lease
+-- alone.  A slow peer at its gate does all of the same, parked on the
+-- claimable counter for the gate at the longest.  The shared generation
+-- moves exactly when the cap does.  The claim's age is on and a
+-- millisecond either side of each of those times.
+prop_nextPeerAction_stuckCap
+  :: ArbTxDecisionPolicy
+  -> ArbTxSubmissionConfig
+  -> Property
+prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
+                             (ArbTxSubmissionConfig config) =
+  forAll (elements [BaseCap, BaseCap, BumpedCap, BumpedCap, TopCap]) $
+    \capKind ->
+  forAll arbitrary $ \full ->
+  forAll (frequency [(3, pure Nothing), (1, Just <$> elements [0.05, 0.5, 5])])
+    $ \gate ->
+  forAll (elements [0, 1 :: Double]) $ \score0 ->
+  forAll (elements [0 .. 3 :: Int]) $ \threshold ->
+  forAll (elements [-1, 0, 1 :: Int]) $ \offset ->
+  forAll (frequency [(4, pure False), (1, pure True)]) $ \attempting ->
+  forAll (frequency [(4, pure False), (1, pure True)]) $ \busy ->
+  let
+    policy  = policy0 { interTxSpace = 0.25, inflightTimeout = 0.6
+                      , txsSizeInflightPerPeer = 10000
+                      , txsSizePerBatch = 10000 }
+    spacing = interTxSpace policy
+    period = inflightTimeout policy
+    base    = txInflightMultiplicity policy
+    -- no score, or the policy's maximum: the delay 'peerClaimDelay'
+    -- derives is then at most 'maxPeerClaimDelay'
+    score   = PeerScore (score0 * scoreMax policy) now
+    delay   = peerClaimDelay policy now score
+    -- how long ago the leaseholder claimed
+    age = max 0 $ case threshold of
+      0 -> 0
+      1 -> delay + ms
+      2 -> spacing + delay + ms
+      _ -> period + delay + ms
+      where ms = fromIntegral offset * 0.001
+    cap = case capKind of
+      BaseCap   -> base
+      BumpedCap -> base * 2
+      TopCap    -> maxBound `div` 2 + 1
+    cap' = case capKind of
+      TopCap -> maxBound
+      _      -> cap * 2
+    attempts = if full then cap else cap - 1
+    bumped   = cap > base
+    peer  = 1 :: PeerAddr
+    key   = TxKey 0
+    k     = unTxKey key
+    -- a claimable entry the peer advertises too, when busy
+    key2  = TxKey 1
+    k2    = unTxKey key2
+    sharedState :: SharedTxState PeerAddr TxId
+    sharedState = emptySharedTxState
+      { sharedTxTable = IntMap.fromList $
+          (k, TxEntry
+            { txLease = TxLeased (peer + 1) (addTime (spacing - age) now)
+            , txAttempt = attempts
+            , txDoom = Undoomed
+            , txInSubmission = False
+            , currentMaxInflightMultiplicity = cap
+            })
+          : [ (k2, TxEntry
+                { txLease = TxClaimable (addTime (-100) now)
+                , txAttempt = 0
+                , txDoom = Undoomed
+                , txInSubmission = False
+                , currentMaxInflightMultiplicity = base
+                })
+            | busy ]
+      , sharedTxIdToKey = Map.fromList $
+          (getRawTxId (1 :: TxId), key)
+          : [ (getRawTxId (2 :: TxId), key2) | busy ]
+      , sharedKeyToTxId = IntMap.fromList $ (k, 1) : [ (k2, 2) | busy ]
+      , sharedNextTxKey = 2
+      }
+    keys0 = key : [ key2 | busy ]
+    peerState0 = emptyPeerTxLocalState
+      { peerUnacknowledgedTxIds = StrictSeq.fromList keys0
+      , peerAvailableTxIds = IntMap.fromList [ (unTxKey x, 100) | x <- keys0 ]
+      , peerScore = score
+      -- a slow peer at its gate, when gated
+      , peerTier = maybe FastTier (const SlowTier) gate
+      , peerSlowGate = (`addTime` now) <$> gate
+      }
+    peerInFlight0 = emptyPeerTxInFlight
+      { pifAdvertised = IntSet.fromList (map unTxKey keys0)
+      -- one of the entry's attempts is the peer's own
+      , pifAttempting = if attempting then IntSet.singleton k else IntSet.empty
+      }
+    (action, _, _, sharedState') =
+      nextPeerAction now policy config peer peerState0 peerInFlight0 sharedState
+    capAfter = currentMaxInflightMultiplicity
+                 <$> IntMap.lookup k (sharedTxTable sharedState')
+    bumpsNow = full && not attempting && not busy && age >= period + delay
+    -- from when the peer may claim an attempt below the cap
+    claimAge | bumped    = delay
+             | otherwise = spacing + delay
+    requests = bumpsNow || (not attempting && not full && age >= claimAge)
+    generations = sharedGeneration sharedState' - sharedGeneration sharedState
+    -- the timed wakes the outlook sets: for the claim, at the cap too,
+    -- and for the bump
+    leaseWake = claimAge - age
+    bumpWake  = period + delay - age
+    wakeOwn   = if leaseWake > 0 then Just leaseWake else Nothing
+    -- a park's delay and counter: the gate at the longest, on the
+    -- claimable counter, when gated
+    parked w  = maybe w (min w) gate
+    parkedOwn = case gate of
+      Nothing -> wakeOwn
+      Just g  -> Just (maybe g (min g) wakeOwn)
+    counter   = maybe WakeCounter (const ClaimableCounter) gate
+  in
+    checkCoverage $
+    cover 3 bumpsNow "the cap doubled" $
+    cover 0.5 (bumpsNow && capKind == TopCap) "the cap saturated" $
+    cover 10 (full && not bumpsNow) "parked at the cap" $
+    cover 3 (not full && bumped && age >= delay && age < spacing + delay)
+            "claimed inside the lease's spacing" $
+    cover 3 (not full && not requests) "parked below the cap" $
+    cover 0.5 (isJust gate && bumpsNow) "the cap doubled at the gate" $
+    cover 5 (isJust gate && not requests) "parked at the gate" $
+    cover 1 (isJust gate && attempting && isNothing wakeOwn)
+            "at the gate with its own attempt and no wake of its own" $
+    cover 1 (attempting && full && age >= period + delay)
+            "its own attempt past the bump time" $
+    cover 3 (attempting && not full) "its own attempt below the cap" $
+    cover 1 (busy && full && not attempting && age >= period + delay)
+            "busy past the bump time" $
+    cover 3 (busy && requests) "both bodies requested" $
+    cover 1 (delay > 0 && bumpsNow) "the cap doubled after a claim delay" $
+    cover 3 (not full && not bumped && requests)
+            "claimed after the lease's spacing" $
+    counterexample ("action " ++ show action ++ ", age " ++ show age
+                      ++ ", delay " ++ show delay ++ ", cap " ++ show cap
+                      ++ ", attempts " ++ show attempts
+                      ++ ", gate " ++ show gate) $
+    counterexample "a bump, and nothing else here, wakes the parked peers"
+      (bumpsNow === (generations > 0)) .&&.
+    case action of
+      PeerRequestTxs keys ->
+        keys === [ key | requests ] ++ [ key2 | busy ]
+          .&&. capAfter === Just (if bumpsNow then cap' else cap)
+      _ | busy -> counterexample "the claimable body goes unrequested" False
+      -- nothing of the entry's is the peer's to wait for but the lease
+      PeerDoNothing md c | attempting ->
+        md === parkedOwn .&&. c === counter .&&. capAfter === Just cap
+      PeerDoNothing (Just d) c ->
+        not requests .&&. c === counter .&&. capAfter === Just cap .&&.
+          if full then property (d > 0 && d <= parked bumpWake)
+                  else d === parked leaseWake
+      _ -> property False
+
 -- | A peer that is not the leaseholder and has not buffered the body
 -- waits with the txid unacked until the tx resolves out of the active
 -- table.  After it resolves into 'sharedRetainedTxs' the same
@@ -8542,7 +8711,9 @@ prop_tier_gateParkCounter (ArbTxDecisionPolicy policy0) (NonNegative live0) (Non
         , combinedStateInvariant policy (Map.fromList [ (peer, (ps, pif)), (other, (otherPs, otherPif)) ]) st
         ]
   where
-    policy    = policy0 { txSourceCount = 0 }
+    -- no bump of the live entries' cap inside the scenario
+    policy    = policy0 { txSourceCount = 0
+                        , inflightTimeout = interTxSpace policy0 + 1000000 }
     config    = defaultTxSubmissionConfigV2
     peer      = 1 :: PeerAddr
     other     = 2 :: PeerAddr

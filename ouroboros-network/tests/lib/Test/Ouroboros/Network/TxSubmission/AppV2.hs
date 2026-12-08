@@ -80,7 +80,8 @@ import "quickcheck-monoids" Test.QuickCheck.Monoids
 #endif
 import System.Random (mkStdGen)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (Assertion, assertEqual, testCase)
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure,
+           testCase)
 import Test.Tasty.QuickCheck (testProperty)
 
 
@@ -117,6 +118,10 @@ tests = testGroup "AppV2"
       prop_txSubmission_splitAcknowledgements
   , testProperty "txSubmission/gatedPeer"
                                          prop_txSubmission_gatedPeer
+  , testCase     "txSubmission/stuckCapDoubles"
+                                         unit_txSubmission_stuckCapDoubles
+  , testCase     "txSubmission/stuckCapControl"
+                                         unit_txSubmission_stuckCapControl
   , testProperty "txSubmission/fastTierWired"
                                          prop_txSubmission_fastTierWired
   , testProperty "txSubmission/sizeTolerance"
@@ -1040,6 +1045,92 @@ prop_txSubmission_gatedPeer (GatedPeer stream cadence own delay) =
             -- holder's omission: the release is the only way to the
             -- shared tx while the root streams
           , txInflightMultiplicity = 1, inflightTimeout = fromIntegral cadence }
+      }
+
+-- | A peer fetches a tx whose inflight cap other peers' unanswered
+-- requests fill once the cap has doubled, and all its txs reach the
+-- mempool soon after.  The default policy; four peers leave their
+-- requests unanswered, twice the policy's cap: the policy's two slots go
+-- out a lease's spacing apart, the doubling's two at one instant, and
+-- the next doubling's lets the peer in.
+unit_txSubmission_stuckCapDoubles :: Assertion
+unit_txSubmission_stuckCapDoubles =
+    case stuckCapDeliveries defaultPolicy of
+      Left e -> assertFailure e
+      Right (requests, deliveries) -> do
+        assertEqual ("the requests for the shared tx by instant, from "
+                       ++ show requests)
+                    [[2], [3], [4, 5], [1]]
+                    [ List.sort (map snd g)
+                    | g <- List.groupBy ((==) `on` fst) requests ]
+        assertEqual "peer 1's txs in the mempool"
+                    (Set.fromList stuckCapTxIds)
+                    (Set.fromList (concatMap snd deliveries))
+        assertBool ("peer 1's deliveries: " ++ show deliveries)
+                   (all ((<= Time 3) . fst) deliveries)
+  where
+    defaultPolicy = unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2
+
+-- | The control of 'unit_txSubmission_stuckCapDoubles': with no bump
+-- inside the run, peer 1 waits for the unanswered requests to end.
+unit_txSubmission_stuckCapControl :: Assertion
+unit_txSubmission_stuckCapControl =
+    case stuckCapDeliveries noBump of
+      Left e -> assertFailure e
+      Right (_, deliveries) ->
+        assertBool ("peer 1's deliveries: " ++ show deliveries)
+                   (not (null deliveries) && all ((> Time 5) . fst) deliveries)
+  where
+    noBump = (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2)
+               { inflightTimeout = 1000 }
+
+-- | The txs peer 1 offers in 'stuckCapDeliveries', the shared one first.
+stuckCapTxIds :: [TxId]
+stuckCapTxIds = stuckCapShared : [1001 .. 1005]
+
+-- | The tx the other peers of 'stuckCapDeliveries' advertise as well.
+stuckCapShared :: TxId
+stuckCapShared = 0
+
+-- | The requests for the tx peer 1 advertises first, by time and peer,
+-- and the times at which peer 1's txs reached the mempool, beside four
+-- peers that leave their requests for that tx unanswered for nine
+-- seconds.
+stuckCapDeliveries :: TxDecisionPolicy
+                   -> Either String ([(Time, PeerAddr)], [(Time, [TxId])])
+stuckCapDeliveries policy =
+    case traceResult True tr of
+      Left e  -> Left (show e ++ "\n" ++ ppSayTrace tr)
+      Right _ -> Right
+        ( [ (t, addr)
+          | (t, PeerInboundTrace addr (TraceTxInboundRequestTxs txids)) <- events
+          , shared `elem` txids ]
+        , [ (t, txids)
+          | (t, PeerInboundTrace addr (TraceTxInboundAddedToMempool txids _)) <- events
+          , addr == fetcher ] )
+  where
+    events  = selectTraceEventsDynamicWithTime tr :: [(Time, PeerInboundTraceType)]
+    fetcher = 1 :: PeerAddr
+    shared = stuckCapShared
+    tx i = mkTx i True
+    unanswering = noImpairment { impairBodyDelay = Just 9, impairOmitProb = 1 }
+    travel d = Just (Positive (SmallDelay d))
+    tr = runSimTrace (txSubmissionSimulationSettling 120 Set.empty 0 st)
+    st = TxSubmissionState
+      { peerMap = Map.fromList
+          -- peer 1 advertises after the first two of the others
+          -- requested the tx
+          [ (fetcher, (map tx stuckCapTxIds, travel 0.4, travel 0.4))
+          , (2, ([tx shared], Nothing, Nothing))
+          , (3, ([tx shared], travel 0.02, Nothing))
+          , (4, ([tx shared], travel 0.3, travel 0.3))
+          , (5, ([tx shared], travel 0.3, travel 0.3))
+          ]
+      , peerImpairment = Map.fromList [ (p, unanswering) | p <- [2 .. 5] ]
+      , outboundVersion = maxBound
+      , submissionConfig = defaultTxSubmissionConfigV2
+      , outboundWindows = Map.empty
+      , decisionPolicy = policy
       }
 
 -- | How far a body's size is from the advertised one, in bytes, and

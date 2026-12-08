@@ -69,8 +69,8 @@ data PeerActionContext peeraddr txid tx = PeerActionContext {
     pacTier         :: !PeerTier
   }
 
--- | Decision produced by 'pickPeerActionChoice'; consumed by
--- 'applyPeerActionChoice' to compute the resulting state updates.
+-- | Decision produced by 'pickPeerActionChoice'; 'nextPeerActionWithMode'
+-- computes the resulting state updates.
 --
 data PeerActionChoice peeraddr =
     -- | Submit the buffered bodies for the given tx keys to the mempool.
@@ -88,6 +88,9 @@ data PeerActionChoice peeraddr =
     -- tier's wait while its gate holds a txid request, the wake counter
     -- otherwise.
   | ChooseDoNothing !(Maybe DiffTime) !ParkCounter
+    -- | Bump the stuck entries the peer advertises
+    -- ('bumpAdvertisedEntries') and choose again.
+  | ChooseBumpAdvertised
 
 -- | Build a precomputed context for selecting the next action for a peer.
 --
@@ -179,7 +182,9 @@ nextPeerActionPipelined = nextPeerActionWithMode AllowPipelinedTxIdRequests
 -- fetch, tx submission for bodies buffered locally by this peer, and txid ack/request
 -- messages.  Before picking an action it runs 'bumpStuckEntries' over this
 -- peer's buffered bodies to raise the inflight cap on entries whose
--- leaseholder has stalled, letting other peers claim them on their next pass.
+-- leaseholder has stalled, letting other peers claim them on their next
+-- pass.  A peer left with nothing to do does the same for the keys it
+-- advertises ('bumpAdvertisedEntries') and chooses again.
 -- Threads the per-peer 'PeerTxInFlight' counters.
 nextPeerActionWithMode :: Ord peeraddr
                        => TxIdRequestMode
@@ -192,10 +197,27 @@ nextPeerActionWithMode :: Ord peeraddr
                        -> SharedTxState peeraddr txid
                        -> (PeerAction, PeerTxLocalState tx, PeerTxInFlight, SharedTxState peeraddr txid)
 nextPeerActionWithMode txIdRequestMode now policy config peeraddr peerState peerInFlight sharedState =
-    applyPeerActionChoice ctx (pickPeerActionChoice txIdRequestMode ctx)
+    choose (mkPeerActionContext now policy config peeraddr peerState
+                                peerInFlight sharedState')
   where
-    sharedState' = bumpStuckEntries now policy (peerDownloadedTxs peerState) sharedState
-    ctx = mkPeerActionContext now policy config peeraddr peerState peerInFlight sharedState'
+    sharedState' =
+      bumpStuckEntries now policy (peerDownloadedTxs peerState) sharedState
+
+    choose ctx =
+      case pickPeerActionChoice txIdRequestMode ctx of
+        ChooseSubmit txsToSubmit ->
+          applySubmitChoice ctx txsToSubmit
+        ChooseRequestTxs txsToRequest txsToRequestSize txTable' ->
+          applyRequestTxsChoice ctx txsToRequest txsToRequestSize txTable'
+        ChooseRequestTxIds acknowledgedTxIds txIdsToAcknowledge txIdsToRequest
+                           unacknowledgedTxIds' ->
+          applyRequestTxIdsChoice ctx acknowledgedTxIds txIdsToAcknowledge
+                                  txIdsToRequest unacknowledgedTxIds'
+        ChooseDoNothing wakeDelay park ->
+          applyDoNothingChoice ctx wakeDelay park
+        -- every bump raises a cap, so this ends
+        ChooseBumpAdvertised ->
+          choose ctx { pacSharedState = bumpAdvertisedEntries ctx }
 
 -- | Pick which action to perform next.
 --
@@ -240,12 +262,16 @@ pickPeerActionChoice txIdRequestMode ctx
           | otherwise -> waitGate gateUntil
 
   | otherwise =
-      ChooseDoNothing wakeDelay WakeCounter
+      idle (ChooseDoNothing wakeDelay WakeCounter)
   where
     noBuffered = IntMap.null (peerDownloadedTxs (pacPeerState ctx))
 
-    -- one pass over the advertised keys, for the wake and the gate's park
-    (anyLive, claimWake) = advertisedOutlook ctx
+    -- one pass over the advertised keys, for the wake, the gate's park
+    -- and the bump
+    (anyLive, claimWake, bumpDue) = advertisedOutlook ctx
+
+    -- with nothing else to do, a bump comes before a park
+    idle park = if bumpDue then ChooseBumpAdvertised else park
     wakeDelay = nextWakeDelay ctx claimWake
 
     -- Wait for the gate, or less for a timed claim or bump, parked on the
@@ -259,30 +285,13 @@ pickPeerActionChoice txIdRequestMode ctx
     -- peer's accept may be what lets it submit that body, and the gate is
     -- only meant to space txid requests.
     waitGate gateUntil =
-        ChooseDoNothing (Just delay) park
+        idle (ChooseDoNothing (Just delay) park)
       where
         gateDelay = gateUntil `diffTime` pacNow ctx
         delay     = maybe gateDelay (min gateDelay) wakeDelay
         park | not noBuffered = WakeCounter
              | anyLive        = ClaimableCounter
              | otherwise      = NoCounter
-
--- | Execute a chosen peer action and compute resulting state updates
-applyPeerActionChoice :: PeerActionContext peeraddr txid tx
-                      -> PeerActionChoice peeraddr
-                      -> (PeerAction, PeerTxLocalState tx, PeerTxInFlight, SharedTxState peeraddr txid)
-applyPeerActionChoice ctx choice =
-  case choice of
-       ChooseSubmit txsToSubmit ->
-         applySubmitChoice ctx txsToSubmit
-       ChooseRequestTxs txsToRequest txsToRequestSize txTable' ->
-         applyRequestTxsChoice ctx txsToRequest txsToRequestSize txTable'
-       ChooseRequestTxIds acknowledgedTxIds txIdsToAcknowledge txIdsToRequest
-                          unacknowledgedTxIds' ->
-         applyRequestTxIdsChoice ctx acknowledgedTxIds txIdsToAcknowledge txIdsToRequest
-                                 unacknowledgedTxIds'
-       ChooseDoNothing wakeDelay park ->
-         applyDoNothingChoice ctx wakeDelay park
 
 -- | The slow tier's gate on a txid request: the time it opens, when the
 -- peer is slow and the gate set by the previous request for txids has
@@ -692,29 +701,36 @@ pickRequestTxIdsAction txIdRequestMode ctx@PeerActionContext { pacConfig, pacPee
             (fromIntegral (maxNumTxIdsToRequest pacConfig) - numOfRequested)
 
 -- | What the keys this peer advertises hold for it, in one pass over
--- them: whether any has a live entry, and the earliest claim-ready time
--- after now among those entries.
+-- them: whether any has a live entry, the earliest time after now at
+-- which one of those entries is claim-ready or this peer may bump it
+-- ('advertisedBumpAt'), and whether it may bump one now.
 advertisedOutlook :: PeerActionContext peeraddr txid tx
-                  -> (Bool, Maybe Time)
-advertisedOutlook PeerActionContext { pacNow, pacClaimDelay, pacPeerInFlight, pacSharedState } =
-    IntSet.foldl' step (False, Nothing) (pifAdvertised pacPeerInFlight)
+                  -> (Bool, Maybe Time, Bool)
+advertisedOutlook PeerActionContext { pacNow, pacPolicy, pacClaimDelay
+                                    , pacPeerInFlight, pacSharedState } =
+    IntSet.foldl' step (False, Nothing, False) (pifAdvertised pacPeerInFlight)
   where
-    step (!live, !acc) k =
+    step (!live, !acc, !due) k =
       case IntMap.lookup k (sharedTxTable pacSharedState) of
-        Just txEntry -> (True, minMaybe acc (futureClaimWake txEntry))
-        Nothing      -> (live, acc)
+        Nothing      -> (live, acc, due)
+        Just txEntry ->
+          let !acc' = minMaybe acc (futureClaimWake txEntry) in
+          case advertisedBumpAt pacPolicy pacClaimDelay pacPeerInFlight k
+                                txEntry of
+            Nothing              -> (True, acc', due)
+            Just bumpAt
+              | bumpAt <= pacNow -> (True, acc', True)
+              | otherwise        -> (True, minMaybe acc' (Just bumpAt), due)
 
     futureClaimWake txEntry =
-      let claimWake = txClaimReadyAt pacClaimDelay txEntry in
+      let claimWake = txClaimReadyAt pacPolicy pacClaimDelay txEntry in
       if claimWake > pacNow then Just claimWake
                             else Nothing
 
 -- | Compute the time delay until the peer should next wake to check for
--- work, from the outlook's claim wake ('advertisedOutlook'): the earlier
--- of that and the earliest bump-ready time among the txs this peer holds
--- buffered.  Scoped to 'peerDownloadedTxs' to match 'bumpStuckEntries':
--- only peers with the body buffered can issue a bump, so non-buffering
--- peers don't schedule wakes for entries they can't touch.
+-- work, from the outlook's wake ('advertisedOutlook'): the earlier of
+-- that and the earliest bump-ready time among the txs this peer holds
+-- buffered.
 nextWakeDelay :: PeerActionContext peeraddr txid tx
               -> Maybe Time
               -> Maybe DiffTime
@@ -763,16 +779,36 @@ stuckBumpReadyAt policy =
 
 -- | The time at which an entry would become eligible for an inflight cap
 -- bump, or 'Nothing' if the entry is not bump-eligible at all (e.g. the
--- entry is unleased, the cap is not the bottleneck, or submission is
--- already underway).
+-- entry is unleased, the cap is not the bottleneck or cannot grow, or
+-- submission is already underway).
 stuckBumpEligibleAt :: TxDecisionPolicy -> TxEntry peeraddr -> Maybe Time
 stuckBumpEligibleAt policy
                     entry@TxEntry { txLease = TxLeased _ leaseUntil
                                   , currentMaxInflightMultiplicity = cap }
   | txAttempt entry >= cap
+    -- a cap at 'maxBound' cannot grow: this ends the 'choose' loop of
+    -- 'nextPeerActionWithMode', which bumps while the entry is eligible
+  , cap < maxBound
   , not (txInSubmission entry)
   = Just (stuckBumpReadyAt policy leaseUntil)
 stuckBumpEligibleAt _ _ = Nothing
+
+-- | The time from which a peer that advertises an entry may bump its cap:
+-- its claim delay after the entry becomes bump-eligible, so that among
+-- the peers that only advertise it one without a score bumps first; a
+-- peer holding the body bumps without the delay.  'Nothing' for an entry
+-- the peer itself attempts.
+advertisedBumpAt :: TxDecisionPolicy
+                 -> DiffTime
+                 -> PeerTxInFlight
+                 -> Int
+                 -> TxEntry peeraddr
+                 -> Maybe Time
+advertisedBumpAt policy claimDelay peerInFlight k entry
+  | Just bumpAt <- stuckBumpEligibleAt policy entry
+  , k `IntSet.notMember` pifAttempting peerInFlight
+  = Just $! addTime claimDelay bumpAt
+  | otherwise = Nothing
 
 -- | Future wake time at which an entry would become eligible for a cap bump.
 --
@@ -786,12 +822,9 @@ nextStuckBumpWake now policy entry
   = Just bumpAt
 nextStuckBumpWake _ _ _ = Nothing
 
--- | Sweep the txs this peer has buffered locally and bump any whose lease
--- has been held past 'inflightTimeout'. The leaseholder is in the best
--- position to detect that it is holding others up: its 'peerDownloadedTxs'
--- is small (usually empty) so the sweep is cheap, and any tx it has buffered
--- is one it has at some point claimed itself.  Note that bumps will only
--- happen for downloaded TXs.
+-- | Sweep the txs this peer has buffered locally and bump any whose
+-- lease has been held past 'inflightTimeout'.  A bump doubles the entry's
+-- cap.
 --
 -- 'sharedGeneration' is bumped when entries change so other peers wake out
 -- of 'awaitPark' and re-evaluate eligibility under the new cap.
@@ -802,36 +835,57 @@ bumpStuckEntries :: forall peeraddr txid tx.
                  -> SharedTxState peeraddr txid
                  -> SharedTxState peeraddr txid
 bumpStuckEntries now policy downloadedTxs st =
-    if anyBumped
-       then st { sharedTxTable    = txTable',
-                 sharedGeneration = sharedGeneration st + 1,
-                 sharedRevision   = sharedRevision st + 1,
-                 sharedClaimable  = sharedClaimable st + 1 }
-       else st
+    if anyBumped then bumpedSharedState st txTable' else st
   where
     (anyBumped, txTable') =
       IntMap.foldlWithKey' bumpOne (False, sharedTxTable st) downloadedTxs
     bumpOne (!changed, !tbl) k _tx
-      | Just entry  <- IntMap.lookup k tbl
-      , Just entry' <- bumpCurrentMaxIfStuck entry
-      = (True, IntMap.insert k entry' tbl)
+      | Just entry <- IntMap.lookup k tbl
+      , Just bumpAt <- stuckBumpEligibleAt policy entry
+      , now >= bumpAt
+      = (True, IntMap.insert k (bumpEntryCap entry) tbl)
       | otherwise = (changed, tbl)
 
-    -- Bump 'currentMaxInflightMultiplicity' by one when the leaseholder
-    -- has held the lease past 'inflightTimeout' without anyone reaching
-    -- submission, and the cap is the bottleneck preventing another peer
-    -- from joining.  Returns 'Nothing' when no bump was warranted.
-    bumpCurrentMaxIfStuck :: TxEntry peeraddr -> Maybe (TxEntry peeraddr)
-    bumpCurrentMaxIfStuck entry@TxEntry { currentMaxInflightMultiplicity = cap }
-      | Just bumpAt <- stuckBumpEligibleAt policy entry
-      , now >= bumpAt
-      = Just entry { currentMaxInflightMultiplicity = cap + 1 }
-    bumpCurrentMaxIfStuck _ = Nothing
+-- | Bump the entries this peer advertises that it may bump now
+-- ('advertisedBumpAt').
+bumpAdvertisedEntries :: PeerActionContext peeraddr txid tx
+                      -> SharedTxState peeraddr txid
+bumpAdvertisedEntries PeerActionContext { pacNow, pacPolicy, pacClaimDelay
+                                        , pacPeerInFlight, pacSharedState } =
+    bumpedSharedState pacSharedState $
+      IntSet.foldl' bumpOne (sharedTxTable pacSharedState)
+                    (pifAdvertised pacPeerInFlight)
+  where
+    bumpOne !tbl k
+      | Just entry <- IntMap.lookup k tbl
+      , Just bumpAt <- advertisedBumpAt pacPolicy pacClaimDelay
+                                        pacPeerInFlight k entry
+      , pacNow >= bumpAt
+      = IntMap.insert k (bumpEntryCap entry) tbl
+      | otherwise = tbl
+
+-- | Double 'currentMaxInflightMultiplicity', up to 'maxBound'.
+bumpEntryCap :: TxEntry peeraddr -> TxEntry peeraddr
+bumpEntryCap entry@TxEntry { currentMaxInflightMultiplicity = cap } =
+    entry { currentMaxInflightMultiplicity =
+              if cap > maxBound `div` 2 then maxBound
+                                        else max (cap + 1) (cap * 2) }
+
+-- | The shared state with the table of bumped entries, its counters moved
+-- so parked peers re-evaluate.
+bumpedSharedState :: SharedTxState peeraddr txid
+                  -> IntMap.IntMap (TxEntry peeraddr)
+                  -> SharedTxState peeraddr txid
+bumpedSharedState st txTable' =
+    st { sharedTxTable    = txTable',
+         sharedGeneration = sharedGeneration st + 1,
+         sharedRevision   = sharedRevision st + 1,
+         sharedClaimable  = sharedClaimable st + 1 }
 
 -- | Determine if a tx is eligible for this peer to request.
 --
 -- A tx is selectable if it can be claimed or is already owned by this peer
--- and this peer's score-derived claim delay has elapsed.
+-- and this peer's score-derived claim delay has elapsed ('txClaimReadyAt').
 --
 -- Callers iterate candidates from the peer's own 'peerAvailableTxIds', so
 -- the "this peer advertises @txKey@" precondition is established by the
@@ -842,7 +896,7 @@ txSelectable :: forall peeraddr txid tx.
              -> TxKey
              -> TxEntry peeraddr
              -> Bool
-txSelectable PeerActionContext { pacNow, pacPeerAddr, pacClaimDelay
+txSelectable PeerActionContext { pacNow, pacPolicy, pacPeerAddr, pacClaimDelay
                                , pacPeerInFlight }
              (TxKey k)
              txEntry
@@ -850,7 +904,7 @@ txSelectable PeerActionContext { pacNow, pacPeerAddr, pacClaimDelay
   | txPeerHasAttempt = False
   | txAttempt txEntry >= currentMaxInflightMultiplicity txEntry = False
   | txOwnedByPeer txEntry = True
-  | otherwise = txClaimReadyAt pacClaimDelay txEntry <= pacNow
+  | otherwise = txClaimReadyAt pacPolicy pacClaimDelay txEntry <= pacNow
   where
     txOwnedByPeer :: TxEntry peeraddr -> Bool
     txOwnedByPeer TxEntry { txLease = TxLeased owner _ } = owner == pacPeerAddr
@@ -954,14 +1008,22 @@ applyPeerEvents policy@TxDecisionPolicy { scoreMax, scoreAcceptDecrement }
       peerScore { peerScoreValue = final, peerScoreTs = now }
 {-# INLINE applyPeerEvents #-}
 
-txClaimReadyAt :: DiffTime -> TxEntry peeraddr -> Time
-txClaimReadyAt claimDelay TxEntry { txLease } =
+-- | The time from which a peer with the given claim delay, not the
+-- leaseholder, may claim an attempt on the entry.
+txClaimReadyAt :: TxDecisionPolicy -> DiffTime -> TxEntry peeraddr -> Time
+txClaimReadyAt policy claimDelay
+               TxEntry { txLease, currentMaxInflightMultiplicity } =
     addTime claimDelay claimableAt
   where
     claimableAt =
       case txLease of
-        TxLeased _ leaseUntil -> leaseUntil
-        TxClaimable readyAt   -> readyAt
+        TxLeased _ leaseUntil
+          -- a bumped entry is claimable from the leaseholder's claim on,
+          -- without the lease's 'interTxSpace'
+          | currentMaxInflightMultiplicity > txInflightMultiplicity policy
+                      -> addTime (negate (interTxSpace policy)) leaseUntil
+          | otherwise -> leaseUntil
+        TxClaimable readyAt -> readyAt
 
 -- | Determine if an unacknowledged txid is ready to be acknowledged.
 --

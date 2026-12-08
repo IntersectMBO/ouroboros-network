@@ -147,7 +147,8 @@ data PeerRegistration peeraddr = PeerRegistration {
 -- A tx is either currently leased to a peer until a deadline or it is
 -- unowned and became claimable at a specific time. Peers use their decayed
 -- score as an additional per-peer delay after that claimable time before
--- attempting to steal the lease.
+-- attempting to steal the lease; on an entry whose cap was bumped, after
+-- the leaseholder's claim.
 data TxLease peeraddr = TxLeased !peeraddr !Time
                       | TxClaimable !Time
   deriving stock (Eq, Show, Generic)
@@ -220,9 +221,9 @@ data TxEntry peeraddr = TxEntry {
     -- | Effective per-tx inflight multiplicity cap.
     --
     -- Initialised from 'txInflightMultiplicity' of the policy when the
-    -- entry is created, and bumped by one when a peer's attempt sits past
-    -- 'inflightTimeout' without reaching submission, allowing another
-    -- peer to attempt in parallel.
+    -- entry is created, and doubled when a peer's attempt sits past
+    -- 'inflightTimeout' without reaching submission, allowing other
+    -- peers to attempt in parallel.
     currentMaxInflightMultiplicity :: !Int
   }
   deriving stock (Eq, Show, Generic)

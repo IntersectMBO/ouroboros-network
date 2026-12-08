@@ -107,11 +107,12 @@ data TxDecisionPolicy = TxDecisionPolicy {
       interTxSpace                   :: !DiffTime,
       -- ^ space between actual requests for the same TX. This the time a peer has soul ownership
       -- of their TX lease. When it expires other peers may issue additional requests.
+      -- An entry whose cap was bumped has no such space.
 
       inflightTimeout                :: !DiffTime,
       -- ^ Maximum time a peer's attempt may sit between claim and
       -- entering submission before the per-entry inflight-multiplicity
-      -- cap is bumped, allowing another peer to attempt in parallel.
+      -- cap is doubled, allowing other peers to attempt in parallel.
       maxPeerClaimDelay              :: !DiffTime,
       -- ^ Maximum delay penalty for poor performing peers.
 
