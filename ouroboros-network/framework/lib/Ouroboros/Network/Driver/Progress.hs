@@ -191,23 +191,34 @@ progressDriverWithLimits
   -- ^ Send-completion observation after ordinary channel send returns.
   -> Channel m bytes
   -> Driver ps pr (ProgressState bytes) m
-progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunkLimit getScope sent channel = Driver
+progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunkLimit getScope sent
+                         channel@Channel { send = channelSend } = Driver
     { initialDState = ProgressState Nothing Seq.empty
-    , sendMessage = \agency msg -> do
-        let output = channel { send = \bytes -> mask $ \restore -> do
-              restore (send channel bytes)
-              observedAt <- getMonotonicTime
-              sent (AnyMessage msg) observedAt }
-            codec = buildCodec (\_ -> throwIO ProgressScopeClosed)
-        sendMessage (annotatedDriverWithLimits tracer timeoutFn codec sizes times output :: Driver ps pr (Maybe bytes) m) agency msg
+    , sendMessage = send
     , recvMessage = receive
     }
   where
+    send :: forall (st :: ps) (st' :: ps).
+            (StateTokenI st, StateTokenI st', ActiveState st)
+         => WeHaveAgencyProof pr st
+         -> Message ps st st' -> m ()
+    send agency msg = sendMessage (annotatedDriver codec output) agency msg
+      where
+        -- Send encoding must not invoke the emitter.
+        codec = buildCodec (\_ -> throwIO ProgressScopeClosed)
+        -- Observe completion after the ordinary channel send returns.
+        output = channel { send = \bytes -> mask $ \restore -> do
+          restore (channelSend bytes)
+          observedAt <- getMonotonicTime
+          sent (AnyMessage msg) observedAt }
+
     byteLength :: bytes -> Word64
     byteLength = fromIntegral . dataSize sizes
 
     receive :: forall (st :: ps). (StateTokenI st, ActiveState st)
-            => TheyHaveAgencyProof pr st -> ProgressState bytes -> m (SomeMessage st, ProgressState bytes)
+            => TheyHaveAgencyProof pr st
+            -> ProgressState bytes
+            -> m (SomeMessage st, ProgressState bytes)
     receive agency (ProgressState trailing spans) = mask $ \restore -> do
         let supplied = maybe 0 byteLength trailing
         -- Allocate private bookkeeping before taking scope ownership. Once
@@ -220,74 +231,13 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
             messageLimit = min (widen (progressMessageBytes configured))
               (fromIntegral (sizeLimitForState sizes (stateToken @st)))
             limits = configured { progressMessageBytes = fromIntegral messageLimit }
-        let abort err = do
-              owned <- atomically $ do
-                state <- readTVar stateVar
-                case inputPhase state of
-                  Closed -> pure False
-                  _      -> writeTVar stateVar closedState >> pure True
-              when owned (receiveAbort scope err)
-              throwIO (err :: SomeException)
-            emit element@(WithByteSpan (_, rawStart, rawEnd)) = mask_ $ do
-              (index, observedAt) <- atomically $ do
-                state <- readTVar stateVar
-                ensureReceiving state
-                when (rawStart < 0 || rawEnd <= rawStart) $
-                  throwSTM (InvalidProgressRange rawStart rawEnd)
-                let start = fromIntegral rawStart
-                    end = fromIntegral rawEnd
-                when (start < cursorOffset state) $
-                  throwSTM (InvalidProgressRange rawStart rawEnd)
-                when (end > messageLimit) $
-                  throwSTM (ProgressMessageLimit end messageLimit)
-                when (end - start > widen (progressElementBytes limits)) $
-                  throwSTM (ProgressElementLimit (end - start) (widen (progressElementBytes limits)))
-                when (elementCount state >= progressElements limits) $
-                  throwSTM (ProgressCountLimit (progressElements limits))
-                (at, next) <- either throwSTM pure (advance end state)
-                writeTVar stateVar next { elementCount = elementCount state + 1 }
-                pure (elementCount state, at)
-              receiveProgress scope (ProgressEvent index observedAt element)
-            input = channel { recv = mask $ \restoreRead -> do
-              receiveAwaitInput scope
-              let readNonempty = do
-                    bytes <- restoreRead (recv channel)
-                    case byteLength <$> bytes of
-                      Just 0 -> do
-                        -- A channel returning empty input without blocking must
-                        -- not starve the fatal timeout or async cancellation.
-                        restoreRead yield
-                        readNonempty
-                      Just len -> do
-                        when (len > widen chunkLimit) (throwIO (ProgressInputLimit len (widen chunkLimit)))
-                        receiveInputStarting scope
-                        observedAt <- getMonotonicTime
-                        atomically $ do
-                          state <- readTVar stateVar
-                          ensureReceiving state
-                          -- Both limits are Word32, and suppliedBytes has
-                          -- already passed this widened sum bound. No Word64
-                          -- addition here can approach overflow.
-                          let total = suppliedBytes state + len
-                              bound = min maximumCounter (messageLimit + widen chunkLimit)
-                          when (total > bound) (throwSTM (ProgressInputLimit total bound))
-                          writeTVar stateVar state
-                            { suppliedBytes = total
-                            , inputSpans = inputSpans state |> InputObservation (fromIntegral len) observedAt }
-                        receiveInput scope (InputObservation (fromIntegral len) observedAt)
-                        pure bytes
-                      Nothing -> pure Nothing
-              readNonempty }
-            codec0 = buildCodec emit
-            codec = codec0 { decode = \tok -> decode codec0 tok >>= finishStep stateVar limits }
-            delegate :: Driver ps pr (Maybe bytes) m
-            delegate = annotatedDriverWithLimits tracer timeoutFn codec sizes times input
-        (do
+            driver = annotatedDriver (codec stateVar scope limits) (input stateVar scope limits)
+        flip catch (abort stateVar scope) $ do
           when (chunkLimit == 0 || supplied > widen chunkLimit || supplied > maximumCounter
                 || sum (fmap (widen . inputBytes) spans) /= supplied) (throwIO InvalidProgressTrailing)
           receiveStarted scope
           mapM_ (receiveInput scope) spans
-          (message, _) <- restore (recvMessage delegate agency trailing)
+          (message, _) <- restore (recvMessage driver agency trailing)
           (receipt, next) <- atomically $ do
             state <- readTVar stateVar
             case inputPhase state of
@@ -295,32 +245,139 @@ progressDriverWithLimits tracer timeoutFn buildCodec sizes takeBytes times chunk
               _                    -> throwSTM ProgressScopeClosed
           receiveComplete scope receipt (maybe False ((> 0) . byteLength) (progressTrailingBytes next))
           atomically $ writeTVar stateVar closedState
-          pure (message, next)) `catch` abort
-    -- Decorate decoder outcomes; the existing driver retains its input,
-    -- annotation, timeout, tracing and final protocol-size-check loops.
-    finishStep :: forall (st :: ps).
-                  StrictTVar m (InputState bytes) -> ProgressLimits
-               -> DecodeStep bytes failure m (Annotator bytes st)
-               -> m (DecodeStep bytes failure m (Annotator bytes st))
-    finishStep stateVar limits step = case step of
-      DecodePartial more -> pure $ DecodePartial $ \bytes ->
-        more bytes >>= finishStep stateVar limits
-      DecodeFail failure -> pure (DecodeFail failure)
-      DecodeDone (Annotator annotate) rest -> do
-        consumed <- atomically $ do
-          state <- readTVar stateVar
-          ensureReceiving state
-          let remaining = maybe 0 byteLength rest
-          when (remaining > suppliedBytes state) (throwSTM InvalidProgressTrailing)
-          let consumed = suppliedBytes state - remaining
-          when (consumed > widen (progressMessageBytes limits)) $
-            throwSTM (ProgressMessageLimit consumed (widen (progressMessageBytes limits)))
-          (at, next) <- either throwSTM pure (advance consumed state)
-          let receipt = MessageReceipt (fromIntegral consumed) at
-              trailingState = ProgressState rest (inputSpans next)
-          writeTVar stateVar next { inputPhase = Decoded receipt trailingState }
-          pure consumed
-        pure $ DecodeDone (Annotator (annotate . takeBytes consumed)) rest
+          pure (message, next)
+      where
+        -- Close the scope and invoke its abort callback, unless it is already
+        -- closed, then rethrow.
+        abort :: StrictTVar m (InputState bytes)
+              -> ReceiveScope m element
+              -> SomeException
+              -> m b
+        abort stateVar scope err = do
+          owned <- atomically $ do
+            state <- readTVar stateVar
+            case inputPhase state of
+              Closed -> pure False
+              _      -> writeTVar stateVar closedState >> pure True
+          when owned (receiveAbort scope err)
+          throwIO err
+
+        -- The codec bound to this receive: elements are reported through
+        -- 'emit' and decoder outcomes are decorated by 'finishStep'.
+        codec :: StrictTVar m (InputState bytes)
+              -> ReceiveScope m element
+              -> ProgressLimits
+              -> AnnotatedCodec ps failure m bytes
+        codec stateVar scope limits =
+            codec0 { decode = \tok -> decode codec0 tok >>= finishStep stateVar limits }
+          where
+            codec0 = buildCodec (emit stateVar scope limits)
+
+        -- The emitter bound to this receive: check an element against the
+        -- limits and the supplied input before handing it to the scope.
+        emit :: StrictTVar m (InputState bytes)
+             -> ReceiveScope m element
+             -> ProgressLimits
+             -> ProgressEmitter m element
+        emit stateVar scope limits element@(WithByteSpan (_, rawStart, rawEnd)) = mask_ $ do
+          (index, observedAt) <- atomically $ do
+            state <- readTVar stateVar
+            case inputPhase state of
+              Receiving -> pure ()
+              _         -> throwSTM ProgressScopeClosed
+            when (rawStart < 0 || rawEnd <= rawStart) $
+              throwSTM (InvalidProgressRange rawStart rawEnd)
+            let start = fromIntegral rawStart
+                end = fromIntegral rawEnd
+            when (start < cursorOffset state) $
+              throwSTM (InvalidProgressRange rawStart rawEnd)
+            when (end > widen (progressMessageBytes limits)) $
+              throwSTM (ProgressMessageLimit end (widen (progressMessageBytes limits)))
+            when (end - start > widen (progressElementBytes limits)) $
+              throwSTM (ProgressElementLimit (end - start) (widen (progressElementBytes limits)))
+            when (elementCount state >= progressElements limits) $
+              throwSTM (ProgressCountLimit (progressElements limits))
+            (at, next) <- either throwSTM pure (advance end state)
+            writeTVar stateVar next { elementCount = elementCount state + 1 }
+            pure (elementCount state, at)
+          receiveProgress scope (ProgressEvent index observedAt element)
+
+        -- The channel the annotated driver reads in this receive: each
+        -- nonempty read is checked, timestamped and published before it is
+        -- decoded.
+        input :: StrictTVar m (InputState bytes)
+              -> ReceiveScope m element
+              -> ProgressLimits
+              -> Channel m bytes
+        input stateVar scope limits = channel { recv = mask $ \restoreRead -> do
+          receiveAwaitInput scope
+          let readNonempty = do
+                bytes <- restoreRead (recv channel)
+                case byteLength <$> bytes of
+                  Just 0 -> do
+                    -- A channel returning empty input without blocking must
+                    -- not starve the fatal timeout or async cancellation.
+                    restoreRead yield
+                    readNonempty
+                  Just len -> do
+                    when (len > widen chunkLimit) (throwIO (ProgressInputLimit len (widen chunkLimit)))
+                    receiveInputStarting scope
+                    observedAt <- getMonotonicTime
+                    atomically $ do
+                      state <- readTVar stateVar
+                      case inputPhase state of
+                        Receiving -> pure ()
+                        _         -> throwSTM ProgressScopeClosed
+                      -- Both limits are Word32, and suppliedBytes has
+                      -- already passed this widened sum bound. No Word64
+                      -- addition here can approach overflow.
+                      let total = suppliedBytes state + len
+                          bound = min maximumCounter
+                                      (widen (progressMessageBytes limits) + widen chunkLimit)
+                      when (total > bound) (throwSTM (ProgressInputLimit total bound))
+                      writeTVar stateVar state
+                        { suppliedBytes = total
+                        , inputSpans = inputSpans state |> InputObservation (fromIntegral len) observedAt }
+                    receiveInput scope (InputObservation (fromIntegral len) observedAt)
+                    pure bytes
+                  Nothing -> pure Nothing
+          readNonempty }
+
+        -- Decorate decoder outcomes; the existing driver retains its input,
+        -- annotation, timeout, tracing and final protocol-size-check loops.
+        -- Polymorphic in the decoded state, as the codec's 'decode' is.
+        finishStep :: forall (st' :: ps).
+                      StrictTVar m (InputState bytes) -> ProgressLimits
+                   -> DecodeStep bytes failure m (Annotator bytes st')
+                   -> m (DecodeStep bytes failure m (Annotator bytes st'))
+        finishStep stateVar limits step = case step of
+          DecodePartial more -> pure $ DecodePartial $ \bytes ->
+            more bytes >>= finishStep stateVar limits
+          DecodeFail failure -> pure (DecodeFail failure)
+          DecodeDone (Annotator annotate) rest -> do
+            consumed <- atomically $ do
+              state <- readTVar stateVar
+              case inputPhase state of
+                Receiving -> pure ()
+                _         -> throwSTM ProgressScopeClosed
+              let remaining = maybe 0 byteLength rest
+              when (remaining > suppliedBytes state) (throwSTM InvalidProgressTrailing)
+              let consumed = suppliedBytes state - remaining
+              when (consumed > widen (progressMessageBytes limits)) $
+                throwSTM (ProgressMessageLimit consumed (widen (progressMessageBytes limits)))
+              (at, next) <- either throwSTM pure (advance consumed state)
+              let receipt = MessageReceipt (fromIntegral consumed) at
+                  trailingState = ProgressState rest (inputSpans next)
+              writeTVar stateVar next { inputPhase = Decoded receipt trailingState }
+              pure consumed
+            pure $ DecodeDone (Annotator (annotate . takeBytes consumed)) rest
+
+    -- Sending and receiving run the existing annotated driver, each with its
+    -- own codec and channel.
+    annotatedDriver :: AnnotatedCodec ps failure m bytes
+                    -> Channel m bytes
+                    -> Driver ps pr (Maybe bytes) m
+    annotatedDriver codec = annotatedDriverWithLimits tracer timeoutFn codec sizes times
 
 widen :: Word32 -> Word64
 widen = fromIntegral
@@ -331,11 +388,6 @@ maximumCounter = min (fromIntegral (maxBound :: Word)) (fromIntegral (maxBound :
 
 closedState :: InputState bytes
 closedState = InputState 0 0 Nothing Seq.empty 0 Closed
-
-ensureReceiving :: (MonadSTM m, MonadThrow (STM m)) => InputState bytes -> STM m ()
-ensureReceiving state = case inputPhase state of
-  Receiving -> pure ()
-  _         -> throwSTM ProgressScopeClosed
 
 -- Resolve the final byte and discard its processed metadata prefix. Retaining
 -- the endpoint permits a terminal coincident with the final element boundary.
