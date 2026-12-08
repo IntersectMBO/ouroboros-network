@@ -12,7 +12,7 @@
 {-# LANGUAGE TypeOperators         #-}
 
 -- | Opt-in element progress and functional observations around the existing
--- annotated driver. Protocol codecs supply complete-element boundaries;
+-- 'driverWithLimits'. Protocol codecs supply complete-element boundaries;
 -- consumers supply one immutable receive scope per reply.
 -- Rationale (repository-root path): @docs/progress-driver.md@.
 module Ouroboros.Network.Driver.Progress
@@ -126,7 +126,7 @@ data ProgressCodec ps failure m bytes element = ProgressCodec
                       ActiveState st
                    => ProgressEmitter m element
                    -> StateToken st
-                   -> m (DecodeStep bytes failure m (Annotator bytes st))
+                   -> m (DecodeStep bytes failure m (SomeMessage st))
     -- ^ Decode one message incrementally, reporting each complete element to
     -- the given emitter as soon as it is parsed.
   }
@@ -170,7 +170,7 @@ data InputState bytes = InputState
 -- closure. Escaped emitters cannot publish into decoded or closed scopes.
 data InputPhase bytes = Receiving | Decoded !MessageReceipt !(ProgressState bytes) | Closed
 
--- | Receive through 'annotatedDriverWithLimits' with checked progress and
+-- | Receive through 'driverWithLimits' with checked progress and
 -- observations; send and trace as it does, observing send completion.
 -- Physical reads must fit the positive input-chunk bound. The ordinary protocol
 -- size limits must count encoded bytes. Scope acquisition runs masked to protect
@@ -187,7 +187,7 @@ progressDriverWithLimits
      ( MonadMask m, MonadSTM m, MonadThrow (STM m), MonadMonotonicTime m, MonadEvaluate m
      , ShowProxy ps
      , forall (st :: ps) tok. tok ~ StateToken st => Show tok
-     , NFData failure, Show failure, Monoid bytes
+     , NFData failure, Show failure
      )
   => Tracer m (TraceSendRecv ps)
   -> TimeoutFn m
@@ -195,10 +195,6 @@ progressDriverWithLimits
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
   -- retained input. It must be additive under concatenation.
-  -> (Word64 -> bytes -> bytes)
-  -- ^ Take the first requested number of encoded bytes, or the whole
-  -- input when shorter. Must agree with 'dataSize' and preserve the
-  -- original encoding; for lazy bytestrings use @BL.take . fromIntegral@.
   -> ProtocolTimeLimits ps
   -> Word32
   -- ^ Maximum bytes in one physical input chunk, matching the ingress budget.
@@ -213,14 +209,14 @@ progressDriverWithLimits
   -- ^ Send-completion observation after ordinary channel send returns.
   -> Channel m bytes
   -> Driver ps pr (ProgressState bytes) m
-progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit getScope sent
+progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope sent
                          channel@Channel { send = channelSend } = Driver
     { initialDState = ProgressState Nothing Seq.empty
     , sendMessage = send
     , recvMessage = receive
     }
   where
-    -- Encode, send and trace as 'annotatedDriverWithLimits' does, observing
+    -- Encode, send and trace as 'driverWithLimits' does, observing
     -- completion after the ordinary channel send returns.
     send :: forall (st :: ps) (st' :: ps).
             (StateTokenI st, ActiveState st)
@@ -253,10 +249,10 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
               (fromIntegral (sizeLimitForState sizes (stateToken @st)))
             limits = configured { progressMessageBytes = fromIntegral messageLimit }
             driver :: Driver ps pr (Maybe bytes) m
-            driver = annotatedDriverWithLimits
+            driver = driverWithLimits
                        tracer
                        timeoutFn
-                       (annotatedCodec stateVar scope limits)
+                       (scopedCodec stateVar scope limits)
                        sizes
                        times
                        (input stateVar scope limits)
@@ -291,12 +287,12 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
           throwIO err
 
         -- The codec for this receive: its decoder reports elements through
-        -- 'emit', and 'finishStep' decorates the decoder's outcomes.
-        annotatedCodec :: StrictTVar m (InputState bytes)
-                       -> ReceiveScope m element
-                       -> ProgressLimits
-                       -> AnnotatedCodec ps failure m bytes
-        annotatedCodec stateVar scope limits = Codec
+        -- 'emit', and 'finishStep' records where the message ends.
+        scopedCodec :: StrictTVar m (InputState bytes)
+                    -> ReceiveScope m element
+                    -> ProgressLimits
+                    -> Codec ps failure m bytes
+        scopedCodec stateVar scope limits = Codec
           { encode = progressEncode codec
           , decode = \tok -> progressDecode codec (emit stateVar scope limits) tok
                          >>= finishStep stateVar limits
@@ -331,7 +327,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
             pure (elementCount state, at)
           receiveProgress scope (ProgressEvent index observedAt element)
 
-        -- The channel the annotated driver reads in this receive: each
+        -- The channel 'driverWithLimits' reads in this receive: each
         -- nonempty read is checked, timestamped and published before it is
         -- decoded.
         input :: StrictTVar m (InputState bytes)
@@ -372,19 +368,19 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
                   Nothing -> pure Nothing
           readNonempty }
 
-        -- Decorate decoder outcomes; the existing driver retains its input,
-        -- annotation, timeout, tracing and final protocol-size-check loops.
-        -- Polymorphic in the decoded state, as the codec's 'decode' is.
-        finishStep :: forall (st' :: ps).
-                      StrictTVar m (InputState bytes) -> ProgressLimits
-                   -> DecodeStep bytes failure m (Annotator bytes st')
-                   -> m (DecodeStep bytes failure m (Annotator bytes st'))
+        -- Record where the message ends once the decoder finishes;
+        -- 'driverWithLimits' keeps its input, timeout, tracing and final
+        -- protocol-size-check loops.
+        finishStep :: StrictTVar m (InputState bytes)
+                   -> ProgressLimits
+                   -> DecodeStep bytes failure m a
+                   -> m (DecodeStep bytes failure m a)
         finishStep stateVar limits step = case step of
           DecodePartial more -> pure $ DecodePartial $ \bytes ->
             more bytes >>= finishStep stateVar limits
           DecodeFail failure -> pure (DecodeFail failure)
-          DecodeDone (Annotator annotate) rest -> do
-            consumed <- atomically $ do
+          DecodeDone _ rest -> do
+            atomically $ do
               state <- readTVar stateVar
               case inputPhase state of
                 Receiving -> pure ()
@@ -398,8 +394,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
               let receipt = MessageReceipt (fromIntegral consumed) at
                   trailingState = ProgressState rest (inputSpans next)
               writeTVar stateVar next { inputPhase = Decoded receipt trailingState }
-              pure consumed
-            pure $ DecodeDone (Annotator (annotate . takeBytes consumed)) rest
+            pure step
 
 word32to64 :: Word32 -> Word64
 word32to64 = fromIntegral
