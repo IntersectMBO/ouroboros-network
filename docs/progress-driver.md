@@ -148,9 +148,12 @@ callbacks. The adapter has no arbitrary-precision counters.
 Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time
 is retained for a terminal coincident with the final element. The number of
-spans is bounded by the represented nonempty input bytes; empty-read floods
-cannot grow the ledger or annotation collector and remain interruptible by the
-existing fatal timeout. Completed scopes clear their temporary state.
+spans is bounded by the represented nonempty input bytes; empty reads cannot
+grow the ledger or annotation collector. The adapter skips an empty read and
+reads again without yielding, so the channel must block for input rather than
+return empty input repeatedly. Mux channels block until bytes arrive, and the
+socket channel reports an empty read as EOF. Completed scopes clear their
+temporary state.
 
 The existing annotated driver retains its decoding, byte-limit, timeout and
 tracing loops. A small decoder-outcome decorator trims the annotation's input

@@ -33,7 +33,6 @@ module Ouroboros.Network.Driver.Progress
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.DeepSeq (NFData)
 import Control.Monad (when)
-import Control.Monad.Class.MonadFork (MonadFork, yield)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Tracer (Tracer, traceWith)
@@ -185,7 +184,7 @@ data InputPhase bytes = Receiving | Decoded !MessageReceipt !(ProgressState byte
 -- @docs/progress-driver.md#receive-lifetime@.
 progressDriverWithLimits
   :: forall ps (pr :: PeerRole) failure element bytes m.
-     ( MonadMask m, MonadSTM m, MonadThrow (STM m), MonadMonotonicTime m, MonadEvaluate m, MonadFork m
+     ( MonadMask m, MonadSTM m, MonadThrow (STM m), MonadMonotonicTime m, MonadEvaluate m
      , ShowProxy ps
      , forall (st :: ps) tok. tok ~ StateToken st => Show tok
      , NFData failure, Show failure, Monoid bytes
@@ -344,11 +343,11 @@ progressDriverWithLimits tracer timeoutFn codec sizes takeBytes times chunkLimit
           let readNonempty = do
                 bytes <- restoreRead (recv channel)
                 case byteLength <$> bytes of
-                  Just 0 -> do
-                    -- A channel returning empty input without blocking must
-                    -- not starve the fatal timeout or async cancellation.
-                    restoreRead yield
-                    readNonempty
+                  -- An empty read carries no input: read again. This loop
+                  -- relies on 'recv channel' blocking until it has input, as
+                  -- mux's recv does: a 'recv' that kept returning empty input
+                  -- would make it spin.
+                  Just 0 -> readNonempty
                   Just len -> do
                     when (len > word32to64 chunkLimit) (throwIO (ProgressInputLimit len (word32to64 chunkLimit)))
                     receiveInputStarting scope
