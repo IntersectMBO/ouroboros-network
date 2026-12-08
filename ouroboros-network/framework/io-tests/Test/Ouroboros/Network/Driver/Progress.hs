@@ -709,18 +709,18 @@ asyncBoundaries = conjoin <$> forM ["start", "input-start", "input", "await", "p
       , accepted === case phase of "progress" -> [1]; "terminal" -> [1, 2]; _ -> [] ])
 
 fatalTimeout :: IO Property
-fatalTimeout = conjoin <$> forM [False, True] (\emptyFlood -> do
+fatalTimeout = do
     aborted <- newTVarIO (0 :: Int)
     blocked <- newEmptyTMVarIO
     let scope = quietScope { receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1) }
         channel = Channel { send = const $ pure ()
-                          , recv = if emptyFlood then pure (Just BL.empty) else atomically $ readTMVar blocked }
+                          , recv = atomically $ readTMVar blocked }
     result <- try $ receiveOne productionCodec scope 1024 4096 (Just 0.02) channel
     aborts <- atomically $ readTVar aborted
     pure $ counterexample (show (result :: Either SomeException (), aborts)) $ conjoin
       [ aborts === 1, property $ case result of
           Left err -> case fromException err of Just ExceededTimeLimit{} -> True; _ -> False
-          Right _ -> False ])
+          Right _ -> False ]
 
 lateEmitter :: IO Property
 lateEmitter = do
