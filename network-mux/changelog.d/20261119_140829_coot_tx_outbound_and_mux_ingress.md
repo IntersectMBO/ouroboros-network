@@ -22,6 +22,12 @@ For top level release notes, leave all the headers commented out.
   completes first.  It used to return `Shutdown Nothing Stopping` at once,
   which dropped the failure of a mux which then failed, e.g. after
   a mini-protocol was killed, and was not the result later reads returned.
+- When a mini-protocol, the muxer or the demuxer fails, the mux cancels its
+  mini-protocols before its status is `Failed`, as it already did when
+  a mini-protocol was killed.  A mini-protocol which completed in between
+  changed the result of its completion action from `Shutdown (Just e)
+  (Failed e)` to its own.  The mux is `Stopping` until they are cancelled,
+  so `runMiniProtocol` then throws `Shutdown Nothing Stopping`.
 
 <!--
 ### Patch

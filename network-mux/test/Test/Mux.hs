@@ -3,6 +3,7 @@
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE FlexibleContexts           #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE LambdaCase                 #-}
 {-# LANGUAGE NamedFieldPuns             #-}
 {-# LANGUAGE OverloadedStrings          #-}
 #if defined(mingw32_HOST_OS)
@@ -37,7 +38,7 @@ import Data.Functor.Identity (Identity (..))
 import Data.List (dropWhileEnd, nub)
 import Data.List qualified as List
 import Data.Map qualified as M
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Tuple (swap)
 import Data.Word
 import Foreign.C.Error (eCONNRESET, eNETDOWN, ePIPE, errnoToIOError)
@@ -135,6 +136,11 @@ tests =
         , testProperty (show teardown ++ " (IO)")  (unit_mux_completion_in_teardown_io teardown)
         ]
       | teardown <- [minBound .. maxBound] ]
+  , testGroup "completion after a failure" $ concat
+      [ [ testProperty (show failure ++ " (Sim)") (unit_mux_completion_after_failure_iosim failure)
+        , testProperty (show failure ++ " (IO)")  (unit_mux_completion_after_failure_io failure)
+        ]
+      | failure <- [minBound .. maxBound] ]
   , testGroup "unexpected ingress" $ concat
       [ [ testProperty (show ingressCase ++ " (Sim)") (prop_mux_ingress_not_running_iosim ingressCase)
         , testProperty (show ingressCase ++ " (IO)")  (prop_mux_ingress_not_running_io ingressCase)
@@ -4257,6 +4263,201 @@ unit_mux_completion_in_teardown_iosim teardown =
 unit_mux_completion_in_teardown_io :: Teardown -> Property
 unit_mux_completion_in_teardown_io teardown =
     once $ ioProperty (unit_mux_completion_in_teardown teardown)
+
+
+-- | How 'unit_mux_completion_after_failure' fails the mux.  The mux's
+-- monitor handles the failure of a mini-protocol, of the muxer and of the
+-- demuxer separately, so each case tests a different path.
+data FailureCase =
+    FailMiniProtocol
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux fails
+    -- with its exception.
+  | FailDemuxer
+    -- ^ The test puts a single byte on the bearer's read queue.  An SDU
+    -- header is 8 bytes long, so the demuxer cannot decode it, and the mux
+    -- fails with 'Mx.SDUDecodeError'.
+  | FailMuxer
+    -- ^ The bearer's writes throw.  A second mini-protocol sends a byte, the
+    -- muxer's write of that SDU throws, and the mux fails with its exception.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The result of a mini-protocol's completion action does not change once
+-- it was returned, also when the mux fails while the mini-protocol runs.
+--
+-- Once the mux has failed, the completion action of a mini-protocol which
+-- has not completed returns 'Mx.Shutdown' with the mux's failure.  So the mux
+-- must cancel its mini-protocols before its status is 'Mx.Failed': one which
+-- completed later would change that result into its own.
+--
+-- Mini-protocol @num@ runs until the test releases it.  While it runs, the
+-- test fails the mux (see 'FailureCase'), and reads @num@'s completion action
+-- three times:
+--
+-- 1. When the mux has just failed.  The tracer reads it on 'Mx.TraceState'
+--    'Mx.Dead', which the mux traces once its status is 'Mx.Failed'.
+-- 2. In the same tracer call, after it released @num@ and waited up to
+--    @release@ for it to complete.  The tracer runs in the mux's monitor
+--    thread, which waits for it.  A mux which cancelled @num@ only after it
+--    failed would not have cancelled it yet: @num@ would complete, and this
+--    read would return @Right ()@.
+-- 3. Once 'Mx.run' has returned.
+--
+-- All three reads must return 'Mx.Shutdown' with the mux's failure.  Without
+-- the tracer holding the monitor, the same bug is a narrow race: @num@ would
+-- have to complete between the write of 'Mx.Failed' and the cancellation.
+--
+unit_mux_completion_after_failure
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => DiffTime
+  -- ^ How long the tracer waits for the released mini-protocol to complete.
+  -- In IOSim the wait takes simulated time only.  In IO it is a real wait: if
+  -- the released thread is not scheduled within it, the IO variant misses
+  -- a regression, which the IOSim variant still catches.
+  -> FailureCase
+  -> m Property
+unit_mux_completion_after_failure release failure = do
+    -- The test writes to `readQueue` only for `FailDemuxer`.  For
+    -- `FailMuxer`, `failingWrite` makes the bearer's writes throw.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- failingWrite <$>
+      getBearer makeQueueChannelBearer (-1)
+                QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns.  The tracers
+    -- go to `Mx.new` before the action exists, so the tracer reads the action
+    -- from here.
+    completionActionVar <- newEmptyTMVarIO
+    -- `num` completes once this is `True`.
+    releaseVar <- newTVarIO False
+    -- The results of reads 1 and 2 (see above).  `Nothing`: the completion
+    -- action had no result yet.  Stays empty if the tracer never saw
+    -- `Mx.Dead`.
+    samplesVar <- newEmptyTMVarIO
+    let tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              -- Reads 1 and 2.  The monitor traces `Mx.Dead` once the mux is
+              -- `Failed`, and runs this in its own thread, so it does nothing
+              -- else until this returns.
+              Mx.TraceState Mx.Dead -> do
+                completion <- atomically $ readTMVar completionActionVar
+                -- Read 1, without blocking.
+                atFailure <- atomically $
+                  (Just <$> completion) `orElse` pure Nothing
+                -- Release `num`, and wait for it to complete, for at most
+                -- `release`.  A mux which has already cancelled `num` makes
+                -- this wait time out.
+                atomically $ writeTVar releaseVar True
+                _ <- timeout release $ atomically $
+                       completion >>= \case
+                         Left  _ -> retry
+                         Right _ -> pure ()
+                -- Read 2.
+                afterRelease <- atomically $
+                  (Just <$> completion) `orElse` pure Nothing
+                void $ atomically $ tryPutTMVar samplesVar (atFailure, afterRelease)
+              _ -> return ()
+          }
+    mux <- Mx.new tracers Nothing [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      runningVar <- newEmptyTMVarIO
+      -- `num` signals that it runs, then waits to be released.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \_ -> do
+        atomically $ putTMVar runningVar ()
+        atomically $ readTVar releaseVar >>= check
+        return ((), Nothing)
+      atomically $ putTMVar completionActionVar completion
+      -- Fail the mux once `num` runs.
+      atomically $ takeTMVar runningVar
+      case failure of
+        FailMiniProtocol ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \_ ->
+            throwIO (userError "mini-protocol failed")
+              :: m ((), Maybe BL.ByteString)
+        FailDemuxer ->
+          atomically $ writeTBQueue readQueue (BL.pack [0])
+        FailMuxer ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \chan -> do
+            Mx.send chan (BL.pack [0])
+            _ <- Mx.recv chan
+            return ((), Nothing)
+      -- Wait until the mux has ended: it has failed, and the tracer has made
+      -- reads 1 and 2.  Then read 3.
+      muxRes <- waitCatch muxA
+      res <- atomically completion
+      samples <- atomically $ tryReadTMVar samplesVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("tried once the mux had failed: " ++ show samples)
+             $ counterexample ("result: " ++ show res)
+             $ case samples of
+                 Nothing ->
+                   counterexample "not tried once the mux had failed" False
+                 Just (atFailure, afterRelease) ->
+                        counterexample "an unexpected result once the mux had failed"
+                          (fmap expected atFailure == Just True)
+                   .&&. counterexample "a different result after the release"
+                          (fmap expected afterRelease == Just True)
+                   .&&. counterexample "an unexpected result once the mux has ended"
+                          (expected res)
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol which fails the mux, for
+    -- `FailMiniProtocol` and `FailMuxer`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- For `FailMuxer`: the bearer's writes throw, so the muxer dies on the
+    -- first SDU it writes.
+    failingWrite :: Mx.Bearer m -> Mx.Bearer m
+    failingWrite bearer = case failure of
+      FailMuxer -> bearer { Mx.write     = \_ _ _ -> throwIO (userError "write failed")
+                          , Mx.writeMany = \_ _ _ -> throwIO (userError "write failed")
+                          }
+      _         -> bearer
+
+    -- `num` never completes, so each read returns a `Shutdown` with the
+    -- mux's failure: the `userError` which the mini-protocol or the bearer's
+    -- write threw, or the demuxer's `SDUDecodeError`.
+    expected :: Either SomeException () -> Bool
+    expected (Left e)
+      | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+      = case failure of
+          FailMiniProtocol -> isJust (fromException e' :: Maybe IOException)
+          FailMuxer        -> isJust (fromException e' :: Maybe IOException)
+          FailDemuxer      -> case fromException e' of
+                                Just Mx.SDUDecodeError {} -> True
+                                _                         -> False
+    expected _ = False
+
+-- | Waits 1 s for the released mini-protocol, in simulated time.
+unit_mux_completion_after_failure_iosim :: FailureCase -> Property
+unit_mux_completion_after_failure_iosim failure =
+    once $ runSimOrThrow (unit_mux_completion_after_failure 1 failure)
+
+-- | Waits 0.1 s for the released mini-protocol, in real time.
+unit_mux_completion_after_failure_io :: FailureCase -> Property
+unit_mux_completion_after_failure_io failure =
+    once $ ioProperty (unit_mux_completion_after_failure 0.1 failure)
+
+-- | An initiator mini-protocol started eagerly.
+eagerInitiator :: Mx.MiniProtocolNum -> MiniProtocolInfo Mx.InitiatorMode
+eagerInitiator n = MiniProtocolInfo {
+    miniProtocolNum        = n,
+    miniProtocolDir        = Mx.InitiatorDirectionOnly,
+    miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+    miniProtocolCapability = Nothing,
+    miniProtocolStartMode  = Mx.StartEagerly
+  }
 
 
 filler :: Int -> BL.ByteString

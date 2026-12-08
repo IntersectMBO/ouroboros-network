@@ -305,7 +305,9 @@ run Mux { muxMiniProtocols,
     -- Only handle async exceptions, 'monitor' sets 'muxStatus' before throwing
     -- an exception.  Setting 'muxStatus' is necessary to resolve a possible
     -- deadlock of mini-protocol completion action, which blocks while the
-    -- mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').
+    -- mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').  The job pool
+    -- has cancelled the mini-protocols by then, as 'monitor' does before it
+    -- sets 'Failed', so none completes once the mux has failed.
     `catch` \(SomeAsyncException e) -> do
       atomically $ writeTVar muxStatus (Failed $ toException e)
       traceWith tracer_ $ TraceState Dead
@@ -586,6 +588,21 @@ monitor tracers@TracersI {
           -- demuxer and muxer threads
           throwIO e
 
+    -- The mux fails with @e@, the exception of a mini-protocol, the muxer
+    -- or the demuxer.  As in 'miniProtocolKilled', the mini-protocols are
+    -- cancelled before the status is 'Failed', and it is 'Stopping' until
+    -- then, so no new one starts.  A mini-protocol which completed once the
+    -- mux had failed would turn the result of its completion action from
+    -- the failure into its own (see 'runMiniProtocolSTM').  @countSTM@ counts
+    -- the failure.
+    muxFailed :: SomeException -> STM m () -> m ()
+    muxFailed e countSTM = do
+      atomically $ writeTVar muxStatus Stopping
+      _ <- JobPool.cancelGroup jobpool MiniProtocolJob
+      atomically $ do
+        writeTVar muxStatus (Failed e)
+        countSTM
+
     go :: MonitorCtx m mode -> m ()
     go monitorCtx@MonitorCtx { mcOnDemandProtocols
                              , mcOnDemandAnyProtocols } = do
@@ -620,9 +637,7 @@ monitor tracers@TracersI {
           go monitorCtx
 
         EventJobResult (MiniProtocolException pnum pmode e) -> do
-          atomically $ do
-            writeTVar muxStatus $ Failed e
-            countMiniProtocolFailure counters pnum pmode e
+          muxFailed e (countMiniProtocolFailure counters pnum pmode e)
           traceWith tracer (TraceExceptionExit pnum pmode e)
           traceWith tracer (TraceState Dead)
           traceWith bearerTracer TraceEmitDeltaQ
@@ -637,9 +652,7 @@ monitor tracers@TracersI {
         -- the source of the failure, e.g. specific mini-protocol. If we're
         -- propagating exceptions, we don't need to log them.
         EventJobResult (MuxerException e) -> do
-          atomically $ do
-            writeTVar muxStatus $ Failed e
-            countMuxerFailure counters e
+          muxFailed e (countMuxerFailure counters e)
           traceWith tracer (TraceState Dead)
           throwIO e
         EventJobResult (DemuxerException e) -> do
@@ -657,16 +670,17 @@ monitor tracers@TracersI {
             case killed of
               Just kill -> return (Left kill)
               Nothing   -> do
-                if stopped
-                   then writeTVar muxStatus Stopped
-                   else countDemuxerFailure counters e
-                     >> writeTVar muxStatus (Failed e)
+                when stopped $
+                  writeTVar muxStatus Stopped
                 return (Right stopped)
           case r of
             Left (pnum, pdir, err) -> miniProtocolKilled pnum pdir err
-            Right stopped -> do
-              traceWith tracer (TraceState Dead)
-              unless stopped (throwIO e)
+            Right stopped
+              | stopped   -> traceWith tracer (TraceState Dead)
+              | otherwise -> do
+                  muxFailed e (countDemuxerFailure counters e)
+                  traceWith tracer (TraceState Dead)
+                  throwIO e
 
         EventControlCmd (CmdStartProtocolThread
                            ptclState@MiniProtocolState {
@@ -997,6 +1011,8 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
     -- If the mux was stopped through a call to 'stop' (Stopped)
     -- or in case of an error (Failed) we return the result of
     -- the miniprotocol, or a `Error` if it was still running.
+    -- The mux stops or fails only once none of its mini-protocols can
+    -- complete any more: it has cancelled them, or none was running.
     -- While the mux is stopping, we wait until it has stopped or failed:
     -- until then it is not known whether it fails, and with what, and the
     -- result must not change once it was returned.

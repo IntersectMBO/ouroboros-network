@@ -220,7 +220,8 @@ data Status
     | Failed SomeException
 
     -- | Mux is being stopped; mux will not accept any new mini-protocols to
-    -- start.
+    -- start.  A failing mux is stopping as well, while it cancels its
+    -- mini-protocols.
     | Stopping
 
      -- | Mux stopped.
