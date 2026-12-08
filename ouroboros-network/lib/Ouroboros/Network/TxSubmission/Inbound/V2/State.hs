@@ -732,7 +732,7 @@ nextWakeDelay PeerActionContext { pacNow, pacPolicy, pacPeerState, pacSharedStat
 minMaybe :: Ord a => Maybe a -> Maybe a -> Maybe a
 minMaybe Nothing y         = y
 minMaybe x Nothing         = x
-minMaybe (Just x) (Just y) = Just (min x y)
+minMaybe (Just x) (Just y) = Just $! min x y
 
 -- | Assign a tx lease to a peer and increment the attempt count.
 claimTx :: peeraddr
