@@ -118,9 +118,9 @@ timestamps or fresh transport reads at each decoding stage.
 ## Bounds and input ownership
 
 Each scope supplies `ProgressLimits`: maximum consumed message bytes, encoded
-element bytes and element count. The message bound is intersected with the
-existing protocol-state byte limit. Before invoking a progress consumer, the
-adapter checks:
+element bytes and element count. The tighter of the message bound and the
+existing protocol-state byte limit applies. Before invoking a progress
+consumer, the adapter checks:
 
 - The range is nonempty and does not overlap an earlier element.
 - Its endpoint is within already supplied input and the message limit.
@@ -132,14 +132,23 @@ coalescing; relying solely on the old driver's final check would publish an
 oversized element too early. Replies without element events still receive a
 checked terminal byte bound. Set the element count to zero for such contexts.
 
+A reply longer than the applicable bound fails as soon as that is known: when
+an element ends beyond it, when the decoder has taken more bytes than the bound
+and still asks for input, or when the decoded message is longer. A partial
+reply which already exceeds the bound therefore fails without waiting for more
+input. The failure is `ProgressMessageLimit` with the applicable bound. The
+adapter checks before the driver's own size checks, so the failure a reply
+gets depends only on the bounds, never on how the reply was split into reads.
+
 Physical reads have an explicit positive chunk bound matching the caller's
 ingress capacity. Message/element/chunk bounds and element counts use `Word32`.
-Total decoder input is bounded by the message bound plus one physical chunk;
-that sum and cumulative/cursor arithmetic use `Word64`, so a sum of two
-`Word32` bounds cannot wrap. Counters also respect the existing driver's native
-`Word` and signed byte-span `Int64` limits. Narrowing to `Word32` occurs after
-checking the corresponding bound. Oversized reads fail before input/progress
-callbacks. The adapter has no arbitrary-precision counters.
+The protocol limit is a native `Word`, compared with the scope's bound before
+any narrowing. As a reply that outgrows its bound fails before the next read,
+total decoder input stays below that bound plus one physical chunk, under
+2^33 bytes. Cumulative and cursor arithmetic use `Word64`; narrowing to
+`Word32` occurs after checking the corresponding bound. A read longer than the
+chunk bound fails before any input or progress callback. The adapter has no
+arbitrary-precision counters.
 
 Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time
