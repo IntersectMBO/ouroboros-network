@@ -412,6 +412,9 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                 traceWith tracer (TrHandshakeClientError err)
 
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
+               -- a failure before the handle is given must still answer the
+               -- one waiting for it
+               (mux, handle, release) <- failing $ do
                 traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
                 controlMessageBundle
                   <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
@@ -442,9 +445,10 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                         hControlMessage = controlMessageBundle,
                         hVersionData    = agreedOptions
                       }
-                -- the handler is masked from 'newMux' to here, so the
-                -- release is run whatever ends the connection
-                (`finally` release) $ do
+                return (mux, handle, release)
+               -- the handler is masked from 'newMux' to here, so the
+               -- release is run whatever ends the connection
+               (`finally` release) $ do
                   atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
                   withBuffer \buffer -> do
                     bearer <- mkMuxBearer sduTimeout socket buffer
@@ -453,6 +457,11 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
               Right (HandshakeQueryResult vMap) -> do
                 atomically $ writePromise (Right HandshakeConnectionQuery)
                 traceWith tracer $ TrHandshakeQuery vMap
+          where
+            failing :: m x -> m x
+            failing io = io `catch` \(err :: SomeException) -> do
+              atomically $ writePromise (Left (HandlerError err))
+              throwIO err
 
 
     inboundConnectionHandler
@@ -500,32 +509,36 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                 atomically $ writePromise (Left (HandleHandshakeServerError err))
                 traceWith tracer (TrHandshakeServerError err)
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
-               traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
-               controlMessageBundle
-                 <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
-                     <$> newTVarIO Continue
-                     <*> newTVarIO Continue
-                     <*> newTVarIO Continue
+               -- a failure before the handle is given must still answer the
+               -- one waiting for it
+               (mux, handle, release) <- failing $ do
+                traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
+                controlMessageBundle
+                  <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
+                      <$> newTVarIO Continue
+                      <*> newTVarIO Continue
+                      <*> newTVarIO Continue
 
-               countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
-               let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
-                                                   Inbound
-                                                   (dataFlow agreedOptions)
-                                                   app
+                countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
+                let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
+                                                    Inbound
+                                                    (dataFlow agreedOptions)
+                                                    app
 
-               (mux, release)
-                 <- newMux (Mx.tracersWithBearer connectionId muxTracers {
-                               Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
-                             })
-                           remoteAddress (dataFlow agreedOptions) app
-                           mpInfos
+                (mux, release)
+                  <- newMux (Mx.tracersWithBearer connectionId muxTracers {
+                                Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
+                              })
+                            remoteAddress (dataFlow agreedOptions) app
+                            mpInfos
 
-               let !handle = Handle {
-                       hMux            = mux,
-                       hMuxBundle      = app,
-                       hControlMessage = controlMessageBundle,
-                       hVersionData    = agreedOptions
-                     }
+                let !handle = Handle {
+                        hMux            = mux,
+                        hMuxBundle      = app,
+                        hControlMessage = controlMessageBundle,
+                        hVersionData    = agreedOptions
+                      }
+                return (mux, handle, release)
                -- the handler is masked from 'newMux' to here, so the release
                -- is run whatever ends the connection
                (`finally` release) $ do
@@ -538,6 +551,11 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                 traceWith tracer $ TrHandshakeQuery vMap
                 -- Wait 20s for client to receive response, who should close the connection.
                 threadDelay handshake_QUERY_SHUTDOWN_DELAY
+          where
+            failing :: m x -> m x
+            failing io = io `catch` \(err :: SomeException) -> do
+              atomically $ writePromise (Left (HandlerError err))
+              throwIO err
 
 
 
