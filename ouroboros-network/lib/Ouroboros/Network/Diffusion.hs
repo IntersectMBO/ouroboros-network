@@ -17,7 +17,6 @@ module Ouroboros.Network.Diffusion
   , mkInterfaces
   , socketAddressType
   , mkEgressPolicy
-  , standingWith
   , module Ouroboros.Network.Diffusion.Types
   ) where
 
@@ -64,6 +63,7 @@ import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
 import Ouroboros.Network.Context (ExpandedInitiatorContext)
 import Ouroboros.Network.Diffusion.Configuration
+import Ouroboros.Network.Diffusion.EgressStanding
 import Ouroboros.Network.Diffusion.Policies qualified as Diffusion.Policies
 import Ouroboros.Network.Diffusion.PoolAllowances
 import Ouroboros.Network.Diffusion.PoolRelays
@@ -117,35 +117,6 @@ mkEgressPolicy rng es@EgressScheduling { esBudget, esCapacity, esSlicePercent, e
                else return Nothing
   return Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = slice,
                            Mx.egressLaneOf = esLaneOf }
-
--- | A peer's standing from what the node knows of it: a local root, by the
--- governor's groups, a peer's membership read without building the
--- structure; a partner, a duplex peer hot upstream for the tenure threshold
--- and hot from the remote side; or one of the rest, whom the credit buckets
--- then class. Since when the peer is hot upstream is asked only of a peer
--- that is no local root, the remote side only of a duplex peer past the
--- threshold.
-standingWith :: (Monad f, Ord addr)
-             => [( LocalRootPeers.HotValency, LocalRootPeers.WarmValency
-                 , Map addr (LocalRootPeers.LocalRootConfig extraFlags) )]
-             -> f (Maybe Time)  -- ^ hot upstream since
-             -> DiffTime        -- ^ the tenure threshold
-             -> DataFlow
-             -> f Bool          -- ^ hot from the remote side
-             -> Time
-             -> addr
-             -> f Standing
-standingWith groups hotSince tenureThreshold dataFlow remoteHot now addr =
-  if LocalRootPeers.memberOfGroups addr groups
-     then return LocalRoot
-     else do
-       since <- hotSince
-       partner <- case since of
-                       Just t | Duplex <- dataFlow
-                              , now `diffTime` t >= tenureThreshold -> remoteHot
-                       _ -> return False
-       return (if partner then Partner else Other)
-
 
 runM
     :: forall m ntnFd ntnAddr ntnVersion ntnVersionData
@@ -252,6 +223,7 @@ runM Interfaces
        , dtDnsTracer
        , dtMuxCountersTracer
        , dtPoolRelaysTracer
+       , dtEgressStandingTracer
        }
      Arguments
        { daNtnDataFlow
@@ -534,27 +506,42 @@ runM Interfaces
 
       localRootsVar <- newTVarIO mempty
 
-      -- a peer's standing, read at every query of the rule: a local root; a
-      -- partner, a duplex peer hot both ways for 'esTenureThreshold', served
-      -- as one while its own bucket has credit; or one of the rest, whom the
-      -- credit buckets then class
-      let standingOf :: DiffTime -> ntnAddr -> DataFlow -> STM m Bool -> Time -> STM m Standing
-          standingOf tenureThreshold addr dataFlow remoteHot now = do
+      -- the scheduled connections, for the sweep that reports their standings
+      standingRegistry <- newStandingRegistry
+
+      -- since when a peer is hot upstream
+      let hotSinceOf :: ntnAddr -> STM m (Maybe Time)
+          hotSinceOf addr = Map.lookup addr . PeerSelection.hotUpstreamSince
+                              <$> readTVar dcPublicPeerSelectionVar
+
+          -- a peer's class, read at every query of the rule: a local root; a
+          -- partner, a duplex peer hot both ways for 'esTenureThreshold',
+          -- served as one while its own bucket has credit; or one of the
+          -- rest, whom the credit buckets then class
+          classOf :: DiffTime -> ntnAddr -> DataFlow -> STM m Bool -> Time -> STM m StandingClass
+          classOf tenureThreshold addr dataFlow remoteHot now = do
             -- the governor's view of the groups
             groups <- readTVar localRootsVar
-            standingWith groups
-                         (Map.lookup addr . PeerSelection.hotUpstreamSince
-                            <$> readTVar dcPublicPeerSelectionVar)
-                         tenureThreshold dataFlow remoteHot now addr
+            standingClassWith groups (hotSinceOf addr) tenureThreshold dataFlow remoteHot now addr
 
           -- per connection: its rank rule and the sink its scheduled bytes
-          -- go to, sharing the buckets of its pool or its own
+          -- go to, sharing the buckets of its pool or its own. The reading
+          -- the rule ranks it by is the one the registry keeps for the
+          -- sweep, until the connection ends
           egressRuleOf :: EgressScheduling -> PoolAllowances m ntnAddr -> EgressPolicyRule m ntnAddr
           egressRuleOf es allowances addr dataFlow remoteHot = do
             now <- getMonotonicTime
-            mkEgressRule allowances (esUnchargedProtocols es) (esUnchargedQuota es)
-                         (daEgressPoolKey addr)
-                         (standingOf (esTenureThreshold es) addr dataFlow remoteHot) now
+            let classAt = classOf (esTenureThreshold es) addr dataFlow remoteHot
+                -- the address has pool buckets, as the rule finds them
+                inPool  = not . null <$> bucketsFor allowances (daEgressPoolKey addr)
+            (rule, sink) <- mkEgressRule allowances (esUnchargedProtocols es) (esUnchargedQuota es)
+                                         (daEgressPoolKey addr)
+                                         (fmap classStanding . classAt) now
+            -- last, so nothing is registered if the rule fails
+            release <- atomically $
+              register standingRegistry addr now
+                       (\t -> (,,) <$> classAt t <*> inPool <*> hotSinceOf addr)
+            return (rule, sink, atomically release)
 
           -- the connection handler's: the policy with the rule
           egressHandler = (\(es, policy, allowances) -> (policy, egressRuleOf es allowances)) <$> egress
@@ -745,6 +732,18 @@ runM Interfaces
                            } allowances)
                      (k . Just)
                  _ -> k Nothing
+
+          -- the thread that reports the standings the scheduled connections
+          -- hold, whatever the node's mode
+          withStandingSweep :: forall x. (Maybe (Async m Void) -> m x) -> m x
+          withStandingSweep k =
+            case egress of
+                 Just _  ->
+                   Async.withAsync
+                     (do labelThisThread "Egress standing"
+                         standingSweep dtEgressStandingTracer standingRegistry)
+                     (k . Just)
+                 Nothing -> k Nothing
       --
       -- Run peer selection (p2p governor)
       --
@@ -910,6 +909,7 @@ runM Interfaces
       -- Part (b): capturing the major control-flow of runM:
       --
       withPoolRelays $ \poolRelaysThread_m ->
+       withStandingSweep $ \standingSweepThread_m ->
        case diffusionMode of
 
         -- InitiatorOnly mode, run peer selection only:
@@ -932,7 +932,8 @@ runM Interfaces
                       -- wait for any thread to fail:
                       snd <$> Async.waitAny
                                 ([ledgerPeersThread, localRootPeersProviderThread, governorThread, churnGovernorThread]
-                                 ++ maybeToList poolRelaysThread_m)
+                                 ++ maybeToList poolRelaysThread_m
+                                 ++ maybeToList standingSweepThread_m)
 
         -- InitiatorAndResponder mode, run peer selection and the server:
         InitiatorAndResponderDiffusionMode -> do
@@ -972,7 +973,8 @@ runM Interfaces
                                                              , governorThread
                                                              , churnGovernorThread
                                                              , inboundGovernorThread
-                                                             ] ++ maybeToList poolRelaysThread_m)
+                                                             ] ++ maybeToList poolRelaysThread_m
+                                                               ++ maybeToList standingSweepThread_m)
 
 -- | Main entry point for data diffusion service.  It allows to:
 --

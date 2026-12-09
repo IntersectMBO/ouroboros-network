@@ -458,7 +458,7 @@ withBidirectionalConnectionManager
     -> StdGen
     -> Snocket m socket peerAddr
     -> Mx.MakeBearer m socket
-    -> Maybe (Mx.EgressPolicy m)
+    -> Maybe (Mx.EgressPolicy m, EgressPolicyRule m peerAddr)
     -- ^ scheduled egress
     -> CM.ConnStateIdSupply m
     -> (socket -> m ()) -- ^ configure socket
@@ -498,9 +498,7 @@ withBidirectionalConnectionManager name timeouts
             ((Compose . WithName name) `Mx.contramapTracers'` muxTracer)
             noBindForkPolicy
             Nothing                  -- no mux counters
-            -- every connection of the experiments ranks alike
-            ((\policy -> (policy, \_ _ _ -> return (\_ -> return (Mx.Rank 0), \_ _ _ -> return ())))
-               <$> egressPolicy)
+            egressPolicy
             HandshakeArguments {
                 -- TraceSendRecv
                 haHandshakeTracer = WithName name `contramap` nullTracer,
@@ -847,7 +845,8 @@ bidirectionalExperiment
     -> Timeouts
     -> Snocket m socket peerAddr
     -> Mx.MakeBearer m socket
-    -> Maybe (Mx.EgressPolicy m)  -- ^ scheduled egress, shared by both nodes
+    -> Maybe (Mx.EgressPolicy m, EgressPolicyRule m peerAddr)
+    -- ^ scheduled egress, shared by both nodes
     -> (socket -> m ()) -- ^ configure socket
     -> socket
     -> socket
@@ -894,7 +893,8 @@ bidirectionalExperimentWith
     -> Timeouts
     -> Snocket m socket peerAddr
     -> Mx.MakeBearer m socket
-    -> Maybe (Mx.EgressPolicy m)  -- ^ scheduled egress, shared by both nodes
+    -> Maybe (Mx.EgressPolicy m, EgressPolicyRule m peerAddr)
+    -- ^ scheduled egress, shared by both nodes
     -> (socket -> m ()) -- ^ configure socket
     -> socket
     -> socket
