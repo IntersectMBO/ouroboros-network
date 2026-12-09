@@ -63,7 +63,7 @@ tests = testGroup "Progress adapter"
         once $ ioProperty $ bounded coalesced
     , testProperty "strict byte input preserves fragmented messages and buffered reply times" $
         once $ ioProperty $ bounded strictByteInput
-    , testProperty "the driver preserves read times across trailing replies" $
+    , testProperty "the driver preserves and republishes read times across trailing replies" $
         once $ ioProperty $ bounded trailingReadTimes
     , testProperty "blocked sends are timestamped only after send returns" $
         once $ ioProperty $ bounded blockedSend
@@ -73,6 +73,8 @@ tests = testGroup "Progress adapter"
         forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (fragmentation cuts)
     , testProperty "message, protocol, element, count and input bounds precede callbacks" $
         once $ ioProperty $ bounded progressLimits
+    , testProperty "a failed scope acquisition surfaces unchanged and aborts nothing" $
+        once $ ioProperty $ bounded scopeFailure
     , testProperty "invalid and unobserved ranges cannot reach the consumer" $
         once $ ioProperty $ bounded invalidRanges
     , testProperty "callback exceptions abort once while retaining accepted prefixes" $
@@ -93,7 +95,7 @@ tests = testGroup "Progress adapter"
         once $ ioProperty $ bounded emptyPublication
     , testProperty "shared byte-span annotations slice the element and retain the full input origin" $
         once $ property byteSpanAnnotations
-    , testProperty "bounded limits widen before sums and native-word narrowing" $
+    , testProperty "bounds near and beyond the Word32 range compare without wrapping" $
         once $ ioProperty $ bounded fixedWidthBounds
     ]
   where
@@ -427,12 +429,16 @@ trailingReadTimes = do
     terminals <- newTVarIO []
     readCount <- newTVarIO (0 :: Int)
     buffered <- newTVarIO []
+    published <- newTVarIO []
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
         second = encodeReply [7, 8]
         install name = do
           when (name == "B") $ threadDelay 0.02
           atomically $ writeTVar installed quietScope
-            { receiveProgress = \event -> atomically $ modifyTVar events (++
+            { receiveStarted = atomically $ modifyTVar published (++ [(name, Nothing)])
+            , receiveInput = \observation ->
+                atomically $ modifyTVar published (++ [(name, Just observation)])
+            , receiveProgress = \event -> atomically $ modifyTVar events (++
                 [(name, progressEnd event, progressValue event, progressObservedAt event)])
             , receiveComplete = \receipt remaining -> do
                 decodedAt <- getMonotonicTime
@@ -469,7 +475,8 @@ trailingReadTimes = do
     completedAt <- atomically $ readTVar terminals
     totalReads <- atomically $ readTVar readCount
     remaining <- atomically $ readTVar buffered
-    pure $ counterexample (show (observed, completedAt, totalReads, replies)) $
+    inputs <- atomically $ readTVar published
+    pure $ counterexample (show (observed, completedAt, totalReads, inputs, replies)) $
       case (observed, completedAt) of
         ([("A", 5, 1, a), ("B", 4, 7, b), ("B", 5, 8, c)], [("A", ta, da), ("B", tb, db)]) -> conjoin
           [ a === b, b === c, a === ta, ta === tb
@@ -477,6 +484,9 @@ trailingReadTimes = do
           , remaining === [("A", True), ("B", False)]
           , property (a <= da && da < db)
           , replies === [Batch [1], Batch [7, 8]]
+            -- B starts from the five bytes A left over, observed by A's read.
+          , inputs === [ ("A", Nothing), ("A", Just (InputObservation 10 a))
+                       , ("B", Nothing), ("B", Just (InputObservation 5 a)) ]
           ]
         _ -> property False
 
@@ -571,14 +581,22 @@ malformedTail = do
       ]
 
 receiveOne :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
-           -> ReceiveScope IO Word -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO ()
-receiveOne codec scope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
+           -> ReceiveScope IO Word -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO Batch
+receiveOne codec scope = receiveWith codec (pure scope)
+
+-- Receive one reply with a fresh driver, acquiring its scope with the given action.
+receiveWith :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+            -> IO (ReceiveScope IO Word) -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
+            -> IO Batch
+receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
     let driver :: Driver BatchProtocol AsClient (ProgressState BL.ByteString) IO
         driver = progressDriverWithLimits nullTracer timeoutFn codec
           (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
           (ProtocolTimeLimits $ const fatal)
-          (fromIntegral inputLimit) (const $ pure scope) (\_ _ -> pure ()) channel
-    void $ recvMessage driver @StBusy ReflServerAgency (initialDState driver)
+          (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
+    (message, _) <- recvMessage driver @StBusy ReflServerAgency (initialDState driver)
+    case message of
+      SomeMessage (MsgResp batch) -> pure batch
 
 fragmentation :: [Int] -> IO Property
 fragmentation cuts = do
@@ -597,56 +615,111 @@ fragmentation cuts = do
       [ replies === [Batch [24, 25], Batch [1]]
       , observed === [("A", 5, 24), ("A", 7, 25), ("B", 4, 1)] ]
 
--- One physical read also contains the following reply. Limits must apply to
--- this message's consumption rather than indiscriminately charging that tail.
-checkReceiveFailure
-    :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
-    -> ProgressLimits -> Word -> Int -> ProgressFailure -> [Word] -> IO Property
-checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
+-- What a receive left behind: its result, the elements its scope accepted,
+-- and how often each of its other callbacks ran.
+data Outcome = Outcome
+  { outcomeResult    :: Either SomeException Batch
+  , outcomeAccepted  :: [Word]
+  , outcomeStarts    :: Int -- ^ 'receiveInputStarting'
+  , outcomeInputs    :: Int -- ^ 'receiveInput'
+  , outcomeAborts    :: Int
+  , outcomeTerminals :: Int
+  } deriving Show
+
+receiveOutcome :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+               -> ProgressLimits -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
+               -> IO Outcome
+receiveOutcome codec limits protocolLimit inputLimit fatal channel = do
     progress <- newTVarIO []
+    starts <- newTVarIO (0 :: Int)
+    inputs <- newTVarIO (0 :: Int)
     aborted <- newTVarIO (0 :: Int)
     completed <- newTVarIO (0 :: Int)
-    channel <- fixedInputChannel [encodeReply [24, 25] <> encodeReply [3]]
     let scope = quietScope
           { receiveLimits = limits
+          , receiveInputStarting = atomically $ modifyTVar starts (+ 1)
+          , receiveInput = \_ -> atomically $ modifyTVar inputs (+ 1)
           , receiveProgress = \event -> atomically $ modifyTVar progress (++ [progressValue event])
           , receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1)
           , receiveComplete = \_ _buffered -> atomically $ modifyTVar completed (+ 1) }
-    result <- try $ receiveOne codec scope protocolLimit inputLimit (Just 1) channel
-    values <- atomically $ readTVar progress
-    aborts <- atomically $ readTVar aborted
-    terminals <- atomically $ readTVar completed
-    pure $ counterexample (show (result :: Either SomeException (), values, aborts, terminals)) $ conjoin
-      [ values === accepted, aborts === 1, terminals === 0
-      , case result of Left err -> fromException err === Just expected; Right _ -> property False ]
+    result <- try $ receiveOne codec scope protocolLimit inputLimit fatal channel
+    Outcome result <$> readTVarIO progress <*> readTVarIO starts <*> readTVarIO inputs
+                   <*> readTVarIO aborted <*> readTVarIO completed
+
+-- The receive failed as expected after accepting these elements, aborted once
+-- and never completed. Every read whose publication started was published.
+failedReceive :: (SomeException -> Property) -> [Word] -> Outcome -> Property
+failedReceive expected accepted outcome = counterexample (show outcome) $ conjoin
+    [ either expected (const $ property False) (outcomeResult outcome)
+    , outcomeAccepted outcome === accepted
+    , outcomeAborts outcome === 1
+    , outcomeTerminals outcome === 0
+    , outcomeStarts outcome === outcomeInputs outcome ]
+
+failsWith :: ProgressFailure -> SomeException -> Property
+failsWith expected err = fromException err === Just expected
+
+-- One physical read also contains the following reply. Limits must apply to
+-- this message's consumption rather than indiscriminately charging that tail.
+-- The read takes publication protection unless it fails the chunk bound.
+checkReceiveFailure
+    :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString Word
+    -> ProgressLimits -> Word -> Int -> (SomeException -> Property) -> [Word] -> IO Property
+checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
+    channel <- fixedInputChannel [wire]
+    outcome <- receiveOutcome codec limits protocolLimit inputLimit (Just 1) channel
+    pure $ conjoin
+      [ failedReceive expected accepted outcome
+      , outcomeStarts outcome === if BL.length wire > fromIntegral inputLimit then 0 else 1 ]
+  where
+    wire = encodeReply [24, 25] <> encodeReply [3]
 
 progressLimits :: IO Property
 progressLimits = conjoin <$> sequence
     [ checkReceiveFailure productionCodec (ProgressLimits 4 512 8) 1024 4096
-        (ProgressMessageLimit 5 4) []
+        (failsWith $ ProgressMessageLimit 5 4) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 8) 6 4096
-        (ProgressMessageLimit 7 6) [24]
+        (failsWith $ ProgressMessageLimit 7 6) [24]
     , checkReceiveFailure productionCodec (ProgressLimits 1024 1 8) 1024 4096
-        (ProgressElementLimit 2 1) []
+        (failsWith $ ProgressElementLimit 2 1) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 1) 1024 4096
-        (ProgressCountLimit 1) [24]
+        (failsWith $ ProgressCountLimit 1) [24]
+      -- A zero count admits no element, even from a codec which emits.
+    , checkReceiveFailure productionCodec (ProgressLimits 1024 512 0) 1024 4096
+        (failsWith $ ProgressCountLimit 0) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 8) 1024 2
-        (ProgressInputLimit 11 2) [] ]
+        (failsWith $ ProgressInputLimit 11 2) [] ]
+
+-- A failing scope provider has undone its own acquisition. Its exception
+-- surfaces unchanged, before any read, and no scope is aborted.
+scopeFailure :: IO Property
+scopeFailure = do
+    readCount <- newTVarIO (0 :: Int)
+    let failure = userError "no scope for this reply"
+        channel = Channel
+          { send = const $ pure ()
+          , recv = do
+              atomically $ modifyTVar readCount (+ 1)
+              pure $ Just $ encodeReply [1]
+          }
+    result <- try $ receiveWith productionCodec (throwIO failure) 1024 4096 (Just 1) channel
+    reads' <- readTVarIO readCount
+    pure $ conjoin [ fmap (const ()) result === Left failure, reads' === 0 ]
 
 invalidRanges :: IO Property
 invalidRanges = conjoin <$> sequence
     [ checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) -> WithByteSpan (value, 3, 99)))
-        (ProgressLimits 1024 512 8) 1024 4096 (ProgressBeyondInput 99 11) []
+        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
     , checkReceiveFailure (rewritingCodec (\spanValue@(WithByteSpan (value, _, _)) ->
           if value == 25 then WithByteSpan (value, 0, 1) else spanValue))
-        (ProgressLimits 1024 512 8) 1024 4096 (InvalidProgressRange 0 1) [24]
+        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 0 1) [24]
     , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
           WithByteSpan (value, -1, 1)))
-        (ProgressLimits 1024 512 8) 1024 4096 (InvalidProgressRange (-1) 1) []
+        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange (-1) 1) []
     , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
           WithByteSpan (value, 3, 4294967297)))
         (ProgressLimits maxBound maxBound maxBound) maxBound 4096
-        (ProgressMessageLimit 4294967297 4294967295) [] ]
+        (failsWith $ ProgressMessageLimit 4294967297 4294967295) [] ]
 
 callbackFailures :: IO Property
 callbackFailures = conjoin <$> forM ["start", "input-start", "input", "progress", "terminal"] (\phase -> do
@@ -666,7 +739,7 @@ callbackFailures = conjoin <$> forM ["start", "input-start", "input", "progress"
     result <- try $ receiveOne productionCodec scope 1024 4096 (Just 1) channel
     accepted <- atomically $ readTVar values
     aborts <- atomically $ readTVar aborted
-    pure $ counterexample (show (phase, result :: Either SomeException (), accepted, aborts)) $ conjoin
+    pure $ counterexample (show (phase, result :: Either SomeException Batch, accepted, aborts)) $ conjoin
       [ aborts === 1
       , accepted === case phase of "progress" -> [1]; "terminal" -> [1, 2]; _ -> []
       , property $ case result of Left _ -> True; Right _ -> False ])
@@ -711,7 +784,7 @@ fatalTimeout = do
                           , recv = atomically $ readTMVar blocked }
     result <- try $ receiveOne productionCodec scope 1024 4096 (Just 0.02) channel
     aborts <- atomically $ readTVar aborted
-    pure $ counterexample (show (result :: Either SomeException (), aborts)) $ conjoin
+    pure $ counterexample (show (result :: Either SomeException Batch, aborts)) $ conjoin
       [ aborts === 1, property $ case result of
           Left err -> case fromException err of Just ExceededTimeLimit{} -> True; _ -> False
           Right _ -> False ]
@@ -725,7 +798,7 @@ lateEmitter = do
           pure $ \start end value -> emit (WithByteSpan (value, fromIntegral start, fromIntegral end))
         scope = quietScope { receiveProgress = \event -> atomically $ modifyTVar values (++ [progressValue event]) }
     channel <- fixedInputChannel [encodeReply [1]]
-    receiveOne codec scope 1024 4096 (Just 1) channel
+    _ <- receiveOne codec scope 1024 4096 (Just 1) channel
     Just emit <- atomically $ readTVar saved
     result <- try $ emit (WithByteSpan (2, 4, 5))
     accepted <- atomically $ readTVar values
@@ -758,9 +831,9 @@ noElementProgress = do
           , receiveProgress = const $ fail "no-element context received progress"
           , receiveComplete = \receipt _buffered -> atomically $ modifyTVar receipts (++ [receiptBytes receipt]) }
     channel <- fixedInputChannel [encodeReply [1, 2] <> encodeReply [3]]
-    receiveOne codec scope 1024 4096 (Just 1) channel
+    batch <- receiveOne codec scope 1024 4096 (Just 1) channel
     observed <- atomically $ readTVar receipts
-    pure $ observed === [5]
+    pure $ conjoin [observed === [5], batch === Batch [1, 2]]
 
 inputBoundaries :: IO Property
 inputBoundaries = do
@@ -790,7 +863,7 @@ inputBoundaries = do
           active <- atomically $ readTVar protected
           when active (fail "blocking read retained publication protection")
           recv raw }
-    receiveOne productionCodec scope 1024 4096 (Just 1) channel
+    _ <- receiveOne productionCodec scope 1024 4096 (Just 1) channel
     observed <- atomically $ readTVar events
     inputs <- atomically $ readTVar inputTimes
     terminals <- atomically $ readTVar terminalTimes
@@ -813,7 +886,7 @@ emptyPublication = do
     result <- try $ receiveOne productionCodec scope 1024 4096 (Just 1) channel
     starts <- atomically $ readTVar started
     aborts <- atomically $ readTVar aborted
-    pure $ counterexample (show (result :: Either SomeException (), starts, aborts)) $ conjoin
+    pure $ counterexample (show (result :: Either SomeException Batch, starts, aborts)) $ conjoin
       [ starts === 0, aborts === 1
       , property $ case result of Left _ -> True; Right _ -> False ]
 
@@ -824,18 +897,25 @@ byteSpanAnnotations =
         Utils.WithBytes original decoded = Utils.runWithByteSpan bytes annotated
     in conjoin [original === BL.pack [0x18, 0x01], decoded === bytes]
 
+-- A scope bound near the Word32 maximum, with protocol limits at the native
+-- Word maximum and just past the Word32 range. Narrowing a protocol limit to
+-- Word32 before comparing it with the scope's bound would wrap the second one
+-- to 5 and reject this tiny reply.
 fixedWidthBounds :: IO Property
-fixedWidthBounds = do
-    values <- newTVarIO []
-    receipts <- newTVarIO []
-    let scope = quietScope
-          { receiveLimits = ProgressLimits (maxBound - 1) maxBound maxBound
-          , receiveProgress = \event -> atomically $ modifyTVar values (++ [progressValue event])
-          , receiveComplete = \receipt _buffered -> atomically $ modifyTVar receipts (++ [receiptBytes receipt]) }
-    -- The sum of the message and chunk caps exceeds Word32. The actual read is
-    -- tiny; wrapping that sum before checking would incorrectly reject it.
-    channel <- fixedInputChannel [encodeReply [24, 25] <> encodeReply [3]]
-    receiveOne productionCodec scope maxBound 11 (Just 1) channel
-    accepted <- atomically $ readTVar values
-    terminal <- atomically $ readTVar receipts
-    pure $ conjoin [accepted === [24, 25], terminal === [7]]
+fixedWidthBounds = conjoin <$> mapM receiveWithin [maxBound, 2 ^ (32 :: Int) + 5]
+  where
+    receiveWithin :: Word -> IO Property
+    receiveWithin protocolLimit = do
+      values <- newTVarIO []
+      receipts <- newTVarIO []
+      let scope = quietScope
+            { receiveLimits = ProgressLimits (maxBound - 1) maxBound maxBound
+            , receiveProgress = \event -> atomically $ modifyTVar values (++ [progressValue event])
+            , receiveComplete = \receipt _buffered -> atomically $ modifyTVar receipts (++ [receiptBytes receipt]) }
+      channel <- fixedInputChannel [encodeReply [24, 25] <> encodeReply [3]]
+      result <- try $ receiveOne productionCodec scope protocolLimit 11 (Just 1) channel
+      accepted <- atomically $ readTVar values
+      terminal <- atomically $ readTVar receipts
+      pure $ counterexample (show protocolLimit) $ conjoin
+        [ either (Left . show) Right (result :: Either SomeException Batch) === Right (Batch [24, 25])
+        , accepted === [24, 25], terminal === [7] ]
