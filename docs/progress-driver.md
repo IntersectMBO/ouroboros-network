@@ -83,6 +83,14 @@ the original typed message so the caller can correlate the attempt registered
 before sending. A blocked or interrupted write has no successful completion
 observation. There is no ordering requirement relative to optional tracing.
 
+A pipelined client sends from one thread and receives in another, so the send
+hook is not ordered with the receive callbacks, not even with those of the
+reply to the same request. While a send is blocked by mux egress backpressure,
+its reply's scope can be acquired and wait for input; if the sending thread is
+delayed after the write, even the reply's terminal callback can run first. A
+consumer must not rely on the send hook to arm a deadline before its reply
+arrives, to bound latency from below, or to advance a FIFO of attempts.
+
 `receiveStarted` begins the pinned response before any retained input is
 reported. After a new nonempty channel read passes its chunk bound,
 `receiveInputStarting` runs before taking its timestamp or updating private
@@ -136,9 +144,11 @@ A reply longer than the applicable bound fails as soon as that is known: when
 an element ends beyond it, when the decoder has taken more bytes than the bound
 and still asks for input, or when the decoded message is longer. A partial
 reply which already exceeds the bound therefore fails without waiting for more
-input. The failure is `ProgressMessageLimit` with the applicable bound. The
-adapter checks before the driver's own size checks, so the failure a reply
-gets depends only on the bounds, never on how the reply was split into reads.
+input. The failure is the tighter bound's: `ExceededSizeLimit`, as with
+`driverWithLimits`, when the protocol limit is tighter or equal, and
+`ProgressMessageLimit` when the scope's bound is tighter. The adapter checks
+before the driver's own size checks, so which failure a reply gets depends
+only on the bounds, never on how the reply was split into reads.
 
 Physical reads have an explicit positive chunk bound matching the caller's
 ingress capacity. Message/element/chunk bounds and element counts use `Word32`.
@@ -190,7 +200,10 @@ and the transfer of accepted values into reserved storage capacity are
 consumer responsibilities.
 
 Decode, size, time, consumer and asynchronous failures abort the original scope
-once. Accepted earlier elements remain consumer-owned. A completion callback
+once. The driver aborts only the reply being received. Requests whose replies
+never started belong to the consumer: when the mini-protocol stops, for example
+because a pipelined client is torn down with requests outstanding, the consumer
+must clean them up itself. Accepted earlier elements remain consumer-owned. A completion callback
 which throws is an unsuccessful receive and also invokes abort cleanup, so
 terminal acceptance and storage ownership must be updated atomically by the
 consumer. An abort callback must perform bounded cleanup; if it throws, that
