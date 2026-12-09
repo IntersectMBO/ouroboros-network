@@ -71,12 +71,12 @@ module Network.Mux
   , tracersWithBearer
   ) where
 
-import Data.ByteString.Builder (lazyByteString, toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
+import Data.Foldable (traverse_)
 import Data.Int (Int64)
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Monoid.Synchronisation (FirstToFinish (..))
 
 import Control.Applicative
@@ -140,6 +140,13 @@ stopped Mux { muxStatus } =
 
 
 -- | Create a mux handle in `Mode` and register mini-protocols.
+--
+-- NOTE: `run` starts the demuxer.  Data received for a `StartEagerly`
+-- mini-protocol which is not running is an `UnexpectedIngress` error, so start
+-- such mini-protocols with `runMiniProtocol` (or `runMiniProtocolSTM`, to start
+-- several in one STM transaction) before calling `run`, which is safe.
+-- Mini-protocols started with `StartOnDemand` or `StartOnDemandAny` can be
+-- started after `run`: data received for them is queued.
 --
 new :: forall (mode :: Mode) m.
        MonadLabelledSTM m
@@ -295,12 +302,33 @@ run Mux { muxMiniProtocols,
                     muxControlCmdQueue
                     muxStatus
         )
-    -- Only handle async exceptions, 'monitor' sets 'muxStatus' before throwing
-    -- an exception.  Setting 'muxStatus' is necessary to resolve a possible
-    -- deadlock of mini-protocol completion action.
-    `catch` \(SomeAsyncException e) -> do
-      atomically $ writeTVar muxStatus (Failed $ toException e)
-      traceWith tracer_ $ TraceState Dead
+    -- Before 'monitor' throws or returns, it writes the final status, 'Failed'
+    -- or 'Stopped', and then traces the end of the mux.  So the mux is still
+    -- 'Ready' or 'Stopping' only after an exception which 'monitor' does not
+    -- throw itself, e.g. an asynchronous one, or one a tracer throws.  The mux
+    -- then fails with it.  Otherwise the completion actions of its
+    -- mini-protocols, and 'stopped', would block forever: they block while
+    -- the mux is 'Ready' or 'Stopping' (see 'runMiniProtocolSTM').  The job
+    -- pool has cancelled the mini-protocols by then, as 'monitor' does before
+    -- it writes 'Failed', so none completes once the mux has failed.  A mux
+    -- which has already stopped or failed keeps its status: a completion
+    -- action might have returned it.
+    --
+    -- 'TraceState' 'Dead' follows the status written here.  After an
+    -- asynchronous exception it is traced in any case: the exception might
+    -- have interrupted 'monitor' between the final status and its trace.
+    `catch` \(e :: SomeException) -> do
+      ended <- atomically $ do
+        st <- readTVar muxStatus
+        case st of
+          Ready    -> writeTVar muxStatus (Failed e)
+                   >> pure False
+          Stopping -> writeTVar muxStatus (Failed e)
+                   >> pure False
+          Stopped  -> pure True
+          Failed _ -> pure True
+      when (not ended || isJust (fromException e :: Maybe SomeAsyncException)) $
+        traceWith tracer_ $ TraceState Dead
       throwIO e
   where
 
@@ -326,6 +354,7 @@ miniProtocolJob
      , MonadThrow (STM m)
      )
   => Tracers m
+  -> StrictTQueue m (ControlCmd mode m)
   -> EgressQueue m
   -> MiniProtocolState mode m
   -> MiniProtocolAction m
@@ -334,12 +363,14 @@ miniProtocolJob TracersI {
                   tracer_,
                   channelTracer_
                 }
+                cmdQueue
                 egressQueue
                 MiniProtocolState {
                   miniProtocolInfo =
                     MiniProtocolInfo {
                       miniProtocolNum,
-                      miniProtocolDir
+                      miniProtocolDir,
+                      miniProtocolStartMode
                     },
                   miniProtocolIngressQueue,
                   miniProtocolStatusVar
@@ -353,54 +384,88 @@ miniProtocolJob TracersI {
                 MiniProtocolJob
                 ("prtcl-" ++ (case miniProtocolNum of { MiniProtocolNum a -> show a}) ++ "." ++ show miniProtocolDirEnum)
   where
-    jobAction = do
+    jobAction = handle handleAsyncException $ do
       w <- newTVarIO BL.empty
       let chan = muxChannel channelTracer_ egressQueue (Wanton w)
                             miniProtocolNum miniProtocolDirEnum
                             miniProtocolIngressQueue
-      markKilled $ do
-        (result, remainder) <- miniProtocolAction chan
-        traceWith tracer_ (TraceTerminating miniProtocolNum miniProtocolDirEnum)
-        atomically $ do
-          -- The Wanton w is the SDUs that are queued but not yet sent for this job.
-          -- Job threads will be prevented from exiting until all their SDUs have been
-          -- transmitted unless an exception/error is encountered. In that case all
-          -- jobs will be cancelled directly.
-          readTVar w >>= check . BL.null
-          writeTVar miniProtocolStatusVar StatusIdle
-          putTMVar completionVar (Right result)
-            `orElse` throwSTM (BlockedOnCompletionVar miniProtocolNum)
-          case remainder of
-            Just trailing ->
-              modifyTVar miniProtocolIngressQueue $ \q ->
-                q { iqLength  = BL.length trailing + iqLength q,
-                    iqBuilder = lazyByteString trailing <> iqBuilder q }
-            Nothing ->
-              pure ()
+      (result, remainder) <- miniProtocolAction chan
+      traceWith tracer_ (TraceTerminating miniProtocolNum miniProtocolDirEnum)
+      atomically $ do
+        -- A mini-protocol started eagerly cannot receive data while it is
+        -- not running (see 'Network.Mux.Ingress.demuxer'), so neither
+        -- trailing bytes nor bytes still in its ingress queue are allowed
+        -- when it terminates.  The latter could have arrived after the
+        -- callback's last read, e.g. while this transaction waits for the
+        -- egress to drain.  The queue is checked in the transaction which
+        -- marks the mini-protocol idle, so any later data is rejected by the
+        -- demuxer.
+        case miniProtocolStartMode of
+          StartEagerly -> do
+            empty <- nullIngressQueue miniProtocolIngressQueue
+            -- guard that ingress queue and remainder are empty
+            unless (empty && nullRemainder remainder) $
+              throwSTM (UnexpectedIngress miniProtocolNum miniProtocolDirEnum)
+          _ -> pure ()
+        -- The Wanton w is the SDUs that are queued but not yet sent for this job.
+        -- Job threads will be prevented from exiting until all their SDUs have been
+        -- transmitted unless an exception/error is encountered. In that case all
+        -- jobs will be cancelled directly.
+        readTVar w >>= check . BL.null
+        writeTVar miniProtocolStatusVar StatusIdle
+        putTMVar completionVar (Right result)
+          `orElse` throwSTM (BlockedOnCompletionVar miniProtocolNum)
+        case remainder of
+          Just trailing ->
+            modifyTVar miniProtocolIngressQueue $ pushBackIngressQueue trailing
+          Nothing ->
+            pure ()
 
       return (MiniProtocolShutdown miniProtocolNum miniProtocolDirEnum)
 
-    -- A thread killed from outside, by an asynchronous exception the job
-    -- pool does not report, is no longer running: its status goes killed, so
-    -- a close read after it is a normal end, as after a protocol that
-    -- finished, and a start of the protocol is refused, the peer's side of
-    -- it being wherever the kill left it. The kill may land in the action,
-    -- in the trace or in the wait for the muxer to take the last bytes,
-    -- which lasts as long as the write the muxer is in; past the last
-    -- transaction, which fills this start's completion var as it writes the
-    -- status, the status is left alone, as it may be a later start's. The
-    -- exception goes on; the completion var is left to the mux's end, as
-    -- before.
-    markKilled :: m a -> m a
-    markKilled action =
-      action `catch` \(SomeAsyncException e) -> do
-        atomically $ do
-          done <- not <$> isEmptyTMVar completionVar
-          unless done $ writeTVar miniProtocolStatusVar StatusKilled
-        throwIO e
+    nullRemainder :: Maybe BL.ByteString -> Bool
+    nullRemainder Nothing          = True
+    nullRemainder (Just remainder) = BL.null remainder
+
+    -- An asynchronous exception, thrown to the mini-protocol thread from
+    -- outside the mux (or raised by the RTS), is not reported by the job pool
+    -- (see 'jobHandler'), so it is handled here:
+    --
+    -- * the status goes 'StatusKilled' and the monitor is sent
+    --   'CmdMiniProtocolKilled', on which it ends the mux: the remote side of
+    --   the mini-protocol is wherever the kill left it, so the connection
+    --   cannot be used any more;
+    -- * if the kill lands past the job's last transaction, which fills the
+    --   completion var as it writes 'StatusIdle', the mini-protocol has
+    --   already terminated: its status is left alone (it may already be a
+    --   later start's) and the monitor is not told;
+    -- * when the mux itself cancels its jobs (on shutdown or failure) the
+    --   monitor no longer reads its command queue, so the command is
+    --   ignored.
+    --
+    -- The asynchronous exception may land in the action, in the trace, or
+    -- in the wait for the muxer to take the last bytes, which lasts as
+    -- long as the muxer's write. The exception is rethrown, so the thread
+    -- still dies of it.
+    --
+    -- A killed mini-protocol is never run again on this mux, so the data in
+    -- its ingress queue is dropped; the demuxer discards any data which
+    -- arrives later (the remote side might be sending a reply to a request
+    -- sent before the kill).
+    handleAsyncException :: SomeAsyncException -> m a
+    handleAsyncException err = do
+      atomically $ do
+        done <- not <$> isEmptyTMVar completionVar
+        unless done $ do
+          writeTVar miniProtocolStatusVar StatusKilled
+          modifyTVar miniProtocolIngressQueue dropIngressQueue
+          writeTQueue cmdQueue
+            (CmdMiniProtocolKilled miniProtocolNum miniProtocolDirEnum err)
+      throwIO err
 
     -- NOTE: `jobHandler` is never executed on asynchronous exceptions (see
-    -- `Control.Concurrent.JobPool.forkJob')`.
+    -- `Control.Concurrent.JobPool.forkJob')`.  Asynchronous exceptions are
+    -- handled by `handleAsyncException`.
     jobHandler :: SomeException -> m JobResult
     jobHandler (SomeException err) = do
       -- evaluate error to WHNF; Note that this happens in the mini-protocol
@@ -414,10 +479,12 @@ miniProtocolJob TracersI {
 
 data ControlCmd mode m =
      CmdStartProtocolThread
-       !StartOnDemandOrEagerly
        !(MiniProtocolState mode m)
        !(MiniProtocolAction m)
    | CmdShutdown
+   | CmdMiniProtocolKilled !MiniProtocolNum !MiniProtocolDir !SomeAsyncException
+     -- ^ a mini-protocol thread was killed by an asynchronous exception; sent
+     -- by the mini-protocol job itself, see 'miniProtocolJob'.
 
 data MiniProtocolAction m where
     MiniProtocolAction :: forall m a.
@@ -482,6 +549,78 @@ monitor tracers@TracersI {
     anyRunning :: STM m Bool
     anyRunning = elem StatusRunning <$> mapM (readTVar . miniProtocolStatusVar) ptcls
 
+    -- A mini-protocol killed whose 'CmdMiniProtocolKilled' the monitor has
+    -- not read yet; the command queue is left as it was.
+    pendingKill :: STM m (Maybe (MiniProtocolNum, MiniProtocolDir, SomeAsyncException))
+    pendingKill = do
+      cmds <- flushTQueue cmdQueue
+      traverse_ (writeTQueue cmdQueue) cmds
+      return $ listToMaybe [ (n, d, err) | CmdMiniProtocolKilled n d err <- cmds ]
+
+    -- A mini-protocol thread was killed from outside the mux: the remote
+    -- side of the mini-protocol is in an unknown state, so the mux is
+    -- shut down, as on 'CmdShutdown'.  When the mux itself cancels its
+    -- jobs, the monitor does not read the command queue any more, so this
+    -- command is only handled for a kill from outside.
+    --
+    -- The asynchronous exception might be a cleanup after another
+    -- mini-protocol failed, 'cancelGroup' blocks until all mini-protocol
+    -- jobs terminated, so the failure of such a mini-protocol is in the
+    -- completion queue by then, and the mux fails with it, as it would if
+    -- the monitor had read it first.  This way original failure is
+    -- preserved and the layer above mux can decides based on it what to do
+    -- with the connection or the process.  Mini-protocols cancelled by
+    -- 'cancelGroup' do not report anything (see
+    -- 'Control.Concurrent.JobPool.forkJob').
+    miniProtocolKilled :: MiniProtocolNum -> MiniProtocolDir -> SomeAsyncException -> m ()
+    miniProtocolKilled pnum pdir err = do
+      atomically $ writeTVar muxStatus Stopping
+      traceWith tracer (TraceMiniProtocolKilled pnum pdir err)
+      results <- JobPool.cancelGroup jobpool MiniProtocolJob
+      -- wait for 2 seconds before the egress queue is drained
+      _ <- timeout 2 $
+        atomically $
+              tryPeekTBQueue egressQueue
+          >>= check . isNothing
+
+      case [ (n, d, e) | MiniProtocolException n d e <- results ] of
+        -- preserve the first published synchronous mini-protocol exception
+        (n, d, e) : _ -> do
+          atomically $ do
+            writeTVar muxStatus $ Failed e
+            countMiniProtocolFailure counters n d e
+          traceWith tracer (TraceExceptionExit n d e)
+          traceWith tracer (TraceState Dead)
+          traceWith bearerTracer TraceEmitDeltaQ
+          throwIO e
+
+        -- none of the mini-protocols terminated with a synchronous
+        -- exception
+        [] -> do
+          let e = MiniProtocolAsyncException pnum pdir err
+          atomically $ do
+            writeTVar muxStatus (Failed $ toException e)
+            countMiniProtocolFailure counters pnum pdir (toException e)
+          traceWith tracer (TraceState Dead)
+          -- by exiting the 'monitor' loop we let the job pool kill
+          -- demuxer and muxer threads
+          throwIO e
+
+    -- The mux fails with @e@, the exception of a mini-protocol, the muxer
+    -- or the demuxer.  As in 'miniProtocolKilled', the mini-protocols are
+    -- cancelled before the status is 'Failed', and it is 'Stopping' until
+    -- then, so no new one starts.  A mini-protocol which completed once the
+    -- mux had failed would turn the result of its completion action from
+    -- the failure into its own (see 'runMiniProtocolSTM').  @countSTM@ counts
+    -- the failure.
+    muxFailed :: SomeException -> STM m () -> m ()
+    muxFailed e countSTM = do
+      atomically $ writeTVar muxStatus Stopping
+      _ <- JobPool.cancelGroup jobpool MiniProtocolJob
+      atomically $ do
+        writeTVar muxStatus (Failed e)
+        countSTM
+
     go :: MonitorCtx m mode -> m ()
     go monitorCtx@MonitorCtx { mcOnDemandProtocols
                              , mcOnDemandAnyProtocols } = do
@@ -516,9 +655,7 @@ monitor tracers@TracersI {
           go monitorCtx
 
         EventJobResult (MiniProtocolException pnum pmode e) -> do
-          atomically $ do
-            writeTVar muxStatus $ Failed e
-            countMiniProtocolFailure counters pnum pmode e
+          muxFailed e (countMiniProtocolFailure counters pnum pmode e)
           traceWith tracer (TraceExceptionExit pnum pmode e)
           traceWith tracer (TraceState Dead)
           traceWith bearerTracer TraceEmitDeltaQ
@@ -533,34 +670,43 @@ monitor tracers@TracersI {
         -- the source of the failure, e.g. specific mini-protocol. If we're
         -- propagating exceptions, we don't need to log them.
         EventJobResult (MuxerException e) -> do
-          atomically $ do
-            writeTVar muxStatus $ Failed e
-            countMuxerFailure counters e
+          muxFailed e (countMuxerFailure counters e)
           traceWith tracer (TraceState Dead)
           throwIO e
         EventJobResult (DemuxerException e) -> do
           -- A close read after every mini-protocol has finished is a normal
           -- end and counts nothing; one read while a protocol runs, and a
-          -- reset at any time, fail the mux and are counted.
+          -- reset at any time, fail the mux and are counted.  A close read
+          -- after the last running mini-protocol was killed, before the
+          -- monitor read the kill, is handled as the kill, as it would be if
+          -- the monitor had read the kill first.
           r <- atomically $ do
             stopped <- case fromException e of
               Just BearerClosed {} -> not <$> anyRunning
               _                    -> return False
-            if stopped
-               then writeTVar muxStatus Stopped
-               else countDemuxerFailure counters e
-                 >> writeTVar muxStatus (Failed e)
-            return stopped
-          traceWith tracer (TraceState Dead)
-          unless r (throwIO e)
+            killed <- if stopped then pendingKill else return Nothing
+            case killed of
+              Just kill -> return (Left kill)
+              Nothing   -> do
+                when stopped $
+                  writeTVar muxStatus Stopped
+                return (Right stopped)
+          case r of
+            Left (pnum, pdir, err) -> miniProtocolKilled pnum pdir err
+            Right stopped
+              | stopped   -> traceWith tracer (TraceState Dead)
+              | otherwise -> do
+                  muxFailed e (countDemuxerFailure counters e)
+                  traceWith tracer (TraceState Dead)
+                  throwIO e
 
         EventControlCmd (CmdStartProtocolThread
-                           StartEagerly
                            ptclState@MiniProtocolState {
                              miniProtocolInfo = MiniProtocolInfo {
                                miniProtocolNum,
                                miniProtocolDir,
-                               miniProtocolCapability
+                               miniProtocolCapability,
+                               miniProtocolStartMode = StartEagerly
                              }
                            }
                            ptclAction) -> do
@@ -571,6 +717,7 @@ monitor tracers@TracersI {
               JobPool.forkJob jobpool $
                 miniProtocolJob
                   tracers
+                  cmdQueue
                   egressQueue
                   ptclState
                   ptclAction
@@ -578,17 +725,18 @@ monitor tracers@TracersI {
               JobPool.forkJobOn cap jobpool $
                 miniProtocolJob
                   tracers
+                  cmdQueue
                   egressQueue
                   ptclState
                   ptclAction
           go monitorCtx
 
         EventControlCmd (CmdStartProtocolThread
-                           StartOnDemand
                            ptclState@MiniProtocolState {
                              miniProtocolInfo = MiniProtocolInfo {
                                miniProtocolNum,
-                               miniProtocolDir
+                               miniProtocolDir,
+                               miniProtocolStartMode = StartOnDemand
                              }
                            }
                            ptclAction) -> do
@@ -602,11 +750,11 @@ monitor tracers@TracersI {
           go monitorCtx'
 
         EventControlCmd (CmdStartProtocolThread
-                           StartOnDemandAny
                            ptclState@MiniProtocolState {
                              miniProtocolInfo = MiniProtocolInfo {
                                miniProtocolNum,
-                               miniProtocolDir
+                               miniProtocolDir,
+                               miniProtocolStartMode = StartOnDemandAny
                              }
                            }
                            ptclAction) -> do
@@ -622,7 +770,7 @@ monitor tracers@TracersI {
         EventControlCmd CmdShutdown -> do
           traceWith tracer TraceStopping
           atomically $ writeTVar muxStatus Stopping
-          JobPool.cancelGroup jobpool MiniProtocolJob
+          _ <- JobPool.cancelGroup jobpool MiniProtocolJob
           -- wait for 2 seconds before the egress queue is drained
           _ <- timeout 2 $
             atomically $
@@ -632,6 +780,9 @@ monitor tracers@TracersI {
           traceWith tracer TraceStopped
           -- by exiting the 'monitor' loop we let the job pool kill demuxer and
           -- muxer threads
+
+        EventControlCmd (CmdMiniProtocolKilled pnum pdir err) ->
+          miniProtocolKilled pnum pdir err
 
         -- Data has arrived on a channel for a mini-protocol for which we have
         -- an on-demand-start protocol thread. So we start it now along with all
@@ -678,6 +829,7 @@ monitor tracers@TracersI {
           JobPool.forkJob jobpool $
             miniProtocolJob
               tracers
+              cmdQueue
               egressQueue
               ptclState
               ptclAction
@@ -685,6 +837,7 @@ monitor tracers@TracersI {
           JobPool.forkJobOn cap jobpool $
             miniProtocolJob
               tracers
+              cmdQueue
               egressQueue
               ptclState
               ptclAction
@@ -797,8 +950,9 @@ muxChannel tracer egressQueue want@(Wanton w) mc md q =
                 then retry
                 else do
                   -- The bytes read for the protocol stay counted.
-                  writeTVar q queued { iqLength = 0, iqBuilder = mempty }
-                  return (toLazyByteString (iqBuilder queued))
+                  let (blob, queued') = takeIngressQueue queued
+                  writeTVar q queued'
+                  return blob
         traceWith tracer $ TraceChannelRecvEnd mc (fromIntegral $ BL.length blob)
         return $ Just blob
 
@@ -822,19 +976,17 @@ runMiniProtocolSTM
   => Mux mode m
   -> MiniProtocolNum
   -> MiniProtocolDirection mode
-  -> StartOnDemandOrEagerly
   -> (ByteChannel m -> m (a, Maybe BL.ByteString))
   -> STM m (STM m (Either SomeException a))
 runMiniProtocolSTM Mux { muxMiniProtocols,
-                      muxControlCmdQueue,
-                      muxStatus
-                    }
-                ptclNum ptclDir
-                startMode
-                protocolAction
+                         muxControlCmdQueue,
+                         muxStatus }
+                   ptclNum ptclDir
+                   protocolAction
 
     -- Ensure the mini-protocol is known and get the status var
-  | Just ptclState@MiniProtocolState{miniProtocolStatusVar}
+  | Just ptclState@MiniProtocolState{miniProtocolStatusVar,
+                                     miniProtocolInfo}
       <- Map.lookup (ptclNum, ptclDir') muxMiniProtocols
 
   = do
@@ -851,7 +1003,7 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
       status <- readTVar miniProtocolStatusVar
       unless (status == StatusIdle) $
         throwSTM (ProtocolAlreadyRunning ptclNum ptclDir' status)
-      let !status' = case startMode of
+      let !status' = case miniProtocolStartMode miniProtocolInfo of
                        StartOnDemand    -> StatusStartOnDemand
                        StartOnDemandAny -> StatusStartOnDemandAny
                        StartEagerly     -> StatusRunning
@@ -861,7 +1013,6 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
       completionVar <- newEmptyTMVar
       writeTQueue muxControlCmdQueue $
         CmdStartProtocolThread
-          startMode
           ptclState
           (MiniProtocolAction protocolAction completionVar)
 
@@ -878,6 +1029,11 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
     -- If the mux was stopped through a call to 'stop' (Stopped)
     -- or in case of an error (Failed) we return the result of
     -- the miniprotocol, or a `Error` if it was still running.
+    -- The mux stops or fails only once none of its mini-protocols can
+    -- complete any more: it has cancelled them, or none was running.
+    -- While the mux is stopping, we wait until it has stopped or failed:
+    -- until then it is not known whether it fails, and with what.  So the
+    -- result does not change once it was returned.
     completionAction :: StrictTMVar m (Either SomeException b)
                      -> STM m (Either SomeException b)
     completionAction completionVar = do
@@ -885,7 +1041,6 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
       case st of
            Ready    -> readTMVar completionVar
            Stopping -> readTMVar completionVar
-                   <|> return (Left $ toException (Shutdown Nothing st))
            Stopped  -> readTMVar completionVar
                    <|> return (Left $ toException (Shutdown Nothing st))
            Failed e -> readTMVar completionVar
@@ -895,7 +1050,8 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
 -- | Arrange to run a protocol thread (for a particular 'MiniProtocolNum' and
 -- 'MiniProtocolDirection') to interact on this protocol's 'Channel'.
 --
--- The protocol thread can either be started eagerly or on-demand:
+-- The protocol thread is started according to the 'miniProtocolStartMode'
+-- of the mini-protocol's 'MiniProtocolInfo', either eagerly or on-demand:
 --
 -- * With 'StartEagerly', the thread is started promptly. This is appropriate
 --   for mini-protocols where the opening message may be sent by this thread.
@@ -904,11 +1060,16 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
 --   received for this mini-protocol. This is appropriate for mini-protocols
 --   where the opening message is sent by the remote peer.
 --
+-- Data received for a mini-protocol started eagerly while it is not running
+-- is a protocol error ('UnexpectedIngress'): the mux terminates.
+--
 -- The result is a STM action to block and wait on the protocol completion.
--- It is safe to call this completion action multiple times: it will always
--- return the same result once the protocol thread completes.
+-- It is safe to call this completion action multiple times: once it has
+-- returned a result, it always returns the same one.
 -- In case the Mux has stopped, either due to an exception or because of a call
--- to muxStop a `Left Error` will be returned from the STM action.
+-- to muxStop a `Left Error` will be returned from the STM action.  While the
+-- Mux is stopping, the STM action blocks until it has stopped or failed, so
+-- that the `Left Error` carries the Mux's failure, if any.
 --
 -- It is an error to start a new protocol thread while one is still running,
 -- for the same 'MiniProtocolNum' and 'MiniProtocolDirection'. This can easily be
@@ -919,6 +1080,17 @@ runMiniProtocolSTM Mux { muxMiniProtocols,
 -- the protocol thread will not actually start until 'run' is called,
 -- irrespective of the 'StartOnDemandOrEagerly' value.
 --
+-- If the protocol thread is killed by an asynchronous exception, the mux
+-- fails with 'MiniProtocolAsyncException', unless another mini-protocol
+-- failed with a synchronous exception by then: the mux fails with that
+-- exception instead.  This covers a mini-protocol which kills a sibling while
+-- cleaning up after its own failure, e.g. block-fetch kills chain-sync in
+-- @bracketFetchClient@.  Such a mini-protocol must kill the sibling and
+-- rethrow its exception without blocking interruptibly in between, e.g. under
+-- 'uninterruptibleMask', as @bracketFetchClient@ does; otherwise the mux can
+-- cancel it before it rethrows, and fail with 'MiniProtocolAsyncException'
+-- for the killed sibling.
+--
 runMiniProtocol
   :: forall mode m a.
      ( Alternative (STM m)
@@ -928,8 +1100,7 @@ runMiniProtocol
   => Mux mode m
   -> MiniProtocolNum
   -> MiniProtocolDirection mode
-  -> StartOnDemandOrEagerly
   -> (ByteChannel m -> m (a, Maybe BL.ByteString))
   -> m (STM m (Either SomeException a))
-runMiniProtocol mux ptclNum ptclDir startMode protocolAction =
-    atomically $ runMiniProtocolSTM mux ptclNum ptclDir startMode protocolAction
+runMiniProtocol mux ptclNum ptclDir protocolAction =
+    atomically $ runMiniProtocolSTM mux ptclNum ptclDir protocolAction

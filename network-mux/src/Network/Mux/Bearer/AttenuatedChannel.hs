@@ -291,15 +291,17 @@ attenuationChannelAsBearer sduSize sduTimeout chan =
           throwIO SDUReadTimeout
 
         Just buf -> do
-          let (hbuf, payload) = BL.splitAt 8 buf
-          case decodeSDU hbuf of
-            Left  e      -> throwIO e
-            Right muxsdu -> do
-              let header = msHeader muxsdu
-              traceWith tracer $ TraceRecvHeaderEnd header
+          let (hbuf, payload) = BL.splitAt msHeaderLength buf
+          case decodeSDUHeaderLazy hbuf of
+            Left e -> throwIO e
+            Right sduHeader -> do
+              traceWith tracer $ TraceRecvHeaderEnd sduHeader
               ts <- getMonotonicTime
-              traceWith tracer $ TraceRecvDeltaQObservation header ts
-              return (muxsdu {msBlob = payload}, ts)
+              traceWith tracer $ TraceRecvDeltaQObservation sduHeader ts
+              return ( SDU { msHeader = sduHeader,
+                             msBlob   = payload }
+                     , ts
+                     )
 
     writeMux :: Tracer m BearerTrace -> TimeoutFn m -> SDU -> m Time
     writeMux tracer _ sdu = do

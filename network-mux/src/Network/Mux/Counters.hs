@@ -73,7 +73,8 @@ data Failures = Failures {
     -- ^ the peer exceeded a mini-protocol's ingress limit
     mfProtocolErrors :: !Word64,
     -- ^ undecodable SDUs, unknown mini-protocols, data an initiator-only
-    -- mux cannot take
+    -- mux cannot take, data for a mini-protocol started eagerly which is not
+    -- running or left unread when it finished ('UnexpectedIngress')
     mfReadErrors     :: !Word64,
     -- ^ the bearer's read failed otherwise: a connection that timed out, a
     -- host unreachable
@@ -290,6 +291,7 @@ demuxerFailure e
       Just IngressQueueOverRun {} -> \f -> f { mfOverruns = mfOverruns f + 1 }
       Just UnknownMiniProtocol {} -> protocolError
       Just InitiatorOnly {}       -> protocolError
+      Just UnexpectedIngress {}   -> protocolError
       Just SDUDecodeError {}      -> protocolError
       _                           -> otherError
   where
@@ -365,7 +367,9 @@ countFailure counters failure =
 
 -- | Count the exception a mini-protocol's thread died with, by its protocol
 -- and our side's direction, unless it is the mux's own or asynchronous,
--- which is the mux ending.
+-- which is the mux ending.  The exception is 'UnexpectedIngress' when
+-- a mini-protocol started eagerly left trailing bytes: the peer's protocol
+-- error, counted as such.
 countMiniProtocolFailure :: MonadSTM m
                          => Maybe (Counters m)
                          -> MiniProtocolNum
@@ -374,8 +378,16 @@ countMiniProtocolFailure :: MonadSTM m
                          -> STM m ()
 countMiniProtocolFailure counters num dir e =
   forM_ counters $ \Counters { countersFailures } ->
-    unless (muxOwn e || isAsync e) $ modifyTVar countersFailures $ \f ->
-      f { mfMiniProtocols = Map.insertWith (+) (num, dir) 1 (mfMiniProtocols f) }
+    case fromException e of
+      Just UnexpectedIngress {} ->
+        modifyTVar countersFailures $ \f ->
+          f { mfProtocolErrors = mfProtocolErrors f + 1 }
+      Just MiniProtocolAsyncException {} ->
+        modifyTVar countersFailures $ \f ->
+          f { mfMiniProtocols = Map.insertWith (+) (num, dir) 1 (mfMiniProtocols f) }
+      _ ->
+        unless (muxOwn e || isAsync e) $ modifyTVar countersFailures $ \f ->
+          f { mfMiniProtocols = Map.insertWith (+) (num, dir) 1 (mfMiniProtocols f) }
 
 -- | A snapshot of one set's counters.
 data CountersTrace =

@@ -7,15 +7,17 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as Bld
 import Data.ByteString.Builder.Extra qualified as Bld
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe qualified as BSU
 import Data.Word
 
 import Network.Mux.Trace
 import Network.Mux.Types
 
 
--- | Encode a 'SDU' as a 'ByteString'.
+-- | Encode an 'SDU' as a lazy 'BL.ByteString'.
 --
--- > Binary format used by 'encodeSDU' and 'decodeSDUHeader'
+-- The first 'msHeaderLength' bytes encode the 'SDUHeader'.
+--
 -- >  0                   1                   2                   3
 -- >  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 -- > +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -29,8 +31,8 @@ import Network.Mux.Types
 -- * transmission time: time when the SDU was sent
 -- * @d@: mini-protocol direction (`MiniProtocolDir`):
 --
---     * 1 - initiator direction
---     * 0 - responder direction
+--     * 0 - initiator direction
+--     * 1 - responder direction
 --
 -- * mini-protocol number (`MiniProtocolNum`)
 -- * length: length of the payload
@@ -52,29 +54,36 @@ encodeSDU sdu =
     putNumAndMode (MiniProtocolNum n) ResponderDir = n .|. 0x8000
 
 
--- | Decode a 'MuSDU' header.  A left inverse of 'encodeSDU'.
+-- | Decode the first 'msHeaderLength' bytes of a lazy 'BL.ByteString'.
+-- The header may span chunks. The payload is left unevaluated.
 --
-decodeSDU :: BL.ByteString -> Either Error SDU
-decodeSDU buf
-    | BL.length buf < msHeaderLength
+decodeSDUHeaderLazy :: BL.ByteString -> Either Error SDUHeader
+decodeSDUHeaderLazy = decodeSDUHeaderStrict . BL.toStrict . BL.take msHeaderLength
+
+
+-- | Decode an SDU header from the first 'msHeaderLength' bytes of a strict
+-- 'BS.ByteString'. Once evaluated, the 'SDUHeader' keeps no reference
+-- to the input because all its fields are strict.
+--
+decodeSDUHeaderStrict :: BS.ByteString -> Either Error SDUHeader
+{-# INLINE decodeSDUHeaderStrict #-}
+decodeSDUHeaderStrict hdr
+    | BS.length hdr < fromIntegral msHeaderLength
     = Left $ SDUDecodeError "not enough bytes"
     | mhLength > 0
-    = Right $ SDU {
-          msHeader = SDUHeader {
-              mhTimestamp,
-              mhNum,
-              mhDir,
-              mhLength
-            }
-        , msBlob   = BL.empty
+    = Right SDUHeader {
+          mhTimestamp,
+          mhNum,
+          mhDir,
+          mhLength
         }
     | otherwise
     = Left $ SDUDecodeError "short SDU"
   where
-    hdr = BL.toStrict $ BL.take msHeaderLength buf
-
+    -- 'BSU.unsafeIndex' is safe: 'hdr' holds at least 'msHeaderLength'
+    -- bytes, which is checked before any field is used.
     byte :: Int -> Word32
-    byte i = fromIntegral $ BS.index hdr i
+    byte i = fromIntegral $ BSU.unsafeIndex hdr i
 
     mhTimestamp = RemoteClockModel $
                       byte 0 `shiftL` 24

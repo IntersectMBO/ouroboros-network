@@ -75,9 +75,9 @@ testProtocols chainSync =
       MiniProtocol {
         miniProtocolNum    = MiniProtocolNum 2,
         miniProtocolStart  = StartOnDemand,
-        miniProtocolLimits = MiniProtocolLimits {
-                               maximumIngressQueue = 0xffff
-                             },
+        miniProtocolLimits = symmetricLimits MiniProtocolLimits {
+                                               maximumIngressQueue = 0xffff
+                                             },
         miniProtocolRun    = chainSync
       }
     ]
@@ -175,7 +175,6 @@ demo chain0 updates delay = do
             clientMux
             miniProtocolNum
             miniProtocolDir
-            Mx.StartEagerly
             (\a -> do
               r <- action a
               return (r, Nothing)
@@ -201,7 +200,6 @@ demo chain0 updates delay = do
             serverMux
             miniProtocolNum
             miniProtocolDir
-            Mx.StartEagerly
             (\a -> do
               r <- action a
               return (r, Nothing)

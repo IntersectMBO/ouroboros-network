@@ -3,6 +3,7 @@
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE FlexibleContexts           #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE LambdaCase                 #-}
 {-# LANGUAGE NamedFieldPuns             #-}
 {-# LANGUAGE OverloadedStrings          #-}
 #if defined(mingw32_HOST_OS)
@@ -37,7 +38,7 @@ import Data.Functor.Identity (Identity (..))
 import Data.List (dropWhileEnd, nub)
 import Data.List qualified as List
 import Data.Map qualified as M
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Tuple (swap)
 import Data.Word
 import Foreign.C.Error (eCONNRESET, eNETDOWN, ePIPE, errnoToIOError)
@@ -113,6 +114,7 @@ tests =
   , testProperty "starvation"                   prop_mux_starvation
   , testProperty "demuxing (Sim)"               prop_demux_sdu_sim
   , testProperty "demuxing (IO)"                prop_demux_sdu_io
+  , testProperty "ingress limit includes each SDU header" unit_demux_ingress_limit
   , testProperty "mux start and stop"           prop_mux_start
   , testProperty "mux restart"                  prop_mux_restart
   , testProperty "mux close (Sim)"              prop_mux_close_sim
@@ -125,6 +127,35 @@ tests =
   , testProperty "send forces a prefix (IO)"    prop_mux_send_forces_prefix_only_io
   , testProperty "send forces a prefix (Sim)"   prop_mux_send_forces_prefix_only_sim
   , testProperty "send traces the length (Sim)" prop_mux_send_end_length
+  , testProperty "async exception in cleanup (Sim)" unit_mux_async_exception_in_cleanup_iosim
+  , testProperty "async exception in cleanup (IO)"  unit_mux_async_exception_in_cleanup_io
+  , testProperty "kill before the peer closes (Sim)" unit_mux_kill_then_close_iosim
+  , testProperty "kill before the peer closes (IO)"  unit_mux_kill_then_close_io
+  , testGroup "completion during teardown" $ concat
+      [ [ testProperty (show teardown ++ " (Sim)") (unit_mux_completion_in_teardown_iosim teardown)
+        , testProperty (show teardown ++ " (IO)")  (unit_mux_completion_in_teardown_io teardown)
+        ]
+      | teardown <- [minBound .. maxBound] ]
+  , testGroup "completion after a failure" $ concat
+      [ [ testProperty (show failure ++ " (Sim)") (unit_mux_completion_after_failure_iosim failure)
+        , testProperty (show failure ++ " (IO)")  (unit_mux_completion_after_failure_io failure)
+        ]
+      | failure <- [minBound .. maxBound] ]
+  , testGroup "completion once run is killed" $ concat
+      [ [ testProperty (show end ++ " (Sim)") (unit_mux_completion_run_killed_iosim end)
+        , testProperty (show end ++ " (IO)")  (unit_mux_completion_run_killed_io end)
+        ]
+      | end <- [minBound .. maxBound] ]
+  , testGroup "exception which ends run" $ concat
+      [ [ testProperty (show source ++ " (Sim)") (unit_mux_run_exception_iosim source)
+        , testProperty (show source ++ " (IO)")  (unit_mux_run_exception_io source)
+        ]
+      | source <- [minBound .. maxBound] ]
+  , testGroup "unexpected ingress" $ concat
+      [ [ testProperty (show ingressCase ++ " (Sim)") (prop_mux_ingress_not_running_iosim ingressCase)
+        , testProperty (show ingressCase ++ " (IO)")  (prop_mux_ingress_not_running_io ingressCase)
+        ]
+      | ingressCase <- [minBound .. maxBound] ]
   , testGroup "Counters"
     [ testGroup "each failure is counted once, where it belongs"
         [ testProperty (show failure) (once (prop_mux_counters_failure failure))
@@ -230,14 +261,25 @@ instance Arbitrary DummyPayload where
         n <- choose (1, 128)
         len <- oneof [ return n
                      , return $ n * 8
-                     , return $ defaultMiniProtocolLimit - n - cborOverhead
-                     , choose (1, defaultMiniProtocolLimit - cborOverhead)
+                     , return $ maxDummyPayloadSize - n
+                     , choose (1, maxDummyPayloadSize)
                      ]
         -- Generating a completly arbitrary bytestring is too costly so it is only
         -- done for short bytestrings.
         DummyPayload <$> genLargeByteString 1024 len
-      where
-        cborOverhead = 7 -- XXX Bytes needed by CBOR to encode the dummy payload
+
+-- | The smallest SDU used to send generated request-response messages.
+reqRespSDUSize :: Mx.SDUSize
+reqRespSDUSize = Mx.SDUSize 1260
+
+-- | A complete encoded message must fit even if all its SDUs queue up.
+maxDummyPayloadSize :: Int
+maxDummyPayloadSize = fullSDUs * payloadSize + max 0 (remaining - headerSize) - cborOverhead
+  where
+    payloadSize = fromIntegral (Mx.getSDUSize reqRespSDUSize)
+    headerSize = fromIntegral Mx.msHeaderLength
+    (fullSDUs, remaining) = defaultMiniProtocolLimit `divMod` (payloadSize + headerSize)
+    cborOverhead = 7  -- request or response envelope and byte-string prefix
 
 instance Serialise DummyPayload where
     encode a = CBOR.encodeBytes (BL.toStrict $ unDummyPayload a)
@@ -301,7 +343,8 @@ instance Arbitrary ArbitrarySDU where
             return $ ArbitraryValidSDU b Nothing
 
         tooLargeSdu = do
-            l <- choose (1 + smallMiniProtocolLimit , 2 * smallMiniProtocolLimit)
+            let maxPayload = smallMiniProtocolLimit - fromIntegral Mx.msHeaderLength
+            l <- choose (maxPayload + 1, 2 * smallMiniProtocolLimit)
             pl <- BL8.pack <$> replicateM l arbitrary
 
             -- This SDU is still considered valid, since the header itself will
@@ -358,17 +401,15 @@ instance Arbitrary Uneven where
       n <- choose (1, 128)
       b <- arbitrary
       (l, k) <- (if b then swap else id) <$>
-                oneof [ (n,) <$> choose (2 * n, defaultMiniProtocolLimit - cborOverhead)
-                      , let k = defaultMiniProtocolLimit - n - cborOverhead
+                oneof [ (n,) <$> choose (2 * n, maxDummyPayloadSize)
+                      , let k = maxDummyPayloadSize - n
                         in (k,) <$> choose (1, k `div` 2)
                       , do
-                          k <- choose (1, defaultMiniProtocolLimit - cborOverhead)
+                          k <- choose (1, maxDummyPayloadSize)
                           return (k, k `div` 2)
                       ]
       Uneven <$> (DummyPayload <$> genLargeByteString 1024 l)
              <*> (DummyPayload <$> genLargeByteString 1024 k)
-      where
-        cborOverhead = 7 -- XXX Bytes needed by CBOR to encode the dummy payload
 
 
 --
@@ -384,8 +425,6 @@ instance Arbitrary Uneven where
 prop_mux_snd_recv :: DummyRun
                   -> Property
 prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
-    let sduLen = Mx.SDUSize 1260
-
     client_w <- atomically $ newTBQueue 10
     client_r <- atomically $ newTBQueue 10
 
@@ -393,10 +432,10 @@ prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
         server_r = client_w
 
         clientBearer = queueChannelAsBearer
-                         sduLen
+                         reqRespSDUSize
                          QueueChannel { writeQueue = client_w, readQueue = client_r }
         serverBearer = queueChannelAsBearer
-                         sduLen
+                         reqRespSDUSize
                          QueueChannel { writeQueue = server_w, readQueue = server_r }
 
         clientTracer' = contramap (Mx.WithBearer ("client" :: String)) activeTracer
@@ -408,14 +447,16 @@ prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
                        miniProtocolNum = Mx.MiniProtocolNum 2,
                        miniProtocolDir = Mx.InitiatorDirectionOnly,
                        miniProtocolLimits = defaultMiniProtocolLimits,
-                       miniProtocolCapability = Nothing
+                       miniProtocolCapability = Nothing,
+                       miniProtocolStartMode  = Mx.StartEagerly
                      }
 
         serverApp = MiniProtocolInfo {
                        miniProtocolNum = Mx.MiniProtocolNum 2,
                        miniProtocolDir = Mx.ResponderDirectionOnly,
                        miniProtocolLimits = defaultMiniProtocolLimits,
-                       miniProtocolCapability = Nothing
+                       miniProtocolCapability = Nothing,
+                       miniProtocolStartMode  = Mx.StartOnDemand
                      }
 
     clientMux <- Mx.new clientTracer Nothing [clientApp]
@@ -438,9 +479,9 @@ prop_mux_snd_recv (DummyRun messages) = ioProperty $ do
         (client_mp, server_mp) <- setupMiniReqRsp (return ()) msgs
 
         clientRes <- Mx.runMiniProtocol clientMux (Mx.miniProtocolNum clientApp) (Mx.miniProtocolDir clientApp)
-                   Mx.StartEagerly client_mp
+                   client_mp
         serverRes <- Mx.runMiniProtocol serverMux (Mx.miniProtocolNum serverApp) (Mx.miniProtocolDir serverApp)
-                   Mx.StartEagerly server_mp
+                   server_mp
         rs_e <- atomically serverRes
         rc_e <- atomically clientRes
         case (rs_e, rc_e) of
@@ -481,13 +522,15 @@ prop_mux_snd_recv_bi (DummyRun messages) (DummyCapability clientCap) (DummyCapab
                         miniProtocolNum = Mx.MiniProtocolNum 2,
                         miniProtocolDir = Mx.InitiatorDirection,
                         miniProtocolLimits = defaultMiniProtocolLimits,
-                        miniProtocolCapability = Nothing
+                        miniProtocolCapability = Nothing,
+                        miniProtocolStartMode  = Mx.StartEagerly
                        }
                      , MiniProtocolInfo {
                         miniProtocolNum = Mx.MiniProtocolNum 2,
                         miniProtocolDir = Mx.ResponderDirection,
                         miniProtocolLimits = defaultMiniProtocolLimits,
-                        miniProtocolCapability = clientCap
+                        miniProtocolCapability = clientCap,
+                        miniProtocolStartMode  = Mx.StartOnDemand
                       }
                      ]
 
@@ -496,13 +539,15 @@ prop_mux_snd_recv_bi (DummyRun messages) (DummyCapability clientCap) (DummyCapab
                         miniProtocolNum = Mx.MiniProtocolNum 2,
                         miniProtocolDir = Mx.ResponderDirection,
                         miniProtocolLimits = defaultMiniProtocolLimits,
-                        miniProtocolCapability = serverCap
+                        miniProtocolCapability = serverCap,
+                        miniProtocolStartMode  = Mx.StartOnDemand
                        }
                      , MiniProtocolInfo {
                         miniProtocolNum = Mx.MiniProtocolNum 2,
                         miniProtocolDir = Mx.InitiatorDirection,
                         miniProtocolLimits = defaultMiniProtocolLimits,
-                        miniProtocolCapability = Nothing
+                        miniProtocolCapability = Nothing,
+                        miniProtocolStartMode  = Mx.StartEagerly
                        }
                      ]
 
@@ -580,24 +625,22 @@ prop_mux_snd_recv_bi (DummyRun messages) (DummyCapability clientCap) (DummyCapab
             clientMux
             miniProtocolNum
             miniProtocolDir
-            strat
             chan
           | MiniProtocolInfo {miniProtocolNum, miniProtocolDir} <- clientApps
-          , (strat, chan) <- case miniProtocolDir of
-                              Mx.InitiatorDirection -> [(Mx.StartEagerly, client_mp)]
-                              _                     -> [(Mx.StartOnDemand, server_mp)]
+          , chan <- case miniProtocolDir of
+                      Mx.InitiatorDirection -> [client_mp]
+                      _                     -> [server_mp]
           ]
         serverRes <- sequence
           [ Mx.runMiniProtocol
             serverMux
             miniProtocolNum
             miniProtocolDir
-            strat
             chan
           | MiniProtocolInfo {miniProtocolNum, miniProtocolDir} <- serverApps
-          , (strat, chan) <- case miniProtocolDir of
-                              Mx.InitiatorDirection -> [(Mx.StartEagerly, client_mp)]
-                              _                     -> [(Mx.StartOnDemand, server_mp)]
+          , chan <- case miniProtocolDir of
+                      Mx.InitiatorDirection -> [client_mp]
+                      _                     -> [server_mp]
           ]
 
         rs <- mapM getResult serverRes
@@ -647,14 +690,16 @@ prop_mux_snd_recv_compat messages = ioProperty $ do
                            miniProtocolNum        = Mx.MiniProtocolNum 2,
                            miniProtocolLimits     = defaultMiniProtocolLimits,
                            miniProtocolDir        = Mx.InitiatorDirectionOnly,
-                           miniProtocolCapability = Nothing }
+                           miniProtocolCapability = Nothing,
+                           miniProtocolStartMode  = Mx.StartEagerly }
                        ]
 
         serverBundle = [ MiniProtocolInfo {
                            miniProtocolNum        = Mx.MiniProtocolNum 2,
                            miniProtocolLimits     = defaultMiniProtocolLimits,
                            miniProtocolDir        = Mx.ResponderDirectionOnly,
-                           miniProtocolCapability = Nothing }
+                           miniProtocolCapability = Nothing,
+                           miniProtocolStartMode  = Mx.StartEagerly }
                        ]
 
     clientAsync <- async $ do
@@ -663,7 +708,6 @@ prop_mux_snd_recv_compat messages = ioProperty $ do
         clientMux
         (Mx.MiniProtocolNum 2)
         Mx.InitiatorDirectionOnly
-        Mx.StartEagerly
         (\chann -> do
           r <- client_mp chann
           return (r, Nothing)
@@ -681,7 +725,6 @@ prop_mux_snd_recv_compat messages = ioProperty $ do
         serverMux
         (Mx.MiniProtocolNum 2)
         Mx.ResponderDirectionOnly
-        Mx.StartEagerly
         (\chann -> do
           r <- server_mp chann
           return (r, Nothing)
@@ -853,7 +896,8 @@ runMuxApplication (DummyCapability rspCap) initApps initBearer respApps respBear
             miniProtocolNum        = Mx.MiniProtocolNum pn,
             miniProtocolDir        = Mx.ResponderDirectionOnly,
             miniProtocolLimits     = defaultMiniProtocolLimits,
-            miniProtocolCapability = rspCap
+            miniProtocolCapability = rspCap,
+            miniProtocolStartMode  = Mx.StartOnDemand
           }
         )
         respApps'
@@ -862,7 +906,6 @@ runMuxApplication (DummyCapability rspCap) initApps initBearer respApps respBear
                               respMux
                               (Mx.MiniProtocolNum pn)
                               Mx.ResponderDirectionOnly
-                              Mx.StartOnDemand
                               app
                            | (pn, app) <- respApps'
                            ]
@@ -872,7 +915,8 @@ runMuxApplication (DummyCapability rspCap) initApps initBearer respApps respBear
             miniProtocolNum        = Mx.MiniProtocolNum pn,
             miniProtocolDir        = Mx.InitiatorDirectionOnly,
             miniProtocolLimits     = defaultMiniProtocolLimits,
-            miniProtocolCapability = Nothing
+            miniProtocolCapability = Nothing,
+            miniProtocolStartMode  = Mx.StartEagerly
           }
         )
         initApps'
@@ -881,7 +925,6 @@ runMuxApplication (DummyCapability rspCap) initApps initBearer respApps respBear
                               initMux
                               (Mx.MiniProtocolNum pn)
                               Mx.InitiatorDirectionOnly
-                              Mx.StartEagerly
                               app
                            | (pn, app) <- initApps'
                            ]
@@ -1130,13 +1173,15 @@ prop_mux_starvation (Uneven response0 response1) =
                          miniProtocolNum = Mx.MiniProtocolNum 2,
                          miniProtocolDir = Mx.InitiatorDirectionOnly,
                          miniProtocolLimits = defaultMiniProtocolLimits,
-                         miniProtocolCapability = Nothing
+                         miniProtocolCapability = Nothing,
+                         miniProtocolStartMode  = Mx.StartEagerly
                        }
         clientApp3 = MiniProtocolInfo {
                          miniProtocolNum = Mx.MiniProtocolNum 3,
                          miniProtocolDir = Mx.InitiatorDirectionOnly,
                          miniProtocolLimits = defaultMiniProtocolLimits,
-                         miniProtocolCapability = Nothing
+                         miniProtocolCapability = Nothing,
+                         miniProtocolStartMode  = Mx.StartEagerly
                        }
 
         serverApp2, serverApp3 :: MiniProtocolInfo Mx.ResponderMode
@@ -1144,28 +1189,30 @@ prop_mux_starvation (Uneven response0 response1) =
                          miniProtocolNum = Mx.MiniProtocolNum 2,
                          miniProtocolDir = Mx.ResponderDirectionOnly,
                          miniProtocolLimits = defaultMiniProtocolLimits,
-                         miniProtocolCapability = Nothing
+                         miniProtocolCapability = Nothing,
+                         miniProtocolStartMode  = Mx.StartOnDemand
                        }
         serverApp3 = MiniProtocolInfo {
                          miniProtocolNum = Mx.MiniProtocolNum 3,
                          miniProtocolDir = Mx.ResponderDirectionOnly,
                          miniProtocolLimits = defaultMiniProtocolLimits,
-                         miniProtocolCapability = Nothing
+                         miniProtocolCapability = Nothing,
+                         miniProtocolStartMode  = Mx.StartOnDemand
                        }
 
     serverMux <- Mx.new serverTracer Nothing [serverApp2, serverApp3]
     serverMux_aid <- async $ Mx.run serverMux serverBearer
     serverRes2 <- Mx.runMiniProtocol serverMux (miniProtocolNum serverApp2) (miniProtocolDir serverApp2)
-                   Mx.StartOnDemand server_short
+                   server_short
     serverRes3 <- Mx.runMiniProtocol serverMux (miniProtocolNum serverApp3) (miniProtocolDir serverApp3)
-                   Mx.StartOnDemand server_long
+                   server_long
 
     clientMux <- Mx.new clientTracer Nothing [clientApp2, clientApp3]
     clientMux_aid <- async $ Mx.run clientMux clientBearer
     clientRes2 <- Mx.runMiniProtocol clientMux (miniProtocolNum clientApp2) (miniProtocolDir clientApp2)
-                   Mx.StartEagerly client_short
+                   client_short
     clientRes3 <- Mx.runMiniProtocol clientMux (miniProtocolNum clientApp3) (miniProtocolDir clientApp3)
-                   Mx.StartEagerly client_long
+                   client_long
 
 
     -- Fetch results
@@ -1253,34 +1300,42 @@ instance Arbitrary SDUCodecCase where
         boundary :: Arbitrary a => [a] -> Gen a
         boundary xs = frequency ([(1, pure x) | x <- xs] ++ [(3, arbitrary)])
 
--- | Wire format and round-trip check of 'Mx.encodeSDU' / 'Mx.decodeSDU'.
+-- | Wire format and round-trip check of 'Mx.encodeSDU' and the header decoders.
 --
 -- The encoding must be byte identical to a reference 'Bin.runPut' based
--- encoder (the previous implementation of 'Mx.encodeSDU') and
--- 'Mx.decodeSDU' must recover the header exactly.  Note that
--- 'Mx.decodeSDU' rejects zero length SDUs and truncated headers.
+-- encoder. Both decoders must recover the header exactly and reject
+-- zero-length SDUs and truncated headers.
 --
 prop_sdu_codec :: SDUCodecCase -> Property
 prop_sdu_codec (SDUCodecCase ts num dir len) =
          counterexample "wire format differs from reference encoder"
            (encoded === reference)
-    .&&. forAll (choose (0, Mx.msHeaderLength - 1)) (\k ->
-           counterexample ("truncated header of length " ++ show k ++ " not rejected") $
-             case Mx.decodeSDU (BL.take k encoded) of
-               Left (Mx.SDUDecodeError _) -> True
-               _                          -> False)
-    .&&. case Mx.decodeSDU encoded of
-           Left (Mx.SDUDecodeError e) ->
-             counterexample ("unexpected decode error: " ++ e) (len === 0)
-           Left e ->
-             counterexample ("unexpected error: " ++ show e) False
-           Right sdu' ->
-                  len =/= 0
-             .&&. Mx.unRemoteClockModel (Mx.msTimestamp sdu') === ts
-             .&&. Mx.msNum sdu'    === Mx.MiniProtocolNum num
-             .&&. Mx.msDir sdu'    === dir
-             .&&. Mx.msLength sdu' === len
+    .&&. counterexample "strict decoder"
+           (checkDecoder (Mx.decodeSDUHeaderStrict . BL.toStrict) encoded)
+    .&&. counterexample "lazy decoder with one byte per header chunk"
+           (checkDecoder Mx.decodeSDUHeaderLazy chunked)
   where
+    checkDecoder :: (BL.ByteString -> Either Mx.Error Mx.SDUHeader)
+                 -> BL.ByteString
+                 -> Property
+    checkDecoder decodeHeader input =
+             forAll (choose (0, Mx.msHeaderLength - 1)) (\k ->
+               counterexample ("truncated header of length " ++ show k ++ " not rejected") $
+                 case decodeHeader (BL.take k input) of
+                   Left (Mx.SDUDecodeError _) -> True
+                   _                          -> False)
+        .&&. case decodeHeader input of
+               Left (Mx.SDUDecodeError e) ->
+                 counterexample ("unexpected decode error: " ++ e) (len === 0)
+               Left e ->
+                 counterexample ("unexpected error: " ++ show e) False
+               Right hdr ->
+                      len =/= 0
+                 .&&. Mx.unRemoteClockModel (Mx.mhTimestamp hdr) === ts
+                 .&&. Mx.mhNum hdr    === Mx.MiniProtocolNum num
+                 .&&. Mx.mhDir hdr    === dir
+                 .&&. Mx.mhLength hdr === len
+
     blob = BL.replicate (fromIntegral len) 0xa5
     sdu  = Mx.SDU {
         Mx.msHeader = Mx.SDUHeader {
@@ -1292,6 +1347,8 @@ prop_sdu_codec (SDUCodecCase ts num dir len) =
         Mx.msBlob = blob
       }
     encoded   = Mx.encodeSDU sdu
+    chunked   = BL.fromChunks (map BS.singleton (BL.unpack (BL.take Mx.msHeaderLength encoded)))
+             <> error "header decoder evaluated the payload"
     reference = Bin.runPut refPut `BL.append` blob
     refPut = do
         Bin.putWord32be ts
@@ -1299,6 +1356,35 @@ prop_sdu_codec (SDUCodecCase ts num dir len) =
                             Mx.InitiatorDir -> num
                             Mx.ResponderDir -> num .|. 0x8000
         Bin.putWord16be len
+
+-- | Two SDUs queue before the responder starts. Their encoded lengths give
+-- the exact limit that admits both. One byte less must reject the second.
+unit_demux_ingress_limit :: Property
+unit_demux_ingress_limit = once $ conjoin
+    [ counterexample "exact fit" $ runWithLimit wireBytes === Nothing
+    , counterexample "one byte over" $ runWithLimit (wireBytes - 1) === Just num
+    ]
+  where
+    num = Mx.MiniProtocolNum 2
+    sdus = map (peerSDU num Mx.InitiatorDir) ["first", "second"]
+    wireBytes = fromIntegral $ sum (map (BL.length . Mx.encodeSDU) sdus)
+
+    runWithLimit :: Int -> Maybe Mx.MiniProtocolNum
+    runWithLimit limit = runSimOrThrow $ do
+      pending <- atomically newTQueue
+      atomically $ mapM_ (writeTQueue pending) sdus
+      let readSDU _ = do
+            next <- atomically $ tryReadTQueue pending
+            case next of
+              Just sdu -> (sdu,) <$> getMonotonicTime
+              Nothing  -> throwIO (Mx.BearerClosed "end of test input")
+          bearer = modelledBearer readSDU (\_ -> error "unexpected write")
+          info = MiniProtocolInfo num Mx.ResponderDirectionOnly (MiniProtocolLimits limit)
+                                  Nothing Mx.StartOnDemand
+      mux <- Mx.new Mx.nullTracers Nothing [info]
+      (Nothing <$ Mx.run mux bearer) `catch` \err -> case err of
+        Mx.IngressQueueOverRun n _ -> return (Just n)
+        _                          -> throwIO err
 
 -- | Verify ingress processing of valid and invalid SDUs.
 --
@@ -1331,7 +1417,8 @@ prop_demux_sdu a = do
                            miniProtocolNum = Mx.MiniProtocolNum 2,
                            miniProtocolDir = Mx.ResponderDirectionOnly,
                            miniProtocolLimits = smallMiniProtocolLimits,
-                           miniProtocolCapability = Nothing
+                           miniProtocolCapability = Nothing,
+                           miniProtocolStartMode  = Mx.StartEagerly
                          }
 
         (client_w, said, waitServerRes, mux, counters) <- plainServer server_mps (serverRsp stopVar)
@@ -1364,7 +1451,8 @@ prop_demux_sdu a = do
                             miniProtocolNum = Mx.MiniProtocolNum 2,
                             miniProtocolDir = Mx.ResponderDirectionOnly,
                             miniProtocolLimits = defaultMiniProtocolLimits,
-                            miniProtocolCapability = Nothing
+                            miniProtocolCapability = Nothing,
+                            miniProtocolStartMode  = Mx.StartEagerly
                           }
 
         (client_w, said, waitServerRes, mux, counters) <- plainServer server_mps (serverRsp stopVar)
@@ -1396,7 +1484,8 @@ prop_demux_sdu a = do
                             miniProtocolNum = Mx.MiniProtocolNum 2,
                             miniProtocolDir = Mx.ResponderDirectionOnly,
                             miniProtocolLimits = defaultMiniProtocolLimits,
-                            miniProtocolCapability = Nothing
+                            miniProtocolCapability = Nothing,
+                            miniProtocolStartMode  = Mx.StartEagerly
                           }
 
         (client_w, said, waitServerRes, mux, counters) <- plainServer server_mps (serverRsp stopVar)
@@ -1450,7 +1539,6 @@ prop_demux_sdu a = do
         serverRes <- Mx.runMiniProtocol serverMux
                                         (Mx.miniProtocolNum serverApp)
                                         (Mx.miniProtocolDir serverApp)
-                                        Mx.StartEagerly
                                         server_mp
 
         said <- async $ Mx.run serverMux serverBearer
@@ -1676,8 +1764,15 @@ dummyRestartingAppToChannel (app, r) = \_ -> do
          DummyAppFail    -> throwIO $ Mx.Shutdown Nothing Mx.Ready
 
 
+-- | Initiators are started eagerly, responders according to 'daStart'.
+--
 appToInfo :: Mx.MiniProtocolDirection mode -> DummyApp -> MiniProtocolInfo mode
-appToInfo d da = MiniProtocolInfo (daNum da) d defaultMiniProtocolLimits Nothing
+appToInfo d da =
+    MiniProtocolInfo (daNum da) d defaultMiniProtocolLimits Nothing startMode
+  where
+    startMode = case Mx.protocolDirEnum d of
+      Mx.InitiatorDir -> Mx.StartEagerly
+      Mx.ResponderDir -> unDummyStart (daStart da)
 
 triggerApp :: forall m.
               ( MonadAsync m
@@ -1788,7 +1883,6 @@ prop_mux_restart_m (DummyRestartingInitiatorApps apps) = do
                            mux
                           (daNum $ fst app)
                           Mx.InitiatorDirectionOnly
-                          Mx.StartEagerly
                           (dummyRestartingAppToChannel app)
                        | app <- apps
                        ]
@@ -1809,7 +1903,7 @@ prop_mux_restart_m (DummyRestartingInitiatorApps apps) = do
              Right (app, 0) -> do
                  runRestartingApps mux $ M.delete (daNum app) ops
              Right (app, restarts) -> do
-                 op <- Mx.runMiniProtocol mux (daNum app) Mx.InitiatorDirectionOnly Mx.StartEagerly
+                 op <- Mx.runMiniProtocol mux (daNum app) Mx.InitiatorDirectionOnly
                          (dummyRestartingAppToChannel (app, restarts - 1))
                  runRestartingApps mux $ M.insert (daNum app) op ops
 
@@ -1835,7 +1929,6 @@ prop_mux_restart_m (DummyRestartingResponderApps rapps) = do
                            mux
                           (daNum $ fst app)
                           Mx.ResponderDirectionOnly
-                          Mx.StartEagerly
                           (dummyRestartingAppToChannel app)
                        | app <- rapps
                        ]
@@ -1858,7 +1951,6 @@ prop_mux_restart_m (DummyRestartingResponderApps rapps) = do
                  runRestartingApps mux $ M.delete (daNum app) ops
              Right (app, restarts) -> do
                  op <- Mx.runMiniProtocol mux (daNum app) Mx.ResponderDirectionOnly
-                           (unDummyStart $ daStart app)
                            (dummyRestartingAppToChannel (app, restarts - 1))
                  runRestartingApps mux $ M.insert (daNum app) op ops
 
@@ -1885,7 +1977,6 @@ prop_mux_restart_m (DummyRestartingInitiatorResponderApps rapps) = do
                                mux
                                (daNum $ fst app)
                                Mx.InitiatorDirection
-                               Mx.StartEagerly
                                (dummyRestartingAppToChannel (fst app, (Mx.InitiatorDirection, snd app)))
                            | app <- rapps
                            ]
@@ -1893,7 +1984,6 @@ prop_mux_restart_m (DummyRestartingInitiatorResponderApps rapps) = do
                                mux
                                (daNum $ fst app)
                                Mx.ResponderDirection
-                               (unDummyStart $ daStart $ fst app)
                                (dummyRestartingAppToChannel (fst app, (Mx.ResponderDirection, snd app)))
                            | app <- rapps
                            ]
@@ -1921,10 +2011,7 @@ prop_mux_restart_m (DummyRestartingInitiatorResponderApps rapps) = do
                  runRestartingApps mux $ M.delete opKey ops
              Right (app, (dir, restarts)) -> do
                  let opKey = (dir, daNum app)
-                     strat = case dir of
-                                  Mx.InitiatorDirection -> Mx.StartEagerly
-                                  Mx.ResponderDirection -> unDummyStart $ daStart app
-                 op <- Mx.runMiniProtocol mux (daNum app) dir strat (dummyRestartingAppToChannel (app, (dir, restarts - 1)))
+                 op <- Mx.runMiniProtocol mux (daNum app) dir (dummyRestartingAppToChannel (app, (dir, restarts - 1)))
                  runRestartingApps mux $ M.insert opKey op ops
 
 
@@ -1972,7 +2059,6 @@ prop_mux_start_m bearer _ checkRes (DummyInitiatorApps apps) runTime _ = do
                            mux
                           (daNum app)
                           Mx.InitiatorDirectionOnly
-                          Mx.StartEagerly
                           (dummyAppToChannel app)
                        | app <- apps
                        ]
@@ -1995,7 +2081,6 @@ prop_mux_start_m bearer trigger checkRes (DummyResponderApps apps) runTime anySt
                            mux
                           (daNum app)
                           Mx.ResponderDirectionOnly
-                          (unDummyStart $ daStart app)
                           (dummyAppToChannel app)
                        | app <- apps
                        ]
@@ -2025,7 +2110,6 @@ prop_mux_start_m bearer _trigger _checkRes (DummyResponderAppsKillMux apps) runT
                            mux
                           (daNum app)
                           Mx.ResponderDirectionOnly
-                          (unDummyStart $ daStart app)
                           (dummyAppToChannel app)
                        | app <- apps
                        ]
@@ -2048,7 +2132,6 @@ prop_mux_start_m bearer trigger checkRes (DummyInitiatorResponderApps apps) runT
                                mux
                                (daNum app)
                                Mx.InitiatorDirection
-                               Mx.StartEagerly
                                (dummyAppToChannel app)
                            | app <- apps
                            ]
@@ -2056,7 +2139,6 @@ prop_mux_start_m bearer trigger checkRes (DummyInitiatorResponderApps apps) runT
                                mux
                                (daNum app)
                                Mx.ResponderDirection
-                               (unDummyStart $ daStart app)
                                (dummyAppToChannel app)
                            | app <- apps
                            ]
@@ -2243,7 +2325,8 @@ close_experiment
                            miniProtocolNum,
                            miniProtocolDir = Mx.InitiatorDirectionOnly,
                            miniProtocolLimits = Mx.MiniProtocolLimits maxBound,
-                           miniProtocolCapability = Nothing
+                           miniProtocolCapability = Nothing,
+                           miniProtocolStartMode  = Mx.StartEagerly
                          }
                        ])
                 Mx.stop $ \mux ->
@@ -2251,7 +2334,7 @@ close_experiment
           withAsync (Mx.run mux clientBearer) $ \_muxAsync ->
                 Mx.runMiniProtocol
                   mux miniProtocolNum
-                  Mx.InitiatorDirectionOnly Mx.StartEagerly
+                  Mx.InitiatorDirectionOnly
                   (\chan -> mkClient >>= runClientCBOR clientTracer chan)
             >>= atomically
       )
@@ -2263,7 +2346,8 @@ close_experiment
                                 miniProtocolNum,
                                 miniProtocolDir = Mx.ResponderDirectionOnly,
                                 miniProtocolLimits = Mx.MiniProtocolLimits maxBound,
-                                miniProtocolCapability = Nothing
+                                miniProtocolCapability = Nothing,
+                                miniProtocolStartMode  = Mx.StartOnDemand
                               }
                             ])
                     Mx.stop $ \mux ->
@@ -2271,7 +2355,7 @@ close_experiment
             withAsync (Mx.run mux serverBearer) $ \_muxAsync -> do
                   Mx.runMiniProtocol
                     mux miniProtocolNum
-                    Mx.ResponderDirectionOnly Mx.StartOnDemand
+                    Mx.ResponderDirectionOnly
                     (\chan -> runServerCBOR serverTracer chan (server acc0))
               >>= atomically
           )
@@ -2765,7 +2849,8 @@ prop_mux_trailing_bytes reminder (NonEmptyByteString received) = do
                       miniProtocolNum,
                       miniProtocolDir = Mx.ResponderDirectionOnly,
                       miniProtocolLimits = Mx.MiniProtocolLimits maxBound,
-                      miniProtocolCapability = Nothing
+                      miniProtocolCapability = Nothing,
+                      miniProtocolStartMode  = Mx.StartOnDemand
                     }
                   ]
     withAsync (Mx.run mux bearer) $ \_ -> do
@@ -2796,7 +2881,6 @@ prop_mux_trailing_bytes reminder (NonEmptyByteString received) = do
               mux
               miniProtocolNum
               Mx.ResponderDirectionOnly
-              Mx.StartEagerly
               (\_ -> do
                 labelThisThread "resp:1"
                 return ((), Just reminder))
@@ -2806,7 +2890,6 @@ prop_mux_trailing_bytes reminder (NonEmptyByteString received) = do
               mux
               miniProtocolNum
               Mx.ResponderDirectionOnly
-              Mx.StartEagerly
               (\chan -> do
                 labelThisThread "resp:2"
                 let expectedLen = BL.length reminder + BL.length received
@@ -2874,7 +2957,8 @@ prop_mux_pure_exception = do
                       miniProtocolNum,
                       miniProtocolDir = Mx.ResponderDirectionOnly,
                       miniProtocolLimits = Mx.MiniProtocolLimits maxBound,
-                      miniProtocolCapability = Nothing
+                      miniProtocolCapability = Nothing,
+                      miniProtocolStartMode  = Mx.StartEagerly
                     }
                   ]
     withAsync (Mx.run mux bearer) $ \_ -> do
@@ -2882,7 +2966,6 @@ prop_mux_pure_exception = do
               mux
               miniProtocolNum
               Mx.ResponderDirectionOnly
-              Mx.StartEagerly
               (\_ -> do
                 labelThisThread "resp:1"
                 throwIO (error "pure exception" :: IOError))
@@ -2916,6 +2999,7 @@ compareErrors Mx.UnknownMiniProtocol {} Mx.UnknownMiniProtocol {} = True
 compareErrors Mx.BearerClosed {}        Mx.BearerClosed {}        = True
 compareErrors Mx.IngressQueueOverRun {} Mx.IngressQueueOverRun {} = True
 compareErrors Mx.InitiatorOnly {}       Mx.InitiatorOnly {}       = True
+compareErrors Mx.UnexpectedIngress {}   Mx.UnexpectedIngress {}   = True
 compareErrors Mx.IOException {}         Mx.IOException {}         = True
 compareErrors Mx.SDUDecodeError {}      Mx.SDUDecodeError {}      = True
 compareErrors Mx.SDUReadTimeout {}      Mx.SDUReadTimeout {}      = True
@@ -3051,7 +3135,10 @@ sendProtocolInfo dir =
       miniProtocolNum        = sendProtocol,
       miniProtocolDir        = dir,
       miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 16000000 },
-      miniProtocolCapability = Nothing
+      miniProtocolCapability = Nothing,
+      miniProtocolStartMode  = case Mx.protocolDirEnum dir of
+                                 Mx.InitiatorDir -> Mx.StartEagerly
+                                 Mx.ResponderDir -> Mx.StartOnDemand
     }
 
 sendForcesPrefixOnly
@@ -3088,13 +3175,13 @@ sendForcesPrefixOnly c@SendCase { evaluated, chunkLength, inside, offset } = do
               case r of
                    Left (_ :: ErrorCall) -> atomically (writeTVar failed True)
                    Right ()              -> atomically (writeTVar var True)
-        _ <- Mx.runMiniProtocol serverMux sendProtocol Mx.ResponderDirection Mx.StartOnDemand $ \chan -> do
+        _ <- Mx.runMiniProtocol serverMux sendProtocol Mx.ResponderDirection $ \chan -> do
                _ <- Mx.recv chan
                sending first (message serverBearer) chan
                atomically (writeTVar entered True)
                sending second (BL8.pack "after") chan
                return ((), Nothing)
-        _ <- Mx.runMiniProtocol clientMux sendProtocol Mx.InitiatorDirection Mx.StartEagerly $ \chan -> do
+        _ <- Mx.runMiniProtocol clientMux sendProtocol Mx.InitiatorDirection $ \chan -> do
                Mx.send chan (BL8.pack "req")
                return ((), Nothing)
         -- The second send has been entered and the outcome has reached the
@@ -3213,7 +3300,7 @@ sendEvents chunk lens = do
     serverMux <- Mx.new Mx.nullTracers Nothing [sendProtocolInfo Mx.ResponderDirection]
     withAsync (Mx.run clientMux clientBearer) $ \_ ->
       withAsync (Mx.run serverMux serverBearer) $ \_ -> do
-        done <- Mx.runMiniProtocol clientMux sendProtocol Mx.InitiatorDirection Mx.StartEagerly $ \chan -> do
+        done <- Mx.runMiniProtocol clientMux sendProtocol Mx.InitiatorDirection $ \chan -> do
                   forM_ lens $ \len -> Mx.send chan (message len)
                   return ((), Nothing)
         _ <- atomically done
@@ -3235,20 +3322,20 @@ resetError = errnoToIOError "recv" eCONNRESET Nothing Nothing
 
 -- | The ways a mux can end that the counters tell apart, and one they do
 -- not count: the peer closing, read while no mini-protocol is running,
--- after the last finished or after one was killed from outside, in its
--- action or waiting for the muxer to take its last bytes, which ends the
--- mux stopped.
+-- after the last finished, which ends the mux stopped.  A mini-protocol
+-- killed from outside, in its action or waiting for the muxer to take its
+-- last bytes, fails the mux, counted as that mini-protocol's failure.
 data MuxFailure = ReadTimeout | ReadError | ReadReset | ReadResetIdle | PeerClosed | PeerClosedIdle
                 | PeerClosedKilled | PeerClosedKilledDraining | DecodeError | UnknownProtocol
-                | InitiatorOnlyData | Overrun | ReadOther | WriteTimeout | WriteError | WriteReset
-                | WriteResetIdle | WriteOther | ProtocolFailure
+                | InitiatorOnlyData | IdleEagerData | Overrun | ReadOther | WriteTimeout | WriteError | WriteReset
+                | WriteResetIdle | WriteOther | ProtocolFailure | EagerTrailing
   deriving (Show, Eq, Enum, Bounded)
 
 -- | A mux that fails in the given way counts that failure, once, and nothing
 -- else, and ends failed; a close read with nothing running, after the last
--- protocol finished or after one was killed from outside, counts nothing
--- and ends it stopped, a reset then fails it; a killed protocol cannot be
--- started again. The protocol-level
+-- protocol finished, counts nothing and ends it stopped, a reset then fails
+-- it; a mini-protocol killed from outside fails the mux and is counted as
+-- that mini-protocol's failure. The protocol-level
 -- failures come from real SDUs through the demuxer; the timeouts, the I/O
 -- errors and the closes are thrown by the bearer, as the socket bearer does,
 -- and so is an error of another kind, as an encoding that would not force
@@ -3266,7 +3353,7 @@ prop_mux_counters_failure failure =
     -- Whether the mux ends stopped rather than failed: only on a close read
     -- with nothing running.
     stops :: MuxFailure -> Bool
-    stops f = f `elem` [PeerClosedIdle, PeerClosedKilled, PeerClosedKilledDraining]
+    stops f = f `elem` [PeerClosedIdle]
 
     -- Bytes too: nothing is written when the write fails or is held, and
     -- nothing read is counted: an SDU that overruns is not, the write that
@@ -3288,12 +3375,19 @@ prop_mux_counters_failure failure =
       DecodeError              -> failed Mx.noFailures { Mx.mfProtocolErrors = 1 }
       UnknownProtocol          -> failed Mx.noFailures { Mx.mfProtocolErrors = 1 }
       InitiatorOnlyData        -> failed Mx.noFailures { Mx.mfProtocolErrors = 1 }
+      IdleEagerData            -> failed Mx.noFailures { Mx.mfProtocolErrors = 1 }
       PeerClosed               -> failed Mx.noFailures { Mx.mfPeerClosed = 1 }
       PeerClosedIdle           -> failed Mx.noFailures
+      -- a kill fails the mux before the peer closes
       PeerClosedKilled         -> failed Mx.noFailures
+                                    { Mx.mfMiniProtocols = M.singleton (num, Mx.InitiatorDir) 1 }
       PeerClosedKilledDraining -> failed Mx.noFailures
+                                    { Mx.mfMiniProtocols = M.singleton (num, Mx.InitiatorDir) 1 }
       ProtocolFailure          -> failed Mx.noFailures
                                     { Mx.mfMiniProtocols = M.singleton (num, Mx.InitiatorDir) 1 }
+      -- trailing bytes left by a mini-protocol started eagerly are the
+      -- peer's protocol error
+      EagerTrailing            -> failed Mx.noFailures { Mx.mfProtocolErrors = 1 }
 
     -- The failures, and no bytes.
     failed :: Mx.Failures -> Mx.Counts
@@ -3329,7 +3423,8 @@ prop_mux_counters_failure failure =
               miniProtocolNum        = num,
               miniProtocolDir        = Mx.InitiatorDirectionOnly,
               miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 16 },
-              miniProtocolCapability = Nothing }
+              miniProtocolCapability = Nothing,
+              miniProtocolStartMode  = Mx.StartEagerly }
           -- A second mini-protocol the test never starts, numbered below the
           -- first so the mux's map lists it first: a close while the first
           -- runs finds one idle, then one running.
@@ -3402,7 +3497,7 @@ prop_mux_counters_failure failure =
       withAsync (Mx.run mux bearer) $ \muxA -> do
         let initiator :: (Mx.ByteChannel (IOSim s) -> IOSim s ()) -> IOSim s ()
             initiator body =
-              void $ Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly Mx.StartEagerly
+              void $ Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly
                        (\chan -> body chan >> return ((), Nothing))
 
             -- Bytes from the peer, as its bearer sent them.
@@ -3428,7 +3523,7 @@ prop_mux_counters_failure failure =
                 status <- Mx.miniProtocolStateMap mux M.! (num, Mx.InitiatorDir)
                 check (status /= Mx.StatusRunning)
               forM_ ended $ \() -> do
-                started <- try $ Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly Mx.StartEagerly
+                started <- try $ Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly
                                    (\_ -> return ((), Nothing))
                 case started of
                      Left (Mx.ProtocolAlreadyRunning _ _ Mx.StatusKilled) -> return ()
@@ -3440,7 +3535,14 @@ prop_mux_counters_failure failure =
              UnknownProtocol          -> fromPeer (sdu (Mx.MiniProtocolNum 99) Mx.ResponderDir x)
              -- Data from an initiator, for a responder this mux does not run.
              InitiatorOnlyData        -> fromPeer (sdu num Mx.InitiatorDir x)
-             Overrun                  -> fromPeer (sdu num Mx.ResponderDir (BL.replicate 100 0))
+             -- Data from a responder, for the initiator, which is started
+             -- eagerly but is not running.
+             IdleEagerData            -> fromPeer (sdu num Mx.ResponderDir x)
+             -- The initiator runs, but doesn't read, so the data overruns its
+             -- queue.
+             Overrun                  -> do
+               initiator (\_ -> threadDelay 3600)
+               fromPeer (sdu num Mx.ResponderDir (BL.replicate 100 0))
              WriteTimeout             -> initiator (\chan -> Mx.send chan x)
              WriteError               -> initiator (\chan -> Mx.send chan x)
              WriteReset               -> initiator $ \chan ->
@@ -3450,6 +3552,9 @@ prop_mux_counters_failure failure =
              PeerClosed               -> initiator (\chan -> nowRunning >> void (Mx.recv chan))
              ReadReset                -> initiator (\chan -> nowRunning >> void (Mx.recv chan))
              ProtocolFailure          -> initiator (\_ -> throwIO protocolBroken)
+             EagerTrailing            ->
+               void $ Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly
+                        (\_ -> return ((), Just x))
              PeerClosedKilled         -> do
                initiator $ \chan -> do
                  myThreadId >>= atomically . putTMVar tidVar
@@ -3546,7 +3651,1110 @@ peerSDU num dir payload = Mx.SDU {
                                , Mx.mhLength    = fromIntegral (BL.length payload) },
     Mx.msBlob   = payload }
 
+-- | When data arrives for a mini-protocol which is not running, see
+-- 'prop_mux_ingress_not_running'.
+--
+data IngressCase =
+    EagerBeforeStart
+    -- ^ data for a mini-protocol started eagerly, before it was started
+  | EagerAfterFinish
+    -- ^ data for a mini-protocol started eagerly, after it finished
+  | EagerAfterKill
+    -- ^ data for a mini-protocol started eagerly, after it was killed; the
+    -- mux fails with 'Mx.MiniProtocolAsyncException'
+  | EagerTrailingBytes
+    -- ^ a mini-protocol started eagerly terminates leaving trailing bytes
+  | EagerUnreadIngress
+    -- ^ data for a mini-protocol started eagerly arrives while it runs, but
+    -- after its last read, so it is still queued when it terminates
+  | OnDemandBeforeStart
+    -- ^ data for a mini-protocol started on demand, before it was started
+  | OnDemandAfterFinish
+    -- ^ data for a mini-protocol started on demand, after it finished
+  | OnDemandAfterKill
+    -- ^ data for a mini-protocol started on demand, after it was killed; the
+    -- mux fails with 'Mx.MiniProtocolAsyncException'
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | A mini-protocol started eagerly sends the opening message, so data
+-- received while it is not running (before it was started or after it
+-- finished), or bytes it leaves unread when it terminates, end the mux with
+-- 'Mx.UnexpectedIngress'.  Data received for a mini-protocol started on
+-- demand while it is not running is queued, and read once it runs.  A
+-- mini-protocol killed from outside, whatever its start mode, fails the mux
+-- with 'Mx.MiniProtocolAsyncException' (and the mux traces
+-- 'Mx.TraceMiniProtocolKilled'); data received for it in the meantime is
+-- discarded, rather than failing the mux with 'Mx.UnexpectedIngress' or
+-- 'Mx.IngressQueueOverRun': the peer might still reply to a request sent
+-- before the kill.  The data is counted, so all the bytes sent are counted
+-- as received.
+--
+prop_mux_ingress_not_running
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => DiffTime
+  -- ^ how long the mux has to fail, before it is considered running
+  -> IngressCase
+  -> NonEmptyByteString
+  -> NonEmptyByteString
+  -> Mx.MiniProtocolNum
+  -> m Property
+prop_mux_ingress_not_running settle ingressCase (NonEmptyByteString x0) (NonEmptyByteString y0) num =
+    label (show ingressCase) . counterexample (show ingressCase) <$> run
+  where
+    ingressLimit :: Int
+    ingressLimit = 4000
+
+    -- Each payload is queued as one SDU, including its header.
+    payloadLimit = fromIntegral ingressLimit - Mx.msHeaderLength
+    x, y :: BL.ByteString
+    x = BL.take payloadLimit x0
+    y = BL.take payloadLimit y0
+
+    startMode :: Mx.StartOnDemandOrEagerly
+    startMode = case ingressCase of
+      OnDemandBeforeStart -> Mx.StartOnDemand
+      OnDemandAfterFinish -> Mx.StartOnDemand
+      OnDemandAfterKill   -> Mx.StartOnDemand
+      _                   -> Mx.StartEagerly
+
+    run :: m Property
+    run = do
+      counters <- Counters.newCounters
+      writeQueue <- atomically $ newTBQueue 10
+      readQueue <- atomically $ newTBQueue 10
+      bearer <- getBearer makeQueueChannelBearer (-1)
+                  QueueChannel { writeQueue, readQueue } Nothing
+      let info :: MiniProtocolInfo Mx.InitiatorMode
+          info = MiniProtocolInfo {
+                   miniProtocolNum        = num,
+                   miniProtocolDir        = Mx.InitiatorDirectionOnly,
+                   miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = ingressLimit },
+                   miniProtocolCapability = Nothing,
+                   miniProtocolStartMode  = startMode
+                 }
+      -- mini-protocols killed from outside the mux, as traced by the mux
+      killedVar <- newTVarIO []
+      -- bytes sent to our initiator, SDU headers included
+      sentVar <- newTVarIO 0
+      -- set once all the data for a killed mini-protocol was sent
+      sentAfterKillVar <- newEmptyTMVarIO
+      let -- Bytes received for our initiator, as counted by the demuxer.
+          received :: STM m Word64
+          received = M.findWithDefault 0 (num, Mx.InitiatorDir) . Mx.mcReceived
+                 <$> Counters.readCounters counters
+
+          -- Wait until the demuxer processed all the bytes sent.
+          waitReceived :: m ()
+          waitReceived = atomically $ do
+            sent <- readTVar sentVar
+            received >>= check . (>= sent)
+
+          tracers :: Mx.Tracers m
+          tracers = Mx.nullTracers {
+              Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+                Mx.TraceMiniProtocolKilled n d _ -> do
+                  atomically $ modifyTVar killedVar ((n, d) :)
+                  -- Hold the monitor, which traces the kill before it
+                  -- cancels anything, until the demuxer processed the data
+                  -- sent after the kill, or if the data was not counted
+                  -- (e.g. it overran the ingress queue), for a while.
+                  void $ timeout 5 $ do
+                    atomically $ readTMVar sentAfterKillVar
+                    waitReceived
+                _ -> return ()
+            }
+      mux <- Mx.new tracers (Just counters) [info]
+      let -- Data from the peer's responder, for our initiator.
+          sendBytes :: BL.ByteString -> m ()
+          sendBytes bs = atomically $ do
+            writeTBQueue readQueue (Mx.encodeSDU (peerSDU num Mx.ResponderDir bs))
+            modifyTVar sentVar (+ (fromIntegral Mx.msHeaderLength + fromIntegral (BL.length bs)))
+
+          runMiniProtocol :: (Mx.ByteChannel m -> m (a, Maybe BL.ByteString))
+                          -- ^ mini-protocol callback
+                          -> m (STM m (Either SomeException a))
+          runMiniProtocol = Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly
+
+          -- Read a message via mini-protocol `Channel`.
+          recvBytes :: Mx.ByteChannel m
+                    -> m (Maybe BL.ByteString, Maybe BL.ByteString)
+          recvBytes chan = (\msg -> (msg, Nothing)) <$> Mx.recv chan
+
+          waitStatus :: (Mx.MiniProtocolStatus -> Bool) -> m ()
+          waitStatus p = atomically $
+            Mx.miniProtocolStateMap mux M.! (num, Mx.InitiatorDir) >>= check . p
+
+      withAsync (Mx.run mux bearer) $ \muxA -> do
+        let -- The mux ends with 'UnexpectedIngress' for our initiator.
+            unexpectedIngress :: m Property
+            unexpectedIngress = do
+              res <- timeout 10 (waitCatch muxA)
+              return $ case res of
+                Just (Left e)
+                  | Just (Mx.UnexpectedIngress n d) <- fromException e
+                  , n == num
+                  , d == Mx.InitiatorDir
+                  -> property True
+                _ -> counterexample ("mux result: " ++ show res) False
+
+            -- Kill the mini-protocol run by the given callback (which should
+            -- block), then send it more data than its ingress queue can
+            -- hold: the mux traces the kill and fails with
+            -- 'Mx.MiniProtocolAsyncException', the data is discarded.  The
+            -- tracer holds the monitor until the demuxer processed the data.
+            -- The data is counted only if it is discarded: the filler alone
+            -- overruns the queue, and an SDU which overruns it is not
+            -- counted.
+            killThenSend :: (Mx.ByteChannel m -> m ())
+                         -> m Property
+            killThenSend app = do
+              tidVar <- newEmptyTMVarIO
+              _ <- runMiniProtocol $ \chan -> do
+                     myThreadId >>= atomically . putTMVar tidVar
+                     app chan
+                     return ((), Nothing)
+              tid <- atomically (takeTMVar tidVar)
+              throwTo tid AsyncCancelled
+              waitStatus (== Mx.StatusKilled)
+              sendBytes x
+              sendBytes (filler 5000)
+              atomically $ putTMVar sentAfterKillVar ()
+              muxRes <- timeout 10 (waitCatch muxA)
+              killed <- readTVarIO killedVar
+              (sent, recv) <- atomically $ (,) <$> readTVar sentVar <*> received
+              return $ counterexample ("mux result: " ++ show muxRes)
+                     $ counterexample ("killed: " ++ show killed)
+                     $ case muxRes of
+                         Just (Left e) | Just (Mx.MiniProtocolAsyncException n d err) <- fromException e
+                                       , Just AsyncCancelled <- fromException (toException err)
+                                       , n == num
+                                       , d == Mx.InitiatorDir
+                                       ->      killed === [(num, Mx.InitiatorDir)]
+                                          .&&. counterexample "received bytes" (recv === sent)
+                         _             -> property False
+
+            -- The mini-protocol read the given message, and the mux runs on.
+            readAndRunning :: BL.ByteString
+                           -> Either SomeException (Maybe BL.ByteString)
+                           -> m Property
+            readAndRunning msg res = do
+              threadDelay settle
+              muxRes <- poll muxA
+              return $ counterexample ("mini-protocol result: " ++ show res)
+                     $ counterexample ("mux result: " ++ show muxRes)
+                     $ case (res, muxRes) of
+                         (Right (Just msg'), Nothing) -> msg' === msg
+                         _                            -> property False
+
+        case ingressCase of
+          EagerBeforeStart -> do
+            sendBytes x
+            unexpectedIngress
+
+          EagerAfterFinish -> do
+            done <- runMiniProtocol (\_ -> return ((), Nothing))
+            _ <- atomically done
+            waitStatus (== Mx.StatusIdle)
+            sendBytes x
+            unexpectedIngress
+
+          EagerAfterKill ->
+            -- blocked on recv
+            killThenSend (void . Mx.recv)
+
+          EagerTrailingBytes -> do
+            _ <- runMiniProtocol (\_ -> return ((), Just x))
+            unexpectedIngress
+
+          EagerUnreadIngress -> do
+            proceed <- newEmptyTMVarIO
+            _ <- runMiniProtocol $ \_ -> do
+                   -- terminate, without reading, once the data was queued
+                   atomically (takeTMVar proceed)
+                   return ((), Nothing)
+            sendBytes x
+            waitReceived
+            atomically (putTMVar proceed ())
+            unexpectedIngress
+
+          OnDemandBeforeStart -> do
+            sendBytes x
+            waitReceived
+            done <- runMiniProtocol recvBytes
+            atomically done >>= readAndRunning x
+
+          OnDemandAfterFinish -> do
+            sendBytes x
+            done <- runMiniProtocol recvBytes
+            _ <- atomically done
+            waitStatus (== Mx.StatusIdle)
+            sendBytes y
+            waitReceived
+            done' <- runMiniProtocol recvBytes
+            atomically done' >>= readAndRunning y
+
+          OnDemandAfterKill -> do
+            -- start it with data, then kill it while it is blocked on recv
+            sendBytes y
+            killThenSend (\chan -> Mx.recv chan >> void (Mx.recv chan))
+
+
 -- | A payload of so many bytes.
+prop_mux_ingress_not_running_iosim :: IngressCase
+                                   -> NonEmptyByteString
+                                   -> NonEmptyByteString
+                                   -> Mx.MiniProtocolNum
+                                   -> Property
+prop_mux_ingress_not_running_iosim ingressCase x y num =
+    runSimOrThrow (prop_mux_ingress_not_running 1 ingressCase x y num)
+
+prop_mux_ingress_not_running_io :: IngressCase
+                                -> NonEmptyByteString
+                                -> NonEmptyByteString
+                                -> Mx.MiniProtocolNum
+                                -> Property
+prop_mux_ingress_not_running_io ingressCase x y num =
+    ioProperty (prop_mux_ingress_not_running 0.01 ingressCase x y num)
+
+
+data CleanupTestException = CleanupTestException
+  deriving (Show, Eq)
+
+instance Exception CleanupTestException
+
+-- | A mini-protocol which fails, and while cleaning up kills another one, as
+-- 'bracketFetchClient' kills chain-sync when block-fetch fails, ends the mux
+-- with its own exception, and is counted as the failed one, even though the
+-- monitor learns about the kill first.  Like 'bracketFetchClient', it cleans
+-- up and rethrows its exception masked, so it can't be interrupted, and it
+-- waits after the kill, so the monitor reads the kill before its failure.
+--
+unit_mux_async_exception_in_cleanup
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => DiffTime
+  -- ^ how long the failed mini-protocol waits after the kill, before it
+  -- rethrows its exception
+  -> m Property
+unit_mux_async_exception_in_cleanup delay = run
+  where
+    numA, numB :: Mx.MiniProtocolNum
+    numA = Mx.MiniProtocolNum 2
+    numB = Mx.MiniProtocolNum 3
+
+    info :: Mx.MiniProtocolNum -> MiniProtocolInfo Mx.InitiatorMode
+    info num = MiniProtocolInfo {
+        miniProtocolNum        = num,
+        miniProtocolDir        = Mx.InitiatorDirectionOnly,
+        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+        miniProtocolCapability = Nothing,
+        miniProtocolStartMode  = Mx.StartEagerly
+      }
+
+    run :: m Property
+    run = do
+      counters <- Counters.newCounters
+      writeQueue <- atomically $ newTBQueue 10
+      readQueue <- atomically $ newTBQueue 10
+      bearer <- getBearer makeQueueChannelBearer (-1)
+                  QueueChannel { writeQueue, readQueue } Nothing
+      mux <- Mx.new Mx.nullTracers (Just counters) [info numA, info numB]
+      withAsync (Mx.run mux bearer) $ \muxA -> do
+        tidVar <- newEmptyTMVarIO
+        -- B blocks on `recv`, until it is killed
+        _ <- Mx.runMiniProtocol mux numB Mx.InitiatorDirectionOnly $ \chan -> do
+               myThreadId >>= atomically . putTMVar tidVar
+               _ <- Mx.recv chan
+               return ((), Nothing)
+        -- A fails, kills B and waits until it is dead, then rethrows
+        _ <- Mx.runMiniProtocol mux numA Mx.InitiatorDirectionOnly $ \_ -> do
+               tid <- atomically (readTMVar tidVar)
+               r <- try (throwIO CleanupTestException)
+                      :: m (Either CleanupTestException ())
+               uninterruptibleMask_ $ do
+                 throwTo tid AsyncCancelled
+                 atomically $
+                       Mx.miniProtocolStateMap mux M.! (numB, Mx.InitiatorDir)
+                   >>= check . (== Mx.StatusKilled)
+                 threadDelay delay
+                 either throwIO return r
+               return ((), Nothing)
+        res <- waitCatch muxA
+        counts <- atomically (Counters.readCounters counters)
+        return $ counterexample ("mux result: " ++ show res)
+               $ counterexample ("counts: " ++ show counts)
+               $ case res of
+                   Left e | Just CleanupTestException <- fromException e
+                          -> Mx.mfMiniProtocols (Counters.mcFailures counts)
+                             === M.singleton (numA, Mx.InitiatorDir) 1
+                   _      -> property False
+
+unit_mux_async_exception_in_cleanup_iosim :: Property
+unit_mux_async_exception_in_cleanup_iosim =
+    once $ runSimOrThrow (unit_mux_async_exception_in_cleanup 1)
+
+unit_mux_async_exception_in_cleanup_io :: Property
+unit_mux_async_exception_in_cleanup_io =
+    once $ ioProperty (unit_mux_async_exception_in_cleanup 0.1)
+
+
+-- | The last running mini-protocol is killed, and the peer closes, before the
+-- monitor reads either: the mux fails with 'Mx.MiniProtocolAsyncException',
+-- counted as the killed mini-protocol's failure, as it does when the monitor
+-- reads the kill first; the close does not end it cleanly.  The monitor is
+-- held in a tracer, when it traces another mini-protocol's clean exit, until
+-- both are queued.
+--
+unit_mux_kill_then_close
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => DiffTime
+  -- ^ how long to wait for the demuxer to report the close
+  -> m Property
+unit_mux_kill_then_close delay = do
+    counters <- Counters.newCounters
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    baseBearer <- getBearer makeQueueChannelBearer (-1)
+              QueueChannel { writeQueue, readQueue } Nothing
+    closeVar <- newEmptyTMVarIO
+    heldVar <- newEmptyTMVarIO
+    tracerLock <- newEmptyTMVarIO
+    let -- The peer closes once the test says so.
+        bearer = baseBearer
+          { Mx.read = \_ _ -> do
+              atomically (readTMVar closeVar)
+              throwIO (Mx.BearerClosed "peer")
+          }
+        tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              Mx.TraceCleanExit n _ | n == numB -> do
+                atomically $ putTMVar heldVar ()
+                atomically $ readTMVar tracerLock
+              _ -> return ()
+          }
+    mux <- Mx.new tracers (Just counters) [info numA, info numB]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      tidVar <- newEmptyTMVarIO
+      -- A blocks on `recv`, until it is killed
+      _ <- Mx.runMiniProtocol mux numA Mx.InitiatorDirectionOnly
+            $ \chan -> mask $ \restore -> do
+              myThreadId >>= atomically . putTMVar tidVar
+              _ <- restore (Mx.recv chan)
+              return ((), Nothing)
+      -- B exits at once; the monitor is held when it traces that
+      _ <- Mx.runMiniProtocol mux numB Mx.InitiatorDirectionOnly
+             $ \_ ->
+               return ((), Nothing)
+      -- wait until the mux monitor thread is held on `TraceCleanExit` for
+      -- mini-protocol `B` and for `A` mini-protocol thread to start
+      tid <- atomically $ readTMVar heldVar
+                       >> readTMVar tidVar
+      -- kill `A` when it's blocked on `recv`
+      killThread tid
+      -- wait for `A` status change: `StatusKilled` is written in the same
+      -- transaction that `CmdMiniProtocolKilled` is queued.
+      atomically $
+            Mx.miniProtocolStateMap mux M.! (numA, Mx.InitiatorDir)
+        >>= check . (== Mx.StatusKilled)
+      -- the peer closes: the demuxer's read throw `BearerClosed`
+      atomically $ putTMVar closeVar ()
+      threadDelay delay
+      -- release the monitor held by the tracer lock
+      atomically $ putTMVar tracerLock ()
+      res <- waitCatch muxA
+      counts <- atomically (Counters.readCounters counters)
+      return $ counterexample ("mux result: " ++ show res)
+             $ counterexample ("counts: " ++ show counts)
+             $ case res of
+                 Left e | Just (Mx.MiniProtocolAsyncException n d _) <- fromException e
+                        , n == numA
+                        , d == Mx.InitiatorDir
+                        -> Counters.mcFailures counts
+                           === Mx.noFailures { Mx.mfMiniProtocols = M.singleton (numA, Mx.InitiatorDir) 1 }
+                 _      -> property False
+  where
+    numA, numB :: Mx.MiniProtocolNum
+    numA = Mx.MiniProtocolNum 2
+    numB = Mx.MiniProtocolNum 3
+
+    info :: Mx.MiniProtocolNum -> MiniProtocolInfo Mx.InitiatorMode
+    info num = MiniProtocolInfo {
+        miniProtocolNum        = num,
+        miniProtocolDir        = Mx.InitiatorDirectionOnly,
+        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+        miniProtocolCapability = Nothing,
+        miniProtocolStartMode  = Mx.StartEagerly
+      }
+
+unit_mux_kill_then_close_iosim :: Property
+unit_mux_kill_then_close_iosim =
+    once $ runSimOrThrow (unit_mux_kill_then_close 1)
+
+unit_mux_kill_then_close_io :: Property
+unit_mux_kill_then_close_io =
+    once $ ioProperty (unit_mux_kill_then_close 0.1)
+
+
+-- | How the test tears the mux down, see 'unit_mux_completion_in_teardown'.
+data Teardown =
+    TeardownKill
+    -- ^ kill the mini-protocol's thread: the mux stops and fails with
+    -- 'Mx.MiniProtocolAsyncException'
+  | TeardownStop
+    -- ^ call 'Mx.stop': the mux cancels the mini-protocol and stops
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The completion action of a mini-protocol which still runs when the mux
+-- starts to tear down has no result while the mux is stopping.  Once the mux
+-- has ended, it returns 'Mx.Shutdown' with the mux's failure, if any.
+--
+-- The mini-protocol never completes, so its result is made from the mux's
+-- status.  While the status is 'Mx.Stopping', it is not known yet whether the
+-- mux fails, and with what: a result returned then could not carry the
+-- failure, and would differ from the one returned once the mux has failed.
+-- Once the mux has ended, its status does not change, so the test reads the
+-- result once.
+--
+-- 'Mx.Stopping' lasts only while the mux tears down, so the test does not
+-- wait for it from outside: it tries the completion action from code which
+-- the teardown runs, the tracer after a kill and the mini-protocol's
+-- exception handler after 'Mx.stop'.
+--
+unit_mux_completion_in_teardown
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => Teardown
+  -> m Property
+unit_mux_completion_in_teardown teardown = do
+    -- Nothing is written to `readQueue`, so the mini-protocol blocks on
+    -- `recv` until it is killed or cancelled.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns.  The tracer
+    -- goes to `Mx.new`, before the action exists, so `sampleCompletion`
+    -- reads the action from here.
+    completionActionVar <- newEmptyTMVarIO
+    -- What the completion action returned when it was tried while the mux
+    -- was stopping.  `Nothing`: it was not tried; `Just Nothing`: it had no
+    -- result.
+    sampleVar <- newEmptyTMVarIO
+    let -- Try the completion action without blocking, and record what it
+        -- returned.  It runs once per test, while the mux is stopping.
+        sampleCompletion :: m ()
+        sampleCompletion = atomically $ do
+          completion <- readTMVar completionActionVar
+          r <- (Just <$> completion) <|> pure Nothing
+          putTMVar sampleVar r
+        -- After a kill, the monitor writes `Stopping`, traces
+        -- `TraceMiniProtocolKilled`, and only then cancels the
+        -- mini-protocols and drains the egress queue.  The tracer runs in
+        -- the monitor's thread, so the mux is stopping while it samples.
+        tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              Mx.TraceMiniProtocolKilled {} | teardown == TeardownKill -> sampleCompletion
+              _                                                        -> return ()
+          }
+    mux <- Mx.new tracers Nothing [info]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      tidVar <- newEmptyTMVarIO
+      -- Start the mini-protocol: it publishes its thread id, then blocks on
+      -- `recv` until it is killed or cancelled.
+      --
+      -- After `Mx.stop`, the monitor writes `Stopping`, then cancels the
+      -- mini-protocol and waits until its thread has ended, so the exception
+      -- handler samples while the mux is stopping.  After a kill, the
+      -- handler runs before the mux learns of the kill, while the mux is
+      -- still `Ready`, so it does not sample: the tracer does.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan ->
+        (do myThreadId >>= atomically . putTMVar tidVar
+            _ <- Mx.recv chan
+            return ((), Nothing))
+        `onException` when (teardown == TeardownStop) sampleCompletion
+      -- Hand the completion action to `sampleCompletion`, before the test
+      -- tears the mux down.
+      atomically $ putTMVar completionActionVar completion
+      -- Wait until the mini-protocol's thread runs, then tear the mux down.
+      tid <- atomically $ readTMVar tidVar
+      case teardown of
+        TeardownKill -> killThread tid
+        TeardownStop -> Mx.stop mux
+      -- Wait until the mux has ended.  By then it has written its final
+      -- status, `Failed` or `Stopped`, and the completion action was tried.
+      muxRes <- waitCatch muxA
+      -- The mini-protocol never completed, so the completion action returns
+      -- a `Shutdown` made from the final status, see `expected`.
+      res <- atomically completion
+      sampled <- atomically $ tryReadTMVar sampleVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("sampled while stopping: " ++ show sampled)
+             $ counterexample ("result: " ++ show res)
+             $      (case sampled of
+                       Nothing ->
+                         counterexample "not sampled while the mux was stopping" False
+                       Just (Just _) ->
+                         counterexample "a result while the mux was stopping" False
+                       Just Nothing ->
+                         property True)
+               .&&. counterexample "an unexpected result once the mux has ended"
+                      (expected res)
+  where
+    num :: Mx.MiniProtocolNum
+    num = Mx.MiniProtocolNum 2
+
+    info :: MiniProtocolInfo Mx.InitiatorMode
+    info = MiniProtocolInfo {
+        miniProtocolNum        = num,
+        miniProtocolDir        = Mx.InitiatorDirectionOnly,
+        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+        miniProtocolCapability = Nothing,
+        miniProtocolStartMode  = Mx.StartEagerly
+      }
+
+    -- The completion action's result once the mux has ended.
+    expected :: Either SomeException () -> Bool
+    expected (Left e) = case teardown of
+      -- the mux failed with the kill of the mini-protocol
+      TeardownKill
+        | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+        , Just (Mx.MiniProtocolAsyncException n d _) <- fromException e'
+        -> n == num && d == Mx.InitiatorDir
+      -- the mux stopped without a failure
+      TeardownStop
+        | Just (Mx.Shutdown Nothing Mx.Stopped) <- fromException e
+        -> True
+      _ -> False
+    -- the mini-protocol never completes
+    expected (Right ()) = False
+
+unit_mux_completion_in_teardown_iosim :: Teardown -> Property
+unit_mux_completion_in_teardown_iosim teardown =
+    once $ runSimOrThrow (unit_mux_completion_in_teardown teardown)
+
+unit_mux_completion_in_teardown_io :: Teardown -> Property
+unit_mux_completion_in_teardown_io teardown =
+    once $ ioProperty (unit_mux_completion_in_teardown teardown)
+
+
+-- | How 'unit_mux_completion_after_failure' fails the mux.  The mux's
+-- monitor handles the failure of a mini-protocol, of the muxer and of the
+-- demuxer separately, so each case tests a different path.
+data FailureCase =
+    FailMiniProtocol
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux fails
+    -- with its exception.
+  | FailDemuxer
+    -- ^ The test puts a single byte on the bearer's read queue.  An SDU
+    -- header is 8 bytes long, so the demuxer cannot decode it, and the mux
+    -- fails with 'Mx.SDUDecodeError'.
+  | FailMuxer
+    -- ^ The bearer's writes throw.  A second mini-protocol sends a byte, the
+    -- muxer's write of that SDU throws, and the mux fails with its exception.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The result of a mini-protocol's completion action does not change once
+-- it was returned, also when the mux fails while the mini-protocol runs.
+--
+-- Once the mux has failed, the completion action of a mini-protocol which
+-- has not completed returns 'Mx.Shutdown' with the mux's failure.  So the mux
+-- must cancel its mini-protocols before its status is 'Mx.Failed': one which
+-- completed later would change that result into its own.
+--
+-- Mini-protocol @num@ runs until the test releases it.  While it runs, the
+-- test fails the mux (see 'FailureCase'), and reads @num@'s completion action
+-- three times:
+--
+-- 1. When the mux has just failed.  The tracer reads it on 'Mx.TraceState'
+--    'Mx.Dead', which the mux traces once its status is 'Mx.Failed'.
+-- 2. In the same tracer call, after it released @num@ and waited up to
+--    @release@ for it to complete.  The tracer runs in the mux's monitor
+--    thread, which waits for it.  A mux which cancelled @num@ only after it
+--    failed would not have cancelled it yet: @num@ would complete, and this
+--    read would return @Right ()@.
+-- 3. Once 'Mx.run' has returned.
+--
+-- All three reads must return 'Mx.Shutdown' with the mux's failure.  Without
+-- the tracer holding the monitor, the same bug is a narrow race: @num@ would
+-- have to complete between the write of 'Mx.Failed' and the cancellation.
+--
+unit_mux_completion_after_failure
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => DiffTime
+  -- ^ How long the tracer waits for the released mini-protocol to complete.
+  -- In IOSim the wait takes simulated time only.  In IO it is a real wait: if
+  -- the released thread is not scheduled within it, the IO variant misses
+  -- a regression, which the IOSim variant still catches.
+  -> FailureCase
+  -> m Property
+unit_mux_completion_after_failure release failure = do
+    -- The test writes to `readQueue` only for `FailDemuxer`.  For
+    -- `FailMuxer`, `failingWrite` makes the bearer's writes throw.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- failingWrite <$>
+      getBearer makeQueueChannelBearer (-1)
+                QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns.  The tracers
+    -- go to `Mx.new` before the action exists, so the tracer reads the action
+    -- from here.
+    completionActionVar <- newEmptyTMVarIO
+    -- `num` completes once this is `True`.
+    releaseVar <- newTVarIO False
+    -- The results of reads 1 and 2 (see above).  `Nothing`: the completion
+    -- action had no result yet.  Stays empty if the tracer never saw
+    -- `Mx.Dead`.
+    samplesVar <- newEmptyTMVarIO
+    let tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              -- Reads 1 and 2.  The monitor traces `Mx.Dead` once the mux is
+              -- `Failed`, and runs this in its own thread, so it does nothing
+              -- else until this returns.
+              Mx.TraceState Mx.Dead -> do
+                completion <- atomically $ readTMVar completionActionVar
+                -- Read 1, without blocking.
+                atFailure <- atomically $
+                  (Just <$> completion) `orElse` pure Nothing
+                -- Release `num`, and wait for it to complete, for at most
+                -- `release`.  A mux which has already cancelled `num` makes
+                -- this wait time out.
+                atomically $ writeTVar releaseVar True
+                _ <- timeout release $ atomically $
+                       completion >>= \case
+                         Left  _ -> retry
+                         Right _ -> pure ()
+                -- Read 2.
+                afterRelease <- atomically $
+                  (Just <$> completion) `orElse` pure Nothing
+                void $ atomically $ tryPutTMVar samplesVar (atFailure, afterRelease)
+              _ -> return ()
+          }
+    mux <- Mx.new tracers Nothing [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      runningVar <- newEmptyTMVarIO
+      -- `num` signals that it runs, then waits to be released.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \_ -> do
+        atomically $ putTMVar runningVar ()
+        atomically $ readTVar releaseVar >>= check
+        return ((), Nothing)
+      atomically $ putTMVar completionActionVar completion
+      -- Fail the mux once `num` runs.
+      atomically $ takeTMVar runningVar
+      case failure of
+        FailMiniProtocol ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \_ ->
+            throwIO (userError "mini-protocol failed")
+              :: m ((), Maybe BL.ByteString)
+        FailDemuxer ->
+          atomically $ writeTBQueue readQueue (BL.pack [0])
+        FailMuxer ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \chan -> do
+            Mx.send chan (BL.pack [0])
+            _ <- Mx.recv chan
+            return ((), Nothing)
+      -- Wait until the mux has ended: it has failed, and the tracer has made
+      -- reads 1 and 2.  Then read 3.
+      muxRes <- waitCatch muxA
+      res <- atomically completion
+      samples <- atomically $ tryReadTMVar samplesVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("tried once the mux had failed: " ++ show samples)
+             $ counterexample ("result: " ++ show res)
+             $ case samples of
+                 Nothing ->
+                   counterexample "not tried once the mux had failed" False
+                 Just (atFailure, afterRelease) ->
+                        counterexample "an unexpected result once the mux had failed"
+                          (fmap expected atFailure == Just True)
+                   .&&. counterexample "a different result after the release"
+                          (fmap expected afterRelease == Just True)
+                   .&&. counterexample "an unexpected result once the mux has ended"
+                          (expected res)
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol which fails the mux, for
+    -- `FailMiniProtocol` and `FailMuxer`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- For `FailMuxer`: the bearer's writes throw, so the muxer dies on the
+    -- first SDU it writes.
+    failingWrite :: Mx.Bearer m -> Mx.Bearer m
+    failingWrite bearer = case failure of
+      FailMuxer -> bearer { Mx.write     = \_ _ _ -> throwIO (userError "write failed")
+                          , Mx.writeMany = \_ _ _ -> throwIO (userError "write failed")
+                          }
+      _         -> bearer
+
+    -- `num` never completes, so each read returns a `Shutdown` with the
+    -- mux's failure: the `userError` which the mini-protocol or the bearer's
+    -- write threw, or the demuxer's `SDUDecodeError`.
+    expected :: Either SomeException () -> Bool
+    expected (Left e)
+      | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+      = case failure of
+          FailMiniProtocol -> isJust (fromException e' :: Maybe IOException)
+          FailMuxer        -> isJust (fromException e' :: Maybe IOException)
+          FailDemuxer      -> case fromException e' of
+                                Just Mx.SDUDecodeError {} -> True
+                                _                         -> False
+    expected _ = False
+
+-- | Waits 1 s for the released mini-protocol, in simulated time.
+unit_mux_completion_after_failure_iosim :: FailureCase -> Property
+unit_mux_completion_after_failure_iosim failure =
+    once $ runSimOrThrow (unit_mux_completion_after_failure 1 failure)
+
+-- | Waits 0.1 s for the released mini-protocol, in real time.
+unit_mux_completion_after_failure_io :: FailureCase -> Property
+unit_mux_completion_after_failure_io failure =
+    once $ ioProperty (unit_mux_completion_after_failure 0.1 failure)
+
+
+-- | How 'unit_mux_completion_run_killed' ends the mux.  Either way, the mux
+-- cancels its mini-protocols, then writes its final status, then traces it.
+data MuxEnd =
+    EndFailed
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux becomes
+    -- 'Mx.Failed' with its exception and traces 'Mx.TraceState' 'Mx.Dead'.
+  | EndStopped
+    -- ^ The test calls 'Mx.stop'.  The mux becomes 'Mx.Stopped' and traces
+    -- 'Mx.TraceStopped'.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The result of a mini-protocol's completion action does not change once
+-- it was returned, also when the thread which runs the mux is killed after
+-- the mux has ended.
+--
+-- When the thread which runs 'Mx.run' gets an asynchronous exception,
+-- 'Mx.run' marks the mux 'Mx.Failed' with it, so that no completion action
+-- blocks forever.  But the mux may have ended already: after it writes its
+-- final status, the thread still traces and closes the mux's job pool before
+-- 'Mx.run' returns.  A kill in that window must leave the status alone.
+-- Otherwise a completion action which returned 'Mx.Shutdown' with
+-- 'Mx.Stopped', or with the mux's own failure, would later return it with
+-- the asynchronous exception.
+--
+-- The test uses the tracer to hold the thread in that window:
+--
+-- 1. Mini-protocol @num@ starts and blocks; it never completes.
+-- 2. The test ends the mux, see 'MuxEnd'.
+-- 3. On the trace which follows the final status, the tracer reads @num@'s
+--    completion action and blocks.  The tracer runs in the thread which runs
+--    'Mx.run', so that thread stays in the window.
+-- 4. The test kills the thread with 'cancel', which returns once the thread
+--    has exited, and reads the completion action again.
+--
+-- Both reads must return 'Mx.Shutdown' with the status the mux ended with.
+--
+unit_mux_completion_run_killed
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => MuxEnd
+  -> m Property
+unit_mux_completion_run_killed end = do
+    -- Neither mini-protocol sends or receives anything, so the bearer only
+    -- has to exist.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                        QueueChannel { writeQueue, readQueue } Nothing
+    -- The completion action which `Mx.runMiniProtocol` returns, see
+    -- `unit_mux_completion_after_failure`.
+    completionActionVar <- newEmptyTMVarIO
+    -- The result of the read in step 3.  `Nothing`: the completion action
+    -- had no result yet.
+    sampleVar <- newEmptyTMVarIO
+    -- Nothing sets this: `num`, and the tracer after step 3, block on it
+    -- until they are killed.
+    blockVar <- newTVarIO False
+    let -- The trace which follows the final status: `Mx.Dead` for
+        -- `EndFailed`, `Mx.TraceStopped` for `EndStopped`.
+        tracers = Mx.nullTracers {
+              Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+                Mx.TraceState Mx.Dead -> sampleCompletion
+                Mx.TraceStopped       -> sampleCompletion
+                _                     -> return ()
+            }
+          where
+            -- Step 3, in the thread which runs `Mx.run`.  Only the first call
+            -- reads the completion action and blocks.  Once killed, `Mx.run`
+            -- traces `Mx.Dead` again; that call finds `sampleVar` full and
+            -- returns at once, so the thread can exit.
+            sampleCompletion :: m ()
+            sampleCompletion = do
+              completion <- atomically $ readTMVar completionActionVar
+              first <- atomically $ do
+                a <- (Just <$> completion) `orElse` pure Nothing
+                tryPutTMVar sampleVar a
+              when first $
+                atomically $ readTVar blockVar >>= check
+    mux <- Mx.new tracers Nothing [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      runningVar <- newEmptyTMVarIO
+      -- Step 1: `num` signals that it runs, then blocks.
+      completion <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \_ -> do
+        atomically $ putTMVar runningVar ()
+        atomically $ readTVar blockVar >>= check
+        return ((), Nothing)
+      atomically $ putTMVar completionActionVar completion
+      -- Step 2: end the mux once `num` runs.
+      atomically $ takeTMVar runningVar
+      case end of
+        EndFailed ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $ \_ ->
+            throwIO (userError "mini-protocol failed")
+              :: m ((), Maybe BL.ByteString)
+        EndStopped ->
+          Mx.stop mux
+      -- Step 4: once the tracer has read the completion action, kill the
+      -- thread which runs `Mx.run`, and read the completion action again.
+      sampled <- atomically $ readTMVar sampleVar
+      cancel muxA
+      res <- atomically completion
+      -- `SomeException` has no `Eq` instance, so the two reads are compared
+      -- by `show`, which includes the exception the `Shutdown` carries.
+      return $ counterexample ("tried once the mux had ended: " ++ show sampled)
+             $ counterexample ("result: " ++ show res)
+             $      counterexample "an unexpected result once the mux had ended"
+                      (fmap expected sampled == Just True)
+               .&&. counterexample "a different result once run was killed"
+                      (show sampled == show (Just res))
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol which fails the mux, for `EndFailed`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- The mini-protocol never completes, so its result is a `Shutdown` with
+    -- the status the mux ended with.
+    expected :: Either SomeException () -> Bool
+    expected (Left e) = case (end, fromException e) of
+      (EndFailed,  Just (Mx.Shutdown (Just e') Mx.Failed {}))
+                    -> isJust (fromException e' :: Maybe IOException)
+      (EndStopped, Just (Mx.Shutdown Nothing Mx.Stopped))
+                    -> True
+      _             -> False
+    expected Right {} = False
+
+unit_mux_completion_run_killed_iosim :: MuxEnd -> Property
+unit_mux_completion_run_killed_iosim end =
+    once $ runSimOrThrow (unit_mux_completion_run_killed end)
+
+unit_mux_completion_run_killed_io :: MuxEnd -> Property
+unit_mux_completion_run_killed_io end =
+    once $ ioProperty (unit_mux_completion_run_killed end)
+
+
+-- | Where the exception which ends 'Mx.run' in 'unit_mux_run_exception'
+-- comes from.
+data ExceptionSource =
+    TracerOnStart
+    -- ^ The tracer throws on 'Mx.TraceStartEagerly' for a second
+    -- mini-protocol.  The mux traces it while it is 'Mx.Ready', before it
+    -- starts that mini-protocol.
+  | TracerOnKill
+    -- ^ The test kills the mini-protocol's thread, and the tracer throws on
+    -- 'Mx.TraceMiniProtocolKilled'.  The mux traces it while it is
+    -- 'Mx.Stopping'.
+  | MiniProtocolThrows
+    -- ^ A second mini-protocol throws as soon as it starts.  The mux's
+    -- monitor marks the mux 'Mx.Failed' with its exception, and traces
+    -- 'Mx.TraceState' 'Mx.Dead', before it rethrows it.
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | The mux fails with the exception which ends 'Mx.run', and traces
+-- 'Mx.TraceState' 'Mx.Dead' once.
+--
+-- The mux's monitor marks the mux 'Mx.Failed' with its own exceptions, and
+-- traces 'Mx.Dead', before it throws them.  An exception which a tracer
+-- throws leaves the mux 'Mx.Ready' or 'Mx.Stopping', see 'ExceptionSource',
+-- so 'Mx.run' marks it 'Mx.Failed' and traces 'Mx.Dead'.  Otherwise the
+-- completion action of a mini-protocol which has not completed, and
+-- 'Mx.stopped', would block forever: both block while the mux is 'Mx.Ready'
+-- or 'Mx.Stopping'.  After the monitor's own exceptions, 'Mx.run' must not
+-- trace 'Mx.Dead' again.
+--
+-- Mini-protocol @num@ runs, and never completes.  Once 'Mx.run' has thrown,
+-- the test tries @num@'s completion action and 'Mx.stopped' without
+-- blocking: both must return the exception.
+--
+unit_mux_run_exception
+  :: forall m.
+     ( Alternative (STM m)
+     , MonadAsync m
+     , MonadDelay m
+     , MonadEvaluate m
+     , MonadFork m
+     , MonadLabelledSTM m
+     , MonadMask m
+     , MonadThrow (STM m)
+     , MonadTimer m
+     )
+  => ExceptionSource
+  -> m Property
+unit_mux_run_exception source = do
+    -- Nothing is written to `readQueue`, so `num` blocks on `recv` until it
+    -- is killed or cancelled.
+    writeQueue <- atomically $ newTBQueue 10
+    readQueue <- atomically $ newTBQueue 10
+    bearer <- getBearer makeQueueChannelBearer (-1)
+                        QueueChannel { writeQueue, readQueue } Nothing
+    -- How many times the mux traced `Mx.Dead`.
+    deadVar <- newTVarIO (0 :: Int)
+    let -- The tracer throws only on the trace which `source` names.  It never
+        -- throws on `Mx.Dead`: `Mx.run` traces it before it rethrows the
+        -- exception, which a second exception would replace.
+        tracers = Mx.nullTracers {
+            Mx.tracer = Tracer $ emit $ \(Identity ev) -> case ev of
+              Mx.TraceStartEagerly pnum _
+                | source == TracerOnStart, pnum == failingNum
+                -> throwIO failure
+              Mx.TraceMiniProtocolKilled {}
+                | source == TracerOnKill
+                -> throwIO failure
+              Mx.TraceState Mx.Dead
+                -> atomically $ modifyTVar deadVar succ
+              _ -> return ()
+          }
+    mux <- Mx.new tracers Nothing
+                  [eagerInitiator num, eagerInitiator failingNum]
+    withAsync (Mx.run mux bearer) $ \muxA -> do
+      tidVar <- newEmptyTMVarIO
+      -- `num` publishes its thread id, then blocks on `recv`.
+      completion <-
+        Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan -> do
+          myThreadId >>= atomically . putTMVar tidVar
+          _ <- Mx.recv chan
+          return ((), Nothing)
+      -- End the mux once `num` runs.  For `TracerOnStart`, `failingNum`
+      -- never starts: the tracer throws first.
+      tid <- atomically $ readTMVar tidVar
+      case source of
+        TracerOnKill ->
+          killThread tid
+        _ ->
+          void $ Mx.runMiniProtocol mux failingNum Mx.InitiatorDirectionOnly $
+            \_ -> throwIO failure :: m ((), Maybe BL.ByteString)
+      -- Once `Mx.run` has thrown, the mux has ended, so neither read should
+      -- block.  A read which would block returns `Nothing` instead.
+      muxRes <- waitCatch muxA
+      res <- atomically $ (Just <$> completion) `orElse` pure Nothing
+      st <- atomically $ (Just <$> Mx.stopped mux) `orElse` pure Nothing
+      dead <- readTVarIO deadVar
+      return $ counterexample ("mux result: " ++ show muxRes)
+             $ counterexample ("completion: " ++ show res)
+             $ counterexample ("stopped: " ++ show st)
+             $ counterexample ("Dead traced: " ++ show dead)
+             $      counterexample "run did not throw the exception"
+                      (either isFailure (const False) muxRes)
+               .&&. counterexample "an unexpected completion result"
+                      (maybe False isShutdown res)
+               .&&. counterexample "an unexpected result of stopped"
+                      (maybe False (maybe False isFailure) st)
+               .&&. counterexample "Dead not traced once"
+                      (dead == 1)
+  where
+    -- `num`: the mini-protocol whose completion action the test reads.
+    -- `failingNum`: the mini-protocol whose start the tracer fails, for
+    -- `TracerOnStart`, or which throws, for `MiniProtocolThrows`.
+    num, failingNum :: Mx.MiniProtocolNum
+    num        = Mx.MiniProtocolNum 2
+    failingNum = Mx.MiniProtocolNum 3
+
+    -- The exception which the tracer, or `failingNum`, throws.
+    failure :: IOException
+    failure = userError "failure"
+
+    isFailure :: SomeException -> Bool
+    isFailure e = fromException e == Just failure
+
+    -- `num` never completes, so its result is a `Shutdown` with the mux's
+    -- failure.
+    isShutdown :: Either SomeException () -> Bool
+    isShutdown (Left e)
+      | Just (Mx.Shutdown (Just e') Mx.Failed {}) <- fromException e
+      = isFailure e'
+    isShutdown _ = False
+
+unit_mux_run_exception_iosim :: ExceptionSource -> Property
+unit_mux_run_exception_iosim source =
+    once $ runSimOrThrow (unit_mux_run_exception source)
+
+unit_mux_run_exception_io :: ExceptionSource -> Property
+unit_mux_run_exception_io source =
+    once $ ioProperty (unit_mux_run_exception source)
+
+-- | An initiator mini-protocol started eagerly.
+eagerInitiator :: Mx.MiniProtocolNum -> MiniProtocolInfo Mx.InitiatorMode
+eagerInitiator n = MiniProtocolInfo {
+    miniProtocolNum        = n,
+    miniProtocolDir        = Mx.InitiatorDirectionOnly,
+    miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
+    miniProtocolCapability = Nothing,
+    miniProtocolStartMode  = Mx.StartEagerly
+  }
+
+
 filler :: Int -> BL.ByteString
 filler bytes = BL.replicate (fromIntegral bytes) 0xaa
 
@@ -3595,7 +4803,8 @@ prop_mux_close_after_exit =
               miniProtocolNum        = num,
               miniProtocolDir        = Mx.ResponderDirectionOnly,
               miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
-              miniProtocolCapability = Nothing }
+              miniProtocolCapability = Nothing,
+              miniProtocolStartMode  = Mx.StartOnDemand }
       mux <- Mx.new Mx.nullTracers (Just counters) [info]
       let idle :: STM (IOSim s) ()
           idle = do
@@ -3614,7 +4823,7 @@ prop_mux_close_after_exit =
 
           bearer :: Mx.Bearer (IOSim s)
           bearer = modelledBearer (const readNext) (const getMonotonicTime)
-      _ <- Mx.runMiniProtocol mux num Mx.ResponderDirectionOnly Mx.StartOnDemand $ \chan -> do
+      _ <- Mx.runMiniProtocol mux num Mx.ResponderDirectionOnly $ \chan -> do
              _ <- Mx.recv chan
              Mx.send chan (BL8.pack "ok")
              atomically (writeTVar answered True)
@@ -3677,6 +4886,8 @@ demuxerErrors =
   , ( toException (Mx.UnknownMiniProtocol (Mx.MiniProtocolNum 99))
     , \f -> f { Mx.mfProtocolErrors = Mx.mfProtocolErrors f + 1 } )
   , ( toException (Mx.InitiatorOnly (Mx.MiniProtocolNum 2))
+    , \f -> f { Mx.mfProtocolErrors = Mx.mfProtocolErrors f + 1 } )
+  , ( toException (Mx.UnexpectedIngress (Mx.MiniProtocolNum 2) Mx.InitiatorDir)
     , \f -> f { Mx.mfProtocolErrors = Mx.mfProtocolErrors f + 1 } )
   , ( toException (Mx.SDUDecodeError "x")
     , \f -> f { Mx.mfProtocolErrors = Mx.mfProtocolErrors f + 1 } )
@@ -4230,12 +5441,16 @@ prop_mux_read_is_counted (ReadCase sdus cancelled) =
           bearer :: Mx.Bearer (IOSim s)
           bearer = modelledBearer (const deliver) (const (error "the demuxer does not write"))
 
+          -- The mini-protocols are never started; they are started on demand
+          -- so that the demuxer queues (and counts) the data delivered to
+          -- them.
           apps :: [MiniProtocolInfo Mx.InitiatorMode]
           apps = [ MiniProtocolInfo {
                        miniProtocolNum        = Mx.MiniProtocolNum n,
                        miniProtocolDir        = Mx.InitiatorDirectionOnly,
                        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
-                       miniProtocolCapability = Nothing }
+                       miniProtocolCapability = Nothing,
+                       miniProtocolStartMode  = Mx.StartOnDemand }
                  | n <- readNums
                  ]
       mux  <- Mx.new Mx.nullTracers (Just counters) apps
@@ -4350,12 +5565,16 @@ prop_mux_read_on_the_deadline (DeadlineCase landing n bytes) =
           bearer :: Mx.Bearer (IOSim s)
           bearer = modelledBearer readNext (const (error "the demuxer does not write"))
 
+          -- The mini-protocols are never started; they are started on demand
+          -- so that the demuxer queues (and counts) the data delivered to
+          -- them.
           apps :: [MiniProtocolInfo Mx.InitiatorMode]
           apps = [ MiniProtocolInfo {
                        miniProtocolNum        = num,
                        miniProtocolDir        = Mx.InitiatorDirectionOnly,
                        miniProtocolLimits     = MiniProtocolLimits { maximumIngressQueue = 4000 },
-                       miniProtocolCapability = Nothing }
+                       miniProtocolCapability = Nothing,
+                       miniProtocolStartMode  = Mx.StartOnDemand }
                  ]
       mux  <- Mx.new Mx.nullTracers (Just counters) apps
       muxA <- async (Mx.run mux bearer)

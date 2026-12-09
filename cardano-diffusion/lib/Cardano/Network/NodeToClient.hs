@@ -168,25 +168,25 @@ nodeToClientProtocols protocols _version _versionData =
     localChainSyncMiniProtocol localChainSyncProtocol = MiniProtocol {
         miniProtocolNum    = localChainSyncMiniProtocolNum,
         miniProtocolStart  = StartOnDemand,
-        miniProtocolLimits = maximumMiniProtocolLimits,
+        miniProtocolLimits = symmetricLimits maximumMiniProtocolLimits,
         miniProtocolRun    = localChainSyncProtocol
       }
     localTxSubmissionMiniProtocol localTxSubmissionProtocol = MiniProtocol {
         miniProtocolNum    = localTxSubmissionMiniProtocolNum,
         miniProtocolStart  = StartOnDemand,
-        miniProtocolLimits = maximumMiniProtocolLimits,
+        miniProtocolLimits = symmetricLimits maximumMiniProtocolLimits,
         miniProtocolRun    = localTxSubmissionProtocol
       }
     localStateQueryMiniProtocol localStateQueryProtocol = MiniProtocol {
         miniProtocolNum    = localStateQueryMiniProtocolNum,
         miniProtocolStart  = StartOnDemand,
-        miniProtocolLimits = maximumMiniProtocolLimits,
+        miniProtocolLimits = symmetricLimits maximumMiniProtocolLimits,
         miniProtocolRun    = localStateQueryProtocol
       }
     localTxMonitorMiniProtocol localTxMonitorProtocol = MiniProtocol {
         miniProtocolNum    = localTxMonitorMiniProtocolNum,
         miniProtocolStart  = StartOnDemand,
-        miniProtocolLimits = maximumMiniProtocolLimits,
+        miniProtocolLimits = symmetricLimits maximumMiniProtocolLimits,
         miniProtocolRun    = localTxMonitorProtocol
     }
 
@@ -256,9 +256,8 @@ connectTo snocket tracers versions path =
     fn :: forall x. Either x Void -> x
     fn = either id absurd
 
--- | A version of `connectTo` which exposes `Mx.Mux` interfaces which allows to
--- run mini-protocols and handle their termination (e.g. restart them when they
--- terminate or error).
+-- | Like 'connectTo', with a callback that can wait for individual
+-- mini-protocols and restart them after a clean exit.
 --
 connectToWithMux
   :: LocalSnocket
@@ -275,16 +274,33 @@ connectToWithMux
   -- ^ path of the unix socket or named pipe
   -> (    ConnectionId LocalAddress
        -> NodeToClientVersion
+       -- ^ negotiated protocol version
        -> NodeToClientVersionData
-       -> OuroborosApplicationWithMinimalCtx Mx.InitiatorMode LocalAddress BL.ByteString IO a b
+       -- ^ negotiated version data
+       -> OuroborosApplicationWithMinimalCtx
+            Mx.InitiatorMode LocalAddress BL.ByteString IO a b
+       -- ^ negotiated application callbacks
        -> Mx.Mux Mx.InitiatorMode IO
        -> Async IO ()
+       -- ^ Mux thread
+       -> [MiniProtocolCompletion Mx.InitiatorMode IO (Either a b)]
+       -- ^ Completion actions of started mini-protocols
        -> IO x)
-  -- ^ callback which has access to negotiated protocols and mux handle created for
-  -- that connection.  The `Async` is a handle the the thread which runs
-  -- `Mx.runMux`.  The `Mux` handle allows schedule mini-protocols.
+  -- ^ Called as @k connectionId versionNumber agreedData app mux muxThread completions@.
+  -- The first three arguments identify the local connection, the negotiated
+  -- node-to-client version and its agreed version data. @app@ contains the
+  -- handlers registered on @mux@, and @muxThread@ is the thread running 'Mx.run'.
+  -- The mux thread is scoped to the callback, whose result is returned.
   --
-  -- NOTE: when the callback returns or errors, the mux thread will be killed.
+  -- To restart a mini-protocol, look up @(num, Mx.InitiatorDirectionOnly)@
+  -- in @completions@ and wait for its STM action to return @Right (Left a)@.
+  -- Use the matching @InitiatorProtocolOnly handler@ from @app@ on the same mux.
+  --
+  -- > nextDone <- Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly
+  -- >               (runMiniProtocolCb handler (MinimalInitiatorContext connectionId))
+  --
+  -- @atomically nextDone@ waits for the new run. See 'connectToNodeWithMux'
+  -- for the completion results and the lifetime of the callback.
   -> IO x
 connectToWithMux snocket tracers versions path k =
   connectToNodeWithMux

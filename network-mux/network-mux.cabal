@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name: network-mux
-version: 1.0.0.0
+version: 1.2.0.0
 synopsis: Multiplexing library
 description: Multiplexing library.
 license: Apache-2.0
@@ -105,6 +105,8 @@ library
     Network.Mux.Trace
     Network.Mux.Types
 
+  other-modules: Network.Mux.ReadBuffer
+
   if os(linux)
     other-modules: Network.Mux.TCPInfo.Linux
 
@@ -138,6 +140,7 @@ test-suite test
   main-is: Main.hs
   other-modules:
     Test.Mux
+    Test.Mux.IngressMemory
     Test.Mux.ReqResp
     Test.Mux.Timeout
 

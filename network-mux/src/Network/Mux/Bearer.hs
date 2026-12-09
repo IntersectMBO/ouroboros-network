@@ -36,6 +36,7 @@ import           Foreign.Marshal.Alloc
 import           Network.Mux.Bearer.Pipe
 import           Network.Mux.Bearer.Queues
 import           Network.Mux.Bearer.Socket
+import           Network.Mux.ReadBuffer (ReadBuffer (..))
 import           Network.Mux.Trace
 import           Network.Mux.Types hiding (egressInterval)
 #if defined(mingw32_HOST_OS)
