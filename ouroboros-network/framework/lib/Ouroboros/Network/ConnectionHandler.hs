@@ -234,11 +234,13 @@ type ConnectionManagerWithExpandedCtx muxMode socket peerAddr extraFlags version
 
 -- | The egress tier of a peer's connection, asked as its bearer queues: from
 -- the peer's address, the connection's data flow, whether the peer runs a
--- hot mini-protocol against us at that moment, and the moment itself.
+-- hot mini-protocol against us at that moment, and the moment itself. With
+-- it, the sink its scheduled bytes are reported to and an action the
+-- connection handler runs once, when the connection ends.
 --
 type EgressPolicyRule m peerAddr =
        peerAddr -> DataFlow -> STM m Bool
-    -> m (Time -> STM m Mx.Rank, Mx.ChargeSink m)
+    -> m (Time -> STM m Mx.Rank, Mx.ChargeSink m, m ())
 
 -- | To be used as `makeConnectionHandler` field of 'ConnectionManagerArguments'.
 --
@@ -275,7 +277,8 @@ makeConnectionHandler
     -> Maybe (Mx.EgressPolicy m, EgressPolicyRule m peerAddr)
     -- ^ scheduled egress: the policy shared by every connection this
     -- handler creates, and per connection the rule asked as its bearer
-    -- queues and the sink its scheduled bytes are reported to
+    -- queues, the sink its scheduled bytes are reported to and what the
+    -- handler runs once when the connection ends
     -> HandshakeArguments (ConnectionId peerAddr) versionNumber versionData m
     -> Versions versionNumber versionData
                 (OuroborosBundle muxMode initiatorCtx responderCtx ByteString m a b)
@@ -302,14 +305,16 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
         (inboundConnectionHandler connectionDataFlow inboundGovernorMuxTracer)
   where
     -- a mux on the node's scheduled egress, ranked by its peer, or a plain
-    -- one, counted in the node-wide counters when there are any
+    -- one, counted in the node-wide counters when there are any; with it,
+    -- what the handler runs when the connection ends, whether or not the mux
+    -- ever ran
     newMux :: forall (mode :: Mx.Mode).
               Mx.Tracers m -> peerAddr -> DataFlow
            -> OuroborosBundle mode initiatorCtx responderCtx ByteString m a b
-           -> [Mx.MiniProtocolInfo mode] -> m (Mx.Mux mode m)
+           -> [Mx.MiniProtocolInfo mode] -> m (Mx.Mux mode m, m ())
     newMux tracers@TracersI { tracer_ } remoteAddress dataFlow app ptcls =
       case egress of
-           Nothing -> Mx.new tracers muxCounters ptcls
+           Nothing -> (\mux -> (mux, return ())) <$> Mx.new tracers muxCounters ptcls
            Just (policy, egressRuleOf) -> do
              mux <- Mx.newWithEgress policy tracers muxCounters ptcls
              -- the rule is kept, not its answer, and asked at every grant
@@ -327,14 +332,16 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                        <- Map.toList (Mx.miniProtocolStateMap mux)
                    , num `elem` hotNums ]
                  remoteHot = any (== StatusRunning) <$> sequence hotResponders
-             (rule, sink) <- egressRuleOf remoteAddress dataFlow remoteHot
-             now  <- getMonotonicTime
-             rank <- atomically $ do
-               Mx.setEgressRankSource mux rule
-               Mx.setEgressChargeSink mux sink
-               rule now
-             traceWith tracer_ (Mx.TraceEgressRank rank)
-             return mux
+             (rule, sink, release) <- egressRuleOf remoteAddress dataFlow remoteHot
+             -- nothing of the connection is left behind if the rest fails
+             (`onException` release) $ do
+               now  <- getMonotonicTime
+               rank <- atomically $ do
+                 Mx.setEgressRankSource mux rule
+                 Mx.setEgressChargeSink mux sink
+                 rule now
+               traceWith tracer_ (Mx.TraceEgressRank rank)
+               return (mux, release)
 
     -- install classify exception handler
     classifyExceptions :: forall x.
@@ -427,18 +434,21 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                                                     Outbound
                                                     (dataFlow agreedOptions)
                                                     app
-                mux <- newMux muxTracers' remoteAddress (dataFlow agreedOptions) app
-                              mpInfos
+                (mux, release) <- newMux muxTracers' remoteAddress (dataFlow agreedOptions) app
+                                         mpInfos
                 let !handle = Handle {
                         hMux            = mux,
                         hMuxBundle      = app,
                         hControlMessage = controlMessageBundle,
                         hVersionData    = agreedOptions
                       }
-                atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
-                withBuffer \buffer -> do
-                  bearer <- mkMuxBearer sduTimeout socket buffer
-                  unmask $ Mx.run mux bearer
+                -- the handler is masked from 'newMux' to here, so the
+                -- release is run whatever ends the connection
+                (`finally` release) $ do
+                  atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
+                  withBuffer \buffer -> do
+                    bearer <- mkMuxBearer sduTimeout socket buffer
+                    unmask $ Mx.run mux bearer
 
               Right (HandshakeQueryResult vMap) -> do
                 atomically $ writePromise (Right HandshakeConnectionQuery)
@@ -503,11 +513,12 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                                                    (dataFlow agreedOptions)
                                                    app
 
-               mux <- newMux (Mx.tracersWithBearer connectionId muxTracers {
+               (mux, release)
+                 <- newMux (Mx.tracersWithBearer connectionId muxTracers {
                                Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
                              })
-                             remoteAddress (dataFlow agreedOptions) app
-                             mpInfos
+                           remoteAddress (dataFlow agreedOptions) app
+                           mpInfos
 
                let !handle = Handle {
                        hMux            = mux,
@@ -515,10 +526,13 @@ makeConnectionHandler muxTracers forkPolicy muxCounters egress
                        hControlMessage = controlMessageBundle,
                        hVersionData    = agreedOptions
                      }
-               atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
-               withBuffer \buffer -> do
-                 bearer <- mkMuxBearer sduTimeout socket buffer
-                 unmask $ Mx.run mux bearer
+               -- the handler is masked from 'newMux' to here, so the release
+               -- is run whatever ends the connection
+               (`finally` release) $ do
+                 atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
+                 withBuffer \buffer -> do
+                   bearer <- mkMuxBearer sduTimeout socket buffer
+                   unmask $ Mx.run mux bearer
               Right (HandshakeQueryResult vMap) -> do
                 atomically $ writePromise (Right HandshakeConnectionQuery)
                 traceWith tracer $ TrHandshakeQuery vMap

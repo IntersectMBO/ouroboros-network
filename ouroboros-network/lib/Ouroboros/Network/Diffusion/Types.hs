@@ -83,6 +83,7 @@ import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
 import Ouroboros.Network.Context
+import Ouroboros.Network.Diffusion.EgressStanding (TraceEgressStanding)
 import Ouroboros.Network.Diffusion.PoolAllowances (UnchargedQuota)
 import Ouroboros.Network.Diffusion.PoolRelays (TracePoolRelays)
 import Ouroboros.Network.DiffusionMode
@@ -270,6 +271,11 @@ data Tracers ntnAddr ntnVersion ntnVersionData
     , dtPoolRelaysTracer
         :: Tracer m TracePoolRelays
 
+      -- | The sweep that reports the standings the connections hold in
+      -- scheduled egress
+    , dtEgressStandingTracer
+        :: Tracer m (TraceEgressStanding ntnAddr)
+
     , dtTracePeerSelectionTracer
         :: Tracer m (TracePeerSelection extraDebugState extraFlags extraPeers ntnAddr)
 
@@ -348,6 +354,7 @@ nullTracers = Tracers {
   , dtTracePublicRootPeersTracer                 = nullTracer
   , dtTraceLedgerPeersTracer                     = nullTracer
   , dtPoolRelaysTracer                           = nullTracer
+  , dtEgressStandingTracer                       = nullTracer
   , dtTracePeerSelectionTracer                   = nullTracer
   , dtDebugPeerSelectionTracer                   = nullTracer
   , dtTracePeerSelectionCounters                 = nullTracer

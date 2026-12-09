@@ -228,6 +228,7 @@ library
     Ouroboros.Network.DeltaQ
     Ouroboros.Network.Diffusion
     Ouroboros.Network.Diffusion.Configuration
+    Ouroboros.Network.Diffusion.EgressStanding
     Ouroboros.Network.Diffusion.Policies
     Ouroboros.Network.Diffusion.PoolAllowances
     Ouroboros.Network.Diffusion.PoolRelays
@@ -1005,6 +1006,7 @@ library ouroboros-network-tests-lib
     Ouroboros.Network.MockNode
     Test.Ouroboros.Network.BlockFetch
     Test.Ouroboros.Network.Diffusion.EgressRule
+    Test.Ouroboros.Network.Diffusion.EgressStanding
     Test.Ouroboros.Network.Diffusion.Node
     Test.Ouroboros.Network.Diffusion.Node.ChainDB
     Test.Ouroboros.Network.Diffusion.Node.Kernel
@@ -1041,6 +1043,7 @@ test-suite ouroboros-network-sim-tests
   hs-source-dirs: tests/sim
   main-is: Main.hs
   other-modules:
+    Test.Ouroboros.Network.Tracing.EgressStanding
     Test.Ouroboros.Network.Tracing.MuxCounters
 
   build-depends:
@@ -1049,9 +1052,10 @@ test-suite ouroboros-network-sim-tests
     containers,
     io-classes:si-timers,
     network-mux,
-    ouroboros-network:{ouroboros-network-tests-lib, protocols-tests-lib, tracing},
+    ouroboros-network:{ouroboros-network, ouroboros-network-tests-lib, protocols-tests-lib, tracing},
     tasty,
     tasty-quickcheck,
+    text,
     trace-dispatcher,
     with-utf8,
 

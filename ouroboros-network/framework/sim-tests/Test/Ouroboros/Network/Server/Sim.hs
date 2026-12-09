@@ -30,7 +30,7 @@ import Control.Concurrent.Class.MonadSTM qualified as LazySTM
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.DeepSeq (NFData)
 import Control.Exception (SomeAsyncException (..), SomeException (..))
-import Control.Monad (replicateM)
+import Control.Monad (forM_, guard, replicateM, when)
 import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadFork
 import Control.Monad.Class.MonadSay
@@ -56,7 +56,7 @@ import Data.List as List (delete, foldl', intercalate, nub, (\\))
 import Data.List.Trace qualified as Trace
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Monoid (Sum (..))
 import Data.Monoid.Synchronisation (FirstToFinish (..))
 import Data.OrdPSQ (OrdPSQ)
@@ -152,6 +152,10 @@ tests =
   , testGroup "Server"
     [ testProperty "unidirectional Sim"     prop_unidirectional_Sim
     , testProperty "bidirectional Sim"      prop_bidirectional_Sim
+    , testProperty "bidirectional Sim, scheduled egress: every connection's release is run once"
+                   prop_bidirectional_Sim_released
+    , testProperty "scheduled egress: a release is run once whether a mux is stopped or fails"
+                   prop_released_however_ended
     , testProperty "bidirectional Sim (IG delay)" prop_bidirectional_Sim_IG_delay
     , testProperty "bidirectional Sim (IG race)"  prop_bidirectional_Sim_IG_race
     , testProperty "never above hardlimit"  prop_never_above_hardlimit
@@ -213,6 +217,229 @@ prop_bidirectional_Sim (Fixed rnd) data0 data1 =
                                         socket0 socket1
                                         addr0 addr1
                                         data0 data1
+
+
+-- | With scheduled egress, what a connection's rule hands the handler to run
+-- when the connection ends is run once for every connection the handler
+-- asked the rule for: over the bidirectional experiment, once both
+-- connection managers are down, which wait for their handlers. The
+-- experiment's connections end by an exception; a mux stopped cleanly is
+-- 'prop_released_however_ended''s to cover.
+prop_bidirectional_Sim_released :: Fixed Int
+                                -> ClientAndServerData Int
+                                -> ClientAndServerData Int
+                                -> Property
+prop_bidirectional_Sim_released (Fixed rnd) data0 data1 =
+  checkCoverage $
+  simulatedPropertyWithTimeout 7200 $ do
+    asked    <- newTVarIO (0 :: Int)
+    released <- newTVarIO (Map.empty :: Map Int Int)
+    budget   <- Mux.newBucket 125e6 262144 Nothing
+    let policy = Mux.EgressPolicy { Mux.egressBudget = budget
+                                  , Mux.egressSlice  = Nothing
+                                  , Mux.egressLaneOf = Mux.directionSplit }
+        -- every connection ranks alike, and its release counts itself
+        rule _ _ _ = do
+          key <- atomically $ do
+            n <- readTVar asked
+            writeTVar asked (n + 1)
+            return n
+          return ( \_ -> return (Mux.Rank 0)
+                 , \_ _ _ -> return ()
+                 , atomically (modifyTVar released (Map.insertWith (+) key 1)) )
+    p <- withSnocket nullTracer
+                     noAttenuation
+                     Map.empty
+                     $ \snock _ ->
+      bracket ((,) <$> Snocket.open snock Snocket.TestFamily
+                   <*> Snocket.open snock Snocket.TestFamily)
+              (\ (socket0, socket1) -> Snocket.close snock socket0 >>
+                                       Snocket.close snock socket1)
+        $ \ (socket0, socket1) -> do
+          let addr0 = Snocket.TestAddress (0 :: Int)
+              addr1 = Snocket.TestAddress 1
+          Snocket.bind   snock socket0 addr0
+          Snocket.bind   snock socket1 addr1
+          Snocket.listen snock socket0
+          Snocket.listen snock socket1
+          bidirectionalExperiment False (mkStdGen rnd) simTimeouts snock
+                                  makeFDBearer (Just (policy, rule))
+                                  (\_ -> pure ())
+                                  socket0 socket1
+                                  addr0 addr1
+                                  data0 data1
+    n   <- readTVarIO asked
+    rel <- readTVarIO released
+    return $ cover 50 (n > 0) "a connection" $
+             p
+        .&&. counterexample ("asked " ++ show n ++ " times, released " ++ show rel)
+               (rel === Map.fromList [ (key, 1) | key <- [0 .. n - 1] ])
+
+
+-- | How the two sides of a connection end: whether each side's mux is
+-- stopped, so that it returns, which side is stopped first, and the
+-- milliseconds between the two. A side not stopped ends by the other side's
+-- close or its connection manager's cancel, an exception in its handler.
+-- Or a side fails as its mux is made, before it runs: the outbound side, or
+-- the inbound one.
+data Ending = Ending {
+    enOutbound     :: Bool,
+    enInbound      :: Bool,
+    enInboundFirst :: Bool,
+    enGap          :: Int,
+    enFailsEarly   :: Maybe Bool
+  }
+  deriving Show
+
+instance Arbitrary Ending where
+  arbitrary = Ending <$> arbitrary <*> arbitrary <*> arbitrary
+                     <*> frequency [(2, pure 0), (1, choose (1, 3000))]
+                     <*> frequency [(3, pure Nothing), (1, Just <$> arbitrary)]
+  shrink (Ending outbound inbound inboundFirst gap failsEarly) =
+       [ Ending outbound inbound inboundFirst gap Nothing | Just _ <- [failsEarly] ]
+    ++ [ Ending outbound' inbound' inboundFirst' gap' failsEarly
+       | (outbound', inbound', inboundFirst', gap') <- shrink (outbound, inbound, inboundFirst, gap)
+       , gap' >= 0 ]
+
+-- | With scheduled egress, what a connection's rule hands the handler to run
+-- when the connection ends is run once on either side, whether the side's
+-- mux is stopped and returns, fails, or never runs because the handler
+-- fails as it makes it, and not while both sides hold the connection: one
+-- connection between two nodes, once both connection managers are down,
+-- which wait for their handlers. A handler that fails as it makes its mux
+-- gives no handle.
+prop_released_however_ended :: Fixed Int -> Ending -> Property
+prop_released_however_ended (Fixed rnd) Ending { enOutbound, enInbound, enInboundFirst, enGap, enFailsEarly } =
+  checkCoverage $
+  simulatedPropertyWithTimeout 7200 $ do
+    asked    <- newTVarIO (0 :: Int)
+    released <- newTVarIO (Map.empty :: Map Int Int)
+    failed   <- newTVarIO ([] :: [String])
+    budget   <- Mux.newBucket 125e6 262144 Nothing
+    connStateIdSupply <- atomically $ CM.newConnStateIdSupply Proxy
+    let policy = Mux.EgressPolicy { Mux.egressBudget = budget
+                                  , Mux.egressSlice  = Nothing
+                                  , Mux.egressLaneOf = Mux.directionSplit }
+        -- every connection ranks alike, and its release counts itself
+        rule _ _ _ = do
+          key <- atomically $ do
+            n <- readTVar asked
+            writeTVar asked (n + 1)
+            return n
+          return ( \_ -> return (Mux.Rank 0)
+                 , \_ _ _ -> return ()
+                 , atomically (modifyTVar released (Map.insertWith (+) key 1)) )
+        pdata :: ClientAndServerData Int
+        pdata = ClientAndServerData 0 [] [] []
+        (stdGen0, stdGen1) = splitGen (mkStdGen rnd)
+        -- a mux tracer that fails on the rank traced as the mux is made,
+        -- after its rule was asked, and tells whose it was
+        failing = Mux.Tracers {
+            Mux.tracer        = mkTracer $ \(Compose (WithName name (Mux.WithBearer _ ev))) ->
+                                  case ev of
+                                    Mux.TraceEgressRank {} -> do
+                                      atomically (modifyTVar failed (name :))
+                                      throwIO (userError "the rank's trace")
+                                    _                      -> pure (),
+            Mux.channelTracer = nullTracer,
+            Mux.bearerTracer  = nullTracer
+          }
+        manager name fails stdGen snock socket addr k = do
+          nextRequests <- oneshotNextRequests pdata
+          withBidirectionalConnectionManager (name :: String)
+                                             simTimeouts
+                                             nullTracer nullTracer
+                                             nullTracer nullTracer
+                                             (if fails then failing else Mux.nullTracers) nullTracer
+                                             stdGen
+                                             snock
+                                             makeFDBearer
+                                             (Just (policy, rule))
+                                             connStateIdSupply
+                                             (\_ -> pure ())
+                                             socket (Just addr)
+                                             [accumulatorInit pdata]
+                                             nextRequests
+                                             noTimeLimitsHandshake
+                                             maxAcceptedConnectionsLimit
+                                             k
+        -- whether a mux has ended, and how
+        ended mux = (Just <$> Mux.stopped mux) `orElse` return Nothing
+    (endOutbound, endInbound, held, gotHandle) <-
+      withSnocket nullTracer noAttenuation Map.empty $ \snock _ ->
+        bracket ((,) <$> Snocket.open snock Snocket.TestFamily
+                     <*> Snocket.open snock Snocket.TestFamily)
+                (\ (socket0, socket1) -> Snocket.close snock socket0 >>
+                                         Snocket.close snock socket1)
+          $ \ (socket0, socket1) -> do
+            let addr0 = Snocket.TestAddress (0 :: Int)
+                addr1 = Snocket.TestAddress 1
+            Snocket.bind   snock socket0 addr0
+            Snocket.bind   snock socket1 addr1
+            Snocket.listen snock socket0
+            Snocket.listen snock socket1
+            manager "node-0" (enFailsEarly == Just False) stdGen0 snock socket0 addr0 $ \connectionManager0 _ _ ->
+              manager "node-1" (enFailsEarly == Just True) stdGen1 snock socket1 addr1 $ \connectionManager1 _ _ ->
+                case enFailsEarly of
+                  Just _ -> do
+                    -- node 0 connects, and one side fails as it makes its mux.
+                    -- A handler that fails before it gives its connection
+                    -- manager the handle leaves the one who asked for the
+                    -- connection waiting, so the connect is given up on
+                    r <- timeout 10 $ try @_ @SomeException $
+                           acquireOutboundConnection connectionManager0
+                                                     InitiatorAndResponderDiffusionMode
+                                                     addr1 Outbound
+                    threadDelay 10
+                    return ( Nothing, Nothing, Nothing
+                           , case r of
+                               Just (Right Connected {}) -> True
+                               _                         -> False )
+                  Nothing -> do
+                    -- node 0 connects; node 1 takes the same connection, its
+                    -- inbound one
+                    outbound <- acquireOutboundConnection connectionManager0
+                                                          InitiatorAndResponderDiffusionMode
+                                                          addr1 Outbound
+                    inbound  <- acquireOutboundConnection connectionManager1
+                                                          InitiatorAndResponderDiffusionMode
+                                                          addr0 Outbound
+                    case (outbound, inbound) of
+                      (Connected _ _ (Handle muxOutbound _ _ _), Connected _ _ (Handle muxInbound _ _ _)) -> do
+                        -- both sides hold the connection
+                        live <- atomically ((,) <$> readTVar asked <*> readTVar released)
+                        let stops = (if enInboundFirst then reverse else id)
+                                      [(enOutbound, muxOutbound), (enInbound, muxInbound)]
+                        forM_ (zip [0 :: Int ..] stops) $ \(i, (stop, mux)) -> do
+                          when (i == 1) $ threadDelay (fromIntegral enGap / 1000)
+                          when stop $ Mux.stop mux
+                        threadDelay 10
+                        (endOutbound, endInbound) <-
+                          atomically ((,) <$> ended muxOutbound <*> ended muxInbound)
+                        return (endOutbound, endInbound, Just live, True)
+                      _ -> throwIO (userError "prop_released_however_ended: not connected")
+    n     <- readTVarIO asked
+    rel   <- readTVarIO released
+    threw <- readTVarIO failed
+    return $ cover 20 (clean endOutbound) "the outbound side's mux stopped and returned"
+           $ cover 20 (clean endInbound) "the inbound side's mux stopped and returned"
+           $ cover 20 (isNothing enFailsEarly && not (clean endOutbound && clean endInbound))
+                      "a side not stopped: an exception ends it"
+           $ cover 5 (threw == ["node-0"]) "the outbound side fails as it makes its mux"
+           $ cover 5 (threw == ["node-1"]) "the inbound side fails as it makes its mux"
+           $    counterexample ("asked " ++ show n ++ " times, released " ++ show rel)
+                  (     n === 2
+                   .&&. rel === Map.fromList [ (key, 1) | key <- [0 .. n - 1] ])
+           .&&. counterexample "the sides that failed as they made their mux"
+                  (threw === [ if inbound then "node-1" else "node-0" | Just inbound <- [enFailsEarly] ])
+           .&&. counterexample "asked and released as both sides hold the connection"
+                  (held === ((2, Map.empty) <$ guard (isNothing enFailsEarly)))
+           .&&. counterexample "a handle from the outbound side, which failed as it made its mux"
+                  (gotHandle === (enFailsEarly /= Just False))
+  where
+    clean :: Maybe (Maybe SomeException) -> Bool
+    clean (Just Nothing) = True
+    clean _              = False
 
 
 -- | Delay the inbound governor when it starts handling a new connection.

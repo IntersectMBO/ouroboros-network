@@ -110,6 +110,7 @@ import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types (AbstractTransitionTrace)
 import Ouroboros.Network.Diffusion qualified as Diffusion
+import Ouroboros.Network.Diffusion.EgressStanding (TraceEgressStanding)
 import Ouroboros.Network.DiffusionMode
 import Ouroboros.Network.Driver.Limits (ProtocolSizeLimits (..),
            ProtocolTimeLimits (..))
@@ -1042,6 +1043,7 @@ data DiffusionTestTrace =
     | DiffusionDNSTrace DNSTrace
     | DiffusionMuxTrace (Mux.WithBearer (ConnectionId NtNAddr) Mux.Trace)
     | DiffusionMuxCountersTrace Mux.CountersTrace
+    | DiffusionEgressStandingTrace (TraceEgressStanding NtNAddr)
     deriving Show
 
 
@@ -1066,6 +1068,7 @@ ppDiffusionTestTrace (DiffusionDebugTrace tr)                       =      tr
 ppDiffusionTestTrace (DiffusionDNSTrace tr)                         = show tr
 ppDiffusionTestTrace (DiffusionMuxTrace tr)                         = show tr
 ppDiffusionTestTrace (DiffusionMuxCountersTrace tr)                 = show tr
+ppDiffusionTestTrace (DiffusionEgressStandingTrace tr)              = show tr
 
 
 type DiffSimResult = Void
@@ -1758,6 +1761,11 @@ diffusionSimulationM
                                                    $ nodeTracer' -- <> sayTracer'
         , Diffusion.dtMuxCountersTracer            = contramap
                                                      DiffusionMuxCountersTrace
+                                                 . tracerWithName ntnAddr
+                                                 . tracerWithTime
+                                                 $ nodeTracer' -- <> sayTracer'
+        , Diffusion.dtEgressStandingTracer         = contramap
+                                                     DiffusionEgressStandingTrace
                                                  . tracerWithName ntnAddr
                                                  . tracerWithTime
                                                  $ nodeTracer' -- <> sayTracer'
