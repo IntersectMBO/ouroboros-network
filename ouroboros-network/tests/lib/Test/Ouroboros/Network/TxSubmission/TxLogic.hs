@@ -157,6 +157,7 @@ tests =
     , testProperty "handleReceivedTxIds credits the keys a slow request or a source's brought, and not a fast request's" prop_handleReceivedTxIds_credits
     , testProperty "the reply to a slow-tier request sets the gate its own wait past the reply where later than the gate found; any other reply leaves it" prop_handleReceivedTxIds_gateFromReply
     , testProperty "handleReceivedTxs answers a batch by its keys' fates" prop_handleReceivedTxs_keyFates
+    , testProperty "handleReceivedTxs takes an omitted body's credit with it: the key brought again off a fast request and accepted records no novelty" prop_handleReceivedTxs_omissionUncredits
     , testProperty "a write of the shared state advances the revision by one" prop_writeSharedStateIfChanged_countsOne
     , testProperty "handleSubmittedTxs retains the accepted keys still interned, and a dead one's txid afresh" prop_handleSubmittedTxs_deadKeys
     , testProperty "handleReceivedTxs buffers requested bodies and releases omitted ones" prop_handleReceivedTxs
@@ -1009,6 +1010,12 @@ combinedStateInvariantExpired expired policy peers sharedState =
            (IntSet.null stray)
        | (p, (ps, pif)) <- Map.toList peers
        , let stray = IntMap.keysSet (peerAvailableTxIds ps) `IntSet.difference` pifAdvertised pif ]
+    ++ [ counterexample ("peer " ++ show p
+                          ++ " credits keys that it does not advertise: "
+                          ++ show (IntSet.toList stray))
+           (IntSet.null stray)
+       | (p, (ps, pif)) <- Map.toList peers
+       , let stray = peerCreditedTxIds ps `IntSet.difference` pifAdvertised pif ]
     ++ [ counterexample ("peer " ++ show p
                           ++ " advertises keys that are not in its unacknowledged queue: "
                           ++ show (IntSet.toList stray))
@@ -1913,6 +1920,128 @@ prop_handleReceivedTxs_keyFates (NonEmpty requested) =
     peerAddr = 0
     other    = 1
 
+-- | A key of a requested batch: brought off a credited reply or not, and
+-- whether its body arrives.
+data CreditedKey = CreditedKey { ckCredited :: Bool, ckArrives :: Bool }
+  deriving Show
+
+instance Arbitrary CreditedKey where
+  arbitrary = CreditedKey <$> arbitrary <*> arbitrary
+  shrink (CreditedKey credited arrives) =
+       [ CreditedKey False arrives | credited ]
+    ++ [ CreditedKey credited True | not arrives ]
+
+-- | A body the peer omits takes the key's credit with it: the omission
+-- makes the advertisement one never made ('MsgReplyTxs'), so the key
+-- brought again off a fast request, requested again, delivered and
+-- accepted records no novelty, while a credited key the first reply
+-- brought records its own.  The credited keys are advertised keys
+-- throughout.
+prop_handleReceivedTxs_omissionUncredits :: NonEmptyList CreditedKey -> Property
+prop_handleReceivedTxs_omissionUncredits (NonEmpty batch0) =
+  let txids   = zip [1 :: TxId ..] (take 8 batch0)
+      -- one novel accept makes a source
+      policy  = (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2) { txSourceCount = 1 }
+      shared0 = mkActiveSharedState [peerAddr] peerAddr [] [ (txid, 64) | (txid, _) <- txids ]
+      keyOf txid  = unTxKey (lookupKeyOrFail txid shared0)
+      batchKeys   = IntSet.fromList [ keyOf txid | (txid, _) <- txids ]
+      credited0   = IntSet.fromList [ keyOf txid | (txid, CreditedKey True _) <- txids ]
+      omitted     = [ txid | (txid, CreditedKey _ False) <- txids ]
+      omittedKeys = IntSet.fromList (map keyOf omitted)
+      batchOf ks  = RequestedTxBatch { requestedTxBatchSet  = ks
+                                     , requestedTxBatchSize = 64 * fromIntegral (IntSet.size ks) }
+      -- the batch outstanding, its keys credited where the reply that
+      -- brought them was
+      ps0 = (emptyPeerTxLocalState :: PeerTxLocalState (Tx TxId)) {
+          peerUnacknowledgedTxIds = StrictSeq.fromList (map TxKey (IntSet.toList batchKeys)),
+          peerAvailableTxIds      = IntMap.fromSet (const 64) batchKeys,
+          peerRequestedTxs        = batchKeys,
+          peerRequestedTxBatches  = StrictSeq.singleton (batchOf batchKeys),
+          peerRequestedTxsSize    = 64 * fromIntegral (IntSet.size batchKeys),
+          peerCreditedTxIds       = credited0
+        }
+      pif0 = emptyPeerTxInFlight {
+          pifAttempting = batchKeys,
+          pifLeased     = batchKeys,
+          pifAdvertised = batchKeys
+        }
+      -- the reply, the omitted bodies missing
+      (_, _, ps1, pif1, shared1) =
+        handleReceivedTxs (const False) now policy peerAddr
+          [ (txid, mkTx txid 64) | (txid, CreditedKey _ True) <- txids ] ps0 pif0 shared0
+      -- the omitted txids brought again by an outstanding fast request
+      asked = fromIntegral (length omitted)
+      (ps2, pif2, shared2) =
+        handleReceivedTxIds (const False) now policy asked [ (txid, 64) | txid <- omitted ]
+          ps1 { peerRequestedTxIds = asked, peerTxIdRequests = StrictSeq.singleton TxIdsOnFast }
+          pif1 shared1
+      -- requested again, leased again, and every body delivered
+      ps3 | null omitted = ps2
+          | otherwise    = ps2 {
+              peerRequestedTxs       = omittedKeys,
+              peerRequestedTxBatches = StrictSeq.singleton (batchOf omittedKeys),
+              peerRequestedTxsSize   = 64 * fromIntegral (IntSet.size omittedKeys)
+            }
+      pif3 = pif2 {
+          pifAttempting = pifAttempting pif2 `IntSet.union` omittedKeys,
+          pifLeased     = pifLeased pif2 `IntSet.union` omittedKeys
+        }
+      shared3 = shared2 {
+          sharedTxTable =
+            IntMap.mapWithKey
+              (\k e -> if IntSet.member k omittedKeys
+                         then e { txLease = TxLeased peerAddr (addTime 10 now), txAttempt = 1 }
+                         else e)
+              (sharedTxTable shared2)
+        }
+      (ps4, pif4, shared4)
+        | null omitted = (ps3, pif3, shared3)
+        | otherwise    =
+            let (_, _, ps', pif', shared') =
+                  handleReceivedTxs (const False) now policy peerAddr
+                    [ (txid, mkTx txid 64) | txid <- omitted ] ps3 pif3 shared3
+            in (ps', pif', shared')
+      -- every body submitted and accepted
+      pif5 = pif4 {
+          pifAttempting = IntSet.empty,
+          pifSubmitting = batchKeys
+        }
+      shared5 = markSubmittingTxs (map TxKey (IntSet.toList batchKeys)) shared4
+      (ps6, pif6, shared6) =
+        handleSubmittedTxs now policy peerAddr [ (TxKey (keyOf txid), txid) | (txid, _) <- txids ] []
+                           ps4 pif5 shared5
+      creditedArrived = length [ () | (_, CreditedKey True True) <- txids ]
+      creditedOmitted = or [ True | (_, CreditedKey True False) <- txids ]
+      expected | creditedArrived == 0 = StrictSeq.empty
+               | otherwise            = StrictSeq.singleton (now, creditedArrived)
+      peers ps pif = Map.singleton peerAddr (ps, pif)
+  in counterexample (show (peerCreditedTxIds ps1, peerCreditedTxIds ps2, peerNovelAt ps6)) $
+       checkCoverage $
+       cover 30 creditedOmitted "omits a credited key" $
+       cover 30 (creditedArrived > 0) "a credited key's body arrives" $
+       cover 20 (creditedOmitted && creditedArrived > 0) "both in one batch" $
+       cover 3 (null omitted) "omits nothing" $
+       counterexample "the credit after the omission"
+         (peerCreditedTxIds ps1 === credited0 `IntSet.difference` omittedKeys)
+     .&&. counterexample "the credit after the fast reply"
+            (peerCreditedTxIds ps2 === credited0 `IntSet.difference` omittedKeys)
+     .&&. counterexample "the omitted keys advertised and available again"
+            (omittedKeys `IntSet.isSubsetOf` pifAdvertised pif2
+             .&&. omittedKeys `IntSet.isSubsetOf` IntMap.keysSet (peerAvailableTxIds ps2))
+     .&&. counterexample "the record" (peerNovelAt ps6 === expected)
+     .&&. counterexample "a source" (isSource policy now (peerNovelAt ps6) === (creditedArrived > 0))
+     .&&. counterexample "the credit after the submission" (peerCreditedTxIds ps6 === IntSet.empty)
+     .&&. combinedStateInvariant policy (peers ps0 pif0) shared0
+     .&&. combinedStateInvariantStep policy (peers ps1 pif1) shared0 shared1
+     .&&. combinedStateInvariantStep policy (peers ps2 pif2) shared1 shared2
+     .&&. combinedStateInvariant policy (peers ps3 pif3) shared3
+     .&&. combinedStateInvariantStep policy (peers ps4 pif4) shared3 shared4
+     .&&. combinedStateInvariant policy (peers ps4 pif5) shared5
+     .&&. combinedStateInvariantStep policy (peers ps6 pif6) shared5 shared6
+  where
+    peerAddr :: PeerAddr
+    peerAddr = 1
+
 -- | A write of the shared state advances the revision by exactly one past
 -- the revision read, whatever the step bumped it by, and brings the
 -- counters' mirrors up to the state's; a step that moved neither counter
@@ -2305,14 +2434,17 @@ prop_handleReceivedTxIds_gateFromReply (ArbTxDecisionPolicy policy) (ArbTxIdRequ
 -- credited set when the request it answers went out off a slow tier of
 -- the peer's own, as a slow request or a source's, and not when it went
 -- out as a fast peer's; the keys credited before stay; a txid retained or
--- in the mempool already brings no key and credits nothing. Re-advertising
--- a buffered txid already advertised earns no new credit either, whether
--- that key was credited before or not.
+-- in the mempool already brings no key and credits nothing, and where the
+-- peer advertised it before, its key leaves the advertised set and the
+-- credited one with it, whatever the request. Re-advertising a buffered
+-- txid already advertised earns no new credit either, whether that key
+-- was credited before or not.
 prop_handleReceivedTxIds_credits
   :: ArbTxDecisionPolicy -> ArbTxIdRequest -> NonEmptyList (TxId, Positive Int, TxIdGroupTag) -> [Bool]
+  -> [Maybe Bool]
   -> Property
 prop_handleReceivedTxIds_credits (ArbTxDecisionPolicy policy) (ArbTxIdRequest request) (NonEmpty taggedInput)
-                                 before0 =
+                                 before0 known0 =
   let normalised :: [(TxId, SizeInBytes, TxIdGroupTag)]
       normalised =
         nubBy ((==) `on` (\(t,_,_) -> t))
@@ -2323,26 +2455,57 @@ prop_handleReceivedTxIds_credits (ArbTxDecisionPolicy policy) (ArbTxIdRequest re
       mempoolGroup  = [ txid | (txid, _, TxIdMempool) <- normalised ]
       retainedGroup = [ (txid, sz) | (txid, sz, TxIdRetained) <- normalised ]
       bufferedGroup = [ (txid, sz) | (txid, sz, TxIdBuffered) <- normalised ]
+      -- retained or mempool txids the peer advertised before, some
+      -- credited then
+      knownGroup    = [ (txid, flag)
+                      | ((txid, _, tag), Just flag) <- zip normalised known0
+                      , tag == TxIdRetained || tag == TxIdMempool ]
       mempoolHasTx txid = txid `elem` mempoolGroup
       peerAddr = 1 :: PeerAddr
-      (bufferedState, peerInFlight0, sharedState0) =
+      (bufferedState, peerInFlight1, sharedState1) =
         seedBufferedTxids policy peerAddr bufferedGroup
           (seedRetainedTxids policy retainedGroup emptySharedTxState)
-      bufferedKeys = pifAdvertised peerInFlight0
+      bufferedKeys = pifAdvertised peerInFlight1
       (bufferedFlags, earlierFlags) = splitAt (IntSet.size bufferedKeys) before0
-      -- keys unacknowledged from earlier replies, some credited: above any
-      -- key this reply interns. Buffered keys may also have credit already.
-      earlier       = [ sharedNextTxKey sharedState0 + length normalised + i
-                      | (i, _) <- zip [0 :: Int ..] earlierFlags ]
+      -- keys unacknowledged from earlier replies, some credited: their
+      -- txids below any the reply holds, their entries claimable and
+      -- advertised by this peer. Buffered keys may also have credit already.
+      (earlierKeys, sharedState2) =
+        internTxIds [ negate i | (i, _) <- zip [1 :: Int ..] earlierFlags ] sharedState1
+      earlier       = map unTxKey (Map.elems earlierKeys)
+      -- the known txids' keys: a retained one's from the seeding, a
+      -- mempool one's interned here, with the active entry its first
+      -- advertisement left
+      (_, sharedState3) =
+        internTxIds [ txid | (txid, _) <- knownGroup, txid `elem` mempoolGroup ] sharedState2
+      known         = [ (unTxKey (lookupKeyOrFail txid sharedState3), txid, flag)
+                      | (txid, flag) <- knownGroup ]
+      knownKeys     = IntSet.fromList [ k | (k, _, _) <- known ]
+      claimable     = TxEntry { txLease = TxClaimable now, txAttempt = 0, txDoom = Undoomed
+                              , txInSubmission = False
+                              , currentMaxInflightMultiplicity = txInflightMultiplicity policy }
+      sharedState0  = sharedState3 {
+          sharedTxTable =
+            IntMap.fromList
+              ([ (k, claimable) | k <- earlier ]
+               ++ [ (k, claimable) | (k, txid, _) <- known, txid `elem` mempoolGroup ])
+            `IntMap.union` sharedTxTable sharedState3
+        }
+      peerInFlight0 = peerInFlight1 {
+          pifAdvertised = IntSet.unions [bufferedKeys, IntSet.fromList earlier, knownKeys]
+        }
       bufferedCredits = IntSet.fromList [ k | (k, True) <- zip (IntSet.toList bufferedKeys) bufferedFlags ]
-      before        = bufferedCredits `IntSet.union`
-                      IntSet.fromList [ k | (k, True) <- zip earlier earlierFlags ]
+      before        = IntSet.unions
+                        [ bufferedCredits
+                        , IntSet.fromList [ k | (k, True) <- zip earlier earlierFlags ]
+                        , IntSet.fromList [ k | (k, _, True) <- known ] ]
       asked         = fromIntegral (length txidsAndSizes)
       peerState0 :: PeerTxLocalState (Tx TxId)
       peerState0    = bufferedState {
           peerRequestedTxIds      = asked,
           peerUnacknowledgedTxIds = peerUnacknowledgedTxIds bufferedState
-                                <> StrictSeq.fromList (map TxKey earlier),
+                                <> StrictSeq.fromList (map TxKey earlier)
+                                <> StrictSeq.fromList [ TxKey k | (k, _, _) <- known ],
           peerCreditedTxIds       = before,
           peerTxIdRequests        = StrictSeq.singleton request
         }
@@ -2351,9 +2514,13 @@ prop_handleReceivedTxIds_credits (ArbTxDecisionPolicy policy) (ArbTxIdRequest re
                             peerState0 peerInFlight0 sharedState0
       brought  = IntSet.fromList [ unTxKey (lookupKeyOrFail txid sharedState') | txid <- newGroup ]
       credits  = isSlowRequest request || request == TxIdsAsSource
-      expected = if credits then before `IntSet.union` brought else before
+      -- the known txids the reply re-advertises: their keys leave the
+      -- advertised set and the credited one
+      readvertised = if request /= AcksOnly then knownKeys else IntSet.empty
+      expected = (if credits then before `IntSet.union` brought else before)
+                 `IntSet.difference` readvertised
       bufferedReply = request /= AcksOnly && not (null bufferedGroup)
-  in counterexample (show (request, peerCreditedTxIds peerState')) $
+  in counterexample (show (request, known, peerCreditedTxIds peerState')) $
        checkCoverage $
        cover 20 (isSlowRequest request) "a slow request" $
        cover 20 (request == TxIdsAsSource) "a source's request" $
@@ -2363,6 +2530,9 @@ prop_handleReceivedTxIds_credits (ArbTxDecisionPolicy policy) (ArbTxIdRequest re
        cover 10 bufferedReply "buffered txids re-advertised" $
        cover 5 (bufferedReply && not (IntSet.null bufferedCredits)) "buffered txids credited before" $
        cover 5 (bufferedReply && not (IntSet.null (bufferedKeys `IntSet.difference` before))) "buffered txids not credited before" $
+       cover 10 (not (IntSet.null readvertised)) "retained or mempool txids advertised before" $
+       cover 3 (not (IntSet.null (readvertised `IntSet.intersection` before)) && not credits)
+               "such txids credited before, in an uncredited reply" $
        counterexample "the credited keys" (peerCreditedTxIds peerState' === expected)
        .&&. counterexample "buffered bodies are preserved"
               (peerDownloadedTxs peerState' === peerDownloadedTxs peerState0)

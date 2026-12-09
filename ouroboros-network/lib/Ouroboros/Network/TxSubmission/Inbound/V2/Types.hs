@@ -594,7 +594,8 @@ emptyPeerScore scoreTs = PeerScore {
 -- * 'peerRequestedTxs' equals the union of every batch's
 --   'requestedTxBatchSet', and 'peerRequestedTxsSize' the sum of their
 --   'requestedTxBatchSize'.
--- * 'peerCreditedTxIds' is a subset of the 'peerUnacknowledgedTxIds' keys.
+-- * 'peerCreditedTxIds' is a subset of the peer's 'pifAdvertised' keys, and
+--   so of the 'peerUnacknowledgedTxIds' keys.
 -- * the 'peerScore' value stays in @[0, scoreMax]@.
 data PeerTxLocalState tx = PeerTxLocalState {
     -- | Unacknowledged txids in the order advertised by the peer.

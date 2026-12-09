@@ -1238,7 +1238,8 @@ dropLookupEntries keys s
 --
 -- Received bodies are buffered locally in the peer state. Bodies that are
 -- already retained or already in the mempool are counted as late and dropped.
--- Any requested tx omitted from the reply releases this peer's ownership.
+-- Any requested tx omitted from the reply releases this peer's ownership
+-- and the key's credit.
 -- Late TXs contributes to the returned penalty count.
 handleReceivedTxs :: forall peeraddr txid tx.
                      HasCallStack
@@ -1353,6 +1354,10 @@ handleReceivedTxs mempoolHasTx now policy peeraddr txs peerState peerInFlight sh
       , peerRequestedTxBatches = remainingRequestedBatches
       , peerRequestedTxsSize = peerRequestedTxsSize peerState - requestedTxBatchSize requestedBatch
       , peerDownloadedTxs = peerDownloadedTxs'
+        -- an omission makes the advertisement one never made
+        -- ('MsgReplyTxs'), so the key's credit goes with the body: brought
+        -- again off a fast request, it records no novelty
+      , peerCreditedTxIds = peerCreditedTxIds peerState `IntSet.difference` releasedKeys
       }
 
     peerInFlight' = peerInFlight {
@@ -1696,7 +1701,9 @@ handleReceivedTxIds mempoolHasTx now policy requestedTxIds txidsAndSizes
     -- the reply answers the oldest outstanding request; the keys it
     -- brought, those it added to the advertised set, credit the peer's
     -- source record when the request went out off a slow tier of its
-    -- own ('peerCreditedTxIds')
+    -- own ('peerCreditedTxIds'); a txid advertised before, retained or
+    -- in the mempool since, leaves the advertised set and takes its
+    -- credit with it
     (request, peerStateAnswered) = takeTxIdReply peerState
     credited = case request of
       TxIdsOnSlow _ -> True
@@ -1720,10 +1727,11 @@ handleReceivedTxIds mempoolHasTx now policy requestedTxIds txidsAndSizes
                  (peerRequestedTxIds peerState - requestedTxIds),
         peerAvailableTxIds = peerAvailableTxIds',
         peerCreditedTxIds =
-          if credited
-             then peerCreditedTxIds peerState
-                    `IntSet.union` (peerAdvertisedKeys' `IntSet.difference` peerAdvertisedKeys0)
-             else peerCreditedTxIds peerState
+          (if credited
+              then peerCreditedTxIds peerState
+                     `IntSet.union` (peerAdvertisedKeys' `IntSet.difference` peerAdvertisedKeys0)
+              else peerCreditedTxIds peerState)
+          `IntSet.intersection` peerAdvertisedKeys'
       }
 
     -- An empty reply leaves the advertised set unchanged (the fold doesn't
