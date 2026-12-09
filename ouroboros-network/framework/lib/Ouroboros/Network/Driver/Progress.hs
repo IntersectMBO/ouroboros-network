@@ -131,15 +131,19 @@ data ProgressCodec ps failure m bytes element = ProgressCodec
     -- the given emitter as soon as it is parsed.
   }
 
--- | Invalid codec boundaries or exceeded opt-in resource bounds. Ordinary
--- decoder and fatal wire-limit exceptions retain their existing exception types.
+-- | Invalid codec boundaries or exceeded opt-in resource bounds.
+--
+-- A reply longer than the protocol's size limit fails with
+-- 'ExceededSizeLimit', as with 'driverWithLimits', unless the scope's message
+-- bound is tighter; then it fails with 'ProgressMessageLimit'. Which of the
+-- two depends only on the bounds, not on how the reply was split into reads.
+-- Decoder failures and the time limit keep their usual exception types.
 data ProgressFailure
   = InvalidProgressRange !Int64 !Int64
   | ProgressBeyondInput !Word64 !Word64
   | ProgressMessageLimit !Word64 !Word64
     -- ^ The bytes known to belong to the message when it was stopped, which
-    -- depend on how it was split into reads, and the message bound: the
-    -- tighter of the scope's bound and the protocol limit.
+    -- depend on how it was split into reads, and the scope's message bound.
   | ProgressElementLimit !Word64 !Word64
   | ProgressCountLimit !Word32
   | ProgressInputLimit !Word64 !Word64
@@ -210,7 +214,8 @@ progressDriverWithLimits
   -- This adapter does not choose the request or look up a replacement scope.
   -- Rationale: @docs/progress-driver.md#receive-context-and-fifo-replies@.
   -> (AnyMessage ps -> Time -> m ())
-  -- ^ Send-completion observation after ordinary channel send returns.
+  -- ^ Send-completion observation after ordinary channel send returns. In a
+  -- pipelined peer, the reply's receive callbacks may run before it.
   -> Channel m bytes
   -> Driver ps pr (ProgressState bytes) m
 progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope sent
@@ -247,16 +252,23 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         stateVar <- newTVarIO (InputState supplied 0 Nothing spans 0 Receiving)
         scope <- getScope (stateToken @st)
         let configured = receiveLimits scope
+            scopeBound = word32to64 (progressMessageBytes configured)
+            protocolBound = fromIntegral (sizeLimitForState sizes (stateToken @st))
             -- Take the minimum while widened; the configured Word32 bound
             -- proves the subsequent narrowing safe even for a native Word max.
-            messageLimit = min (word32to64 (progressMessageBytes configured))
-              (fromIntegral (sizeLimitForState sizes (stateToken @st)))
+            messageLimit = min scopeBound protocolBound
             limits = configured { progressMessageBytes = fromIntegral messageLimit }
+            -- The tighter bound's failure: the scope's 'ProgressMessageLimit',
+            -- or the protocol's 'ExceededSizeLimit', which also wins a tie.
+            oversize :: Word64 -> SomeException
+            oversize n
+              | scopeBound < protocolBound = toException (ProgressMessageLimit n scopeBound)
+              | otherwise                  = toException (ExceededSizeLimit (stateToken @st))
             driver :: Driver ps pr (Maybe bytes) m
             driver = driverWithLimits
                        tracer
                        timeoutFn
-                       (scopedCodec stateVar scope limits)
+                       (scopedCodec stateVar scope limits oversize)
                        sizes
                        times
                        (input stateVar scope)
@@ -295,11 +307,12 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         scopedCodec :: StrictTVar m (InputState bytes)
                     -> ReceiveScope m element
                     -> ProgressLimits
+                    -> (Word64 -> SomeException)
                     -> Codec ps failure m bytes
-        scopedCodec stateVar scope limits = Codec
+        scopedCodec stateVar scope limits oversize = Codec
           { encode = progressEncode codec
-          , decode = \tok -> progressDecode codec (emit stateVar scope limits) tok
-                         >>= finishStep stateVar limits
+          , decode = \tok -> progressDecode codec (emit stateVar scope limits oversize) tok
+                         >>= finishStep stateVar limits oversize
           }
 
         -- The emitter bound to this receive: check an element against the
@@ -307,8 +320,9 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         emit :: StrictTVar m (InputState bytes)
              -> ReceiveScope m element
              -> ProgressLimits
+             -> (Word64 -> SomeException)
              -> ProgressEmitter m element
-        emit stateVar scope limits element@(WithByteSpan (_, rawStart, rawEnd)) = mask_ $ do
+        emit stateVar scope limits oversize element@(WithByteSpan (_, rawStart, rawEnd)) = mask_ $ do
           (index, observedAt) <- atomically $ do
             state <- readTVar stateVar
             case inputPhase state of
@@ -321,7 +335,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
             when (start < cursorOffset state) $
               throwSTM (InvalidProgressRange rawStart rawEnd)
             when (end > word32to64 (progressMessageBytes limits)) $
-              throwSTM (ProgressMessageLimit end (word32to64 (progressMessageBytes limits)))
+              throwSTM (oversize end)
             when (end - start > word32to64 (progressElementBytes limits)) $
               throwSTM (ProgressElementLimit (end - start) (word32to64 (progressElementBytes limits)))
             when (elementCount state >= progressElements limits) $
@@ -373,15 +387,16 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         -- protocol-size-check loops.
         finishStep :: StrictTVar m (InputState bytes)
                    -> ProgressLimits
+                   -> (Word64 -> SomeException)
                    -> DecodeStep bytes failure m a
                    -> m (DecodeStep bytes failure m a)
-        finishStep stateVar limits step = case step of
+        finishStep stateVar limits oversize step = case step of
           DecodePartial more -> pure $ DecodePartial $ \bytes -> do
             next <- more bytes
             case next of
-              DecodePartial {} -> outgrown stateVar limits
+              DecodePartial {} -> outgrown stateVar limits oversize
               _                -> pure ()
-            finishStep stateVar limits next
+            finishStep stateVar limits oversize next
           DecodeFail failure -> pure (DecodeFail failure)
           DecodeDone _ rest -> do
             atomically $ do
@@ -393,7 +408,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
               when (remaining > suppliedBytes state) (throwSTM InvalidProgressTrailing)
               let consumed = suppliedBytes state - remaining
               when (consumed > word32to64 (progressMessageBytes limits)) $
-                throwSTM (ProgressMessageLimit consumed (word32to64 (progressMessageBytes limits)))
+                throwSTM (oversize consumed)
               (at, next) <- either throwSTM pure (advance consumed state)
               let receipt = MessageReceipt (fromIntegral consumed) at
                   trailingState = ProgressState rest (inputSpans next)
@@ -404,12 +419,14 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         -- so the message is longer than that input: stop it if that already
         -- exceeds its bound, before the driver checks the protocol limit or
         -- reads again.
-        outgrown :: StrictTVar m (InputState bytes) -> ProgressLimits -> m ()
-        outgrown stateVar limits = do
+        outgrown :: StrictTVar m (InputState bytes)
+                 -> ProgressLimits
+                 -> (Word64 -> SomeException)
+                 -> m ()
+        outgrown stateVar limits oversize = do
           supplied <- suppliedBytes <$> readTVarIO stateVar
-          let bound = word32to64 (progressMessageBytes limits)
-          when (supplied > bound) $
-            throwIO (ProgressMessageLimit supplied bound)
+          when (supplied > word32to64 (progressMessageBytes limits)) $
+            throwIO (oversize supplied)
 
 word32to64 :: Word32 -> Word64
 word32to64 = fromIntegral

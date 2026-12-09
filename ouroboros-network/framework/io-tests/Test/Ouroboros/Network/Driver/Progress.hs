@@ -73,7 +73,7 @@ tests = testGroup "Progress adapter"
         forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (fragmentation cuts)
     , testProperty "message, protocol, element, count and input bounds precede callbacks" $
         once $ ioProperty $ bounded progressLimits
-    , testProperty "an oversized reply fails at its tighter bound however it is split" $
+    , testProperty "an oversized reply fails with its tighter bound's failure however it is split" $
         forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (oversizedSplits cuts)
     , testProperty "a reply that outgrows its scope's bound fails before the next read" $
         once $ ioProperty $ bounded outgrownReply
@@ -666,13 +666,17 @@ failedReceive expected accepted outcome = counterexample (show outcome) $ conjoi
 failsWith :: ProgressFailure -> SomeException -> Property
 failsWith expected err = fromException err === Just expected
 
--- The message bound, the tighter of the scope's bound and the protocol limit,
--- stopped the reply. How many of its bytes were known by then depends on how
--- it was split into reads.
-exceedsMessageBound :: Word64 -> SomeException -> Property
-exceedsMessageBound bound err = counterexample (show err) $ case fromException err of
+-- The scope's message bound stopped the reply. How many of its bytes were
+-- known by then depends on how it was split into reads.
+exceedsScopeBound :: Word64 -> SomeException -> Property
+exceedsScopeBound bound err = counterexample (show err) $ case fromException err of
     Just (ProgressMessageLimit _ limit) -> limit === bound
     _                                   -> property False
+
+exceedsSizeLimit :: SomeException -> Property
+exceedsSizeLimit err = counterexample (show err) $ case fromException err of
+    Just ExceededSizeLimit {} -> True
+    _                         -> False
 
 -- One physical read also contains the following reply. Limits must apply to
 -- this message's consumption rather than indiscriminately charging that tail.
@@ -694,7 +698,7 @@ progressLimits = conjoin <$> sequence
     [ checkReceiveFailure productionCodec (ProgressLimits 4 512 8) 1024 4096
         (failsWith $ ProgressMessageLimit 5 4) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 8) 6 4096
-        (failsWith $ ProgressMessageLimit 7 6) [24]
+        exceedsSizeLimit [24]
     , checkReceiveFailure productionCodec (ProgressLimits 1024 1 8) 1024 4096
         (failsWith $ ProgressElementLimit 2 1) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 1) 1024 4096
@@ -705,16 +709,16 @@ progressLimits = conjoin <$> sequence
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 8) 1024 2
         (failsWith $ ProgressInputLimit 11 2) [] ]
 
--- An oversized reply fails at the tighter of the scope's message bound and
--- the protocol limit, whatever the reads. Both bounds admit the first element
--- and stop the second.
+-- An oversized reply fails with the failure of the tighter of the scope's
+-- message bound and the protocol limit, whatever the reads. The protocol
+-- limit wins a tie. Both bounds admit the first element and stop the second.
 oversizedSplits :: [Int] -> IO Property
 oversizedSplits cuts = conjoin <$> sequence
-    [ failsAs (ProgressLimits 1024 512 8) 5 (exceedsMessageBound 5)
-    , failsAs (ProgressLimits 6 512 8) 5 (exceedsMessageBound 5)
-    , failsAs (ProgressLimits 5 512 8) 5 (exceedsMessageBound 5)
-    , failsAs (ProgressLimits 5 512 8) 6 (exceedsMessageBound 5)
-    , failsAs (ProgressLimits 5 512 8) 1024 (exceedsMessageBound 5) ]
+    [ failsAs (ProgressLimits 1024 512 8) 5 exceedsSizeLimit
+    , failsAs (ProgressLimits 6 512 8) 5 exceedsSizeLimit
+    , failsAs (ProgressLimits 5 512 8) 5 exceedsSizeLimit
+    , failsAs (ProgressLimits 5 512 8) 6 (exceedsScopeBound 5)
+    , failsAs (ProgressLimits 5 512 8) 1024 (exceedsScopeBound 5) ]
   where
     failsAs limits protocolLimit expected = do
       channel <- fixedInputChannel $
