@@ -73,6 +73,10 @@ tests = testGroup "Progress adapter"
         forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (fragmentation cuts)
     , testProperty "message, protocol, element, count and input bounds precede callbacks" $
         once $ ioProperty $ bounded progressLimits
+    , testProperty "an oversized reply fails at its tighter bound however it is split" $
+        forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (oversizedSplits cuts)
+    , testProperty "a reply that outgrows its scope's bound fails before the next read" $
+        once $ ioProperty $ bounded outgrownReply
     , testProperty "a failed scope acquisition surfaces unchanged and aborts nothing" $
         once $ ioProperty $ bounded scopeFailure
     , testProperty "invalid and unobserved ranges cannot reach the consumer" $
@@ -598,13 +602,16 @@ receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSe
     case message of
       SomeMessage (MsgResp batch) -> pure batch
 
+-- Split the input at the given lengths; a zero length makes an empty read.
+splitAtCuts :: [Int] -> BL.ByteString -> [BL.ByteString]
+splitAtCuts [] bytes = [bytes]
+splitAtCuts (n : ns) bytes = let (a, b) = BL.splitAt (fromIntegral n) bytes
+                             in a : splitAtCuts ns b
+
 fragmentation :: [Int] -> IO Property
 fragmentation cuts = do
     let wire = encodeReply [24, 25] <> encodeReply [1]
-        split [] bytes = [bytes]
-        split (n : ns) bytes = let (a, b) = BL.splitAt (fromIntegral n) bytes
-                              in a : split ns b
-    channel <- fixedInputChannel (BL.empty : split cuts wire)
+    channel <- fixedInputChannel (BL.empty : splitAtCuts cuts wire)
     installed <- newTVarIO (\_ _ _ -> pure ())
     events <- newTVarIO []
     let install name = atomically $ writeTVar installed $ \_ end value ->
@@ -659,6 +666,14 @@ failedReceive expected accepted outcome = counterexample (show outcome) $ conjoi
 failsWith :: ProgressFailure -> SomeException -> Property
 failsWith expected err = fromException err === Just expected
 
+-- The message bound, the tighter of the scope's bound and the protocol limit,
+-- stopped the reply. How many of its bytes were known by then depends on how
+-- it was split into reads.
+exceedsMessageBound :: Word64 -> SomeException -> Property
+exceedsMessageBound bound err = counterexample (show err) $ case fromException err of
+    Just (ProgressMessageLimit _ limit) -> limit === bound
+    _                                   -> property False
+
 -- One physical read also contains the following reply. Limits must apply to
 -- this message's consumption rather than indiscriminately charging that tail.
 -- The read takes publication protection unless it fails the chunk bound.
@@ -689,6 +704,50 @@ progressLimits = conjoin <$> sequence
         (failsWith $ ProgressCountLimit 0) []
     , checkReceiveFailure productionCodec (ProgressLimits 1024 512 8) 1024 2
         (failsWith $ ProgressInputLimit 11 2) [] ]
+
+-- An oversized reply fails at the tighter of the scope's message bound and
+-- the protocol limit, whatever the reads. Both bounds admit the first element
+-- and stop the second.
+oversizedSplits :: [Int] -> IO Property
+oversizedSplits cuts = conjoin <$> sequence
+    [ failsAs (ProgressLimits 1024 512 8) 5 (exceedsMessageBound 5)
+    , failsAs (ProgressLimits 6 512 8) 5 (exceedsMessageBound 5)
+    , failsAs (ProgressLimits 5 512 8) 5 (exceedsMessageBound 5)
+    , failsAs (ProgressLimits 5 512 8) 6 (exceedsMessageBound 5)
+    , failsAs (ProgressLimits 5 512 8) 1024 (exceedsMessageBound 5) ]
+  where
+    failsAs limits protocolLimit expected = do
+      channel <- fixedInputChannel $
+        splitAtCuts cuts (encodeReply [24, 25] <> encodeReply [3])
+      outcome <- receiveOutcome productionCodec limits protocolLimit 4096 (Just 1) channel
+      pure $ counterexample (show (cuts, limits, protocolLimit)) $
+        failedReceive expected [24] outcome
+
+-- A partial reply which already exceeds its scope's bound fails as soon as
+-- its decoder asks for more input, rather than waiting for it.
+outgrownReply :: IO Property
+outgrownReply = do
+    readCount <- newTVarIO (0 :: Int)
+    let stalled = Channel
+          { send = const $ pure ()
+          , recv = do
+              n <- atomically $ stateTVar readCount (\c -> (c, c + 1))
+              if n == 0
+                then pure $ Just $ BL.pack [0x82, 0x01, 0x82]
+                else threadDelay 3600 >> pure Nothing
+          }
+    -- No time limit: only the scope's bound can end this receive.
+    waiting <- receiveOutcome productionCodec (ProgressLimits 2 512 8) 1024 4096 Nothing stalled
+    reads' <- readTVarIO readCount
+    -- One-byte reads within a one-byte chunk bound: the second read
+    -- outgrows the bound before a third could start publication.
+    oneByte <- fixedInputChannel $ map BL.singleton $ BL.unpack $ encodeReply [24, 25]
+    fragmented' <- receiveOutcome productionCodec (ProgressLimits 1 512 8) 1024 1 (Just 1) oneByte
+    pure $ conjoin
+      [ failedReceive (failsWith $ ProgressMessageLimit 3 2) [] waiting
+      , reads' === 1
+      , failedReceive (failsWith $ ProgressMessageLimit 2 1) [] fragmented'
+      , outcomeStarts fragmented' === 2 ]
 
 -- A failing scope provider has undone its own acquisition. Its exception
 -- surfaces unchanged, before any read, and no scope is aborted.

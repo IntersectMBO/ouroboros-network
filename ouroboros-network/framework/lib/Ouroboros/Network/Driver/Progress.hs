@@ -137,9 +137,13 @@ data ProgressFailure
   = InvalidProgressRange !Int64 !Int64
   | ProgressBeyondInput !Word64 !Word64
   | ProgressMessageLimit !Word64 !Word64
+    -- ^ The bytes known to belong to the message when it was stopped, which
+    -- depend on how it was split into reads, and the message bound: the
+    -- tighter of the scope's bound and the protocol limit.
   | ProgressElementLimit !Word64 !Word64
   | ProgressCountLimit !Word32
   | ProgressInputLimit !Word64 !Word64
+    -- ^ A physical read longer than the input-chunk bound, and the bound.
   | InvalidProgressTrailing
   | ProgressScopeClosed
   deriving (Eq, Show)
@@ -255,9 +259,9 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
                        (scopedCodec stateVar scope limits)
                        sizes
                        times
-                       (input stateVar scope limits)
+                       (input stateVar scope)
         flip catch (abort stateVar scope) $ do
-          when (chunkLimit == 0 || supplied > word32to64 chunkLimit || supplied > maximumCounter
+          when (chunkLimit == 0 || supplied > word32to64 chunkLimit
                 || sum (fmap (word32to64 . inputBytes) spans) /= supplied) (throwIO InvalidProgressTrailing)
           receiveStarted scope
           mapM_ (receiveInput scope) spans
@@ -332,9 +336,8 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
         -- decoded.
         input :: StrictTVar m (InputState bytes)
               -> ReceiveScope m element
-              -> ProgressLimits
               -> Channel m bytes
-        input stateVar scope limits = channel { recv = mask $ \restoreRead -> do
+        input stateVar scope = channel { recv = mask $ \restoreRead -> do
           receiveAwaitInput scope
           let readNonempty = do
                 bytes <- restoreRead (recv channel)
@@ -353,22 +356,19 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
                       case inputPhase state of
                         Receiving -> pure ()
                         _         -> throwSTM ProgressScopeClosed
-                      -- Both limits are Word32, and suppliedBytes has
-                      -- already passed this widened sum bound. No Word64
-                      -- addition here can approach overflow.
-                      let total = suppliedBytes state + len
-                          bound = min maximumCounter
-                                      (word32to64 (progressMessageBytes limits) + word32to64 chunkLimit)
-                      when (total > bound) (throwSTM (ProgressInputLimit total bound))
+                      -- 'finishStep' stops a message that outgrows its bound
+                      -- before the next read, so the supplied bytes stay
+                      -- below that Word32 bound plus one Word32 chunk.
                       writeTVar stateVar state
-                        { suppliedBytes = total
+                        { suppliedBytes = suppliedBytes state + len
                         , inputSpans = inputSpans state |> InputObservation (fromIntegral len) observedAt }
                     receiveInput scope (InputObservation (fromIntegral len) observedAt)
                     pure bytes
                   Nothing -> pure Nothing
           readNonempty }
 
-        -- Record where the message ends once the decoder finishes;
+        -- Stop a message that outgrows its bound, and record where it ends
+        -- once the decoder finishes, both before the driver's own checks;
         -- 'driverWithLimits' keeps its input, timeout, tracing and final
         -- protocol-size-check loops.
         finishStep :: StrictTVar m (InputState bytes)
@@ -376,8 +376,12 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
                    -> DecodeStep bytes failure m a
                    -> m (DecodeStep bytes failure m a)
         finishStep stateVar limits step = case step of
-          DecodePartial more -> pure $ DecodePartial $ \bytes ->
-            more bytes >>= finishStep stateVar limits
+          DecodePartial more -> pure $ DecodePartial $ \bytes -> do
+            next <- more bytes
+            case next of
+              DecodePartial {} -> outgrown stateVar limits
+              _                -> pure ()
+            finishStep stateVar limits next
           DecodeFail failure -> pure (DecodeFail failure)
           DecodeDone _ rest -> do
             atomically $ do
@@ -396,12 +400,19 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit getScope 
               writeTVar stateVar next { inputPhase = Decoded receipt trailingState }
             pure step
 
+        -- The decoder has taken all the input supplied so far and needs more,
+        -- so the message is longer than that input: stop it if that already
+        -- exceeds its bound, before the driver checks the protocol limit or
+        -- reads again.
+        outgrown :: StrictTVar m (InputState bytes) -> ProgressLimits -> m ()
+        outgrown stateVar limits = do
+          supplied <- suppliedBytes <$> readTVarIO stateVar
+          let bound = word32to64 (progressMessageBytes limits)
+          when (supplied > bound) $
+            throwIO (ProgressMessageLimit supplied bound)
+
 word32to64 :: Word32 -> Word64
 word32to64 = fromIntegral
-
--- Counters must also fit the existing driver's Word and signed byte-span offsets.
-maximumCounter :: Word64
-maximumCounter = min (fromIntegral (maxBound :: Word)) (fromIntegral (maxBound :: Int64))
 
 closedState :: InputState bytes
 closedState = InputState 0 0 Nothing Seq.empty 0 Closed
