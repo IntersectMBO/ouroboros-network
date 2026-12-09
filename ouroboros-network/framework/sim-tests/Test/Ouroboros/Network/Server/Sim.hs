@@ -307,7 +307,7 @@ instance Arbitrary Ending where
 -- fails as it makes it, and not while both sides hold the connection: one
 -- connection between two nodes, once both connection managers are down,
 -- which wait for their handlers. A handler that fails as it makes its mux
--- gives no handle.
+-- gives no handle, and answers the connection manager waiting for it.
 prop_released_however_ended :: Fixed Int -> Ending -> Property
 prop_released_however_ended (Fixed rnd) Ending { enOutbound, enInbound, enInboundFirst, enGap, enFailsEarly } =
   checkCoverage $
@@ -365,7 +365,7 @@ prop_released_however_ended (Fixed rnd) Ending { enOutbound, enInbound, enInboun
                                              k
         -- whether a mux has ended, and how
         ended mux = (Just <$> Mux.stopped mux) `orElse` return Nothing
-    (endOutbound, endInbound, held, gotHandle) <-
+    (endOutbound, endInbound, held, answered) <-
       withSnocket nullTracer noAttenuation Map.empty $ \snock _ ->
         bracket ((,) <$> Snocket.open snock Snocket.TestFamily
                      <*> Snocket.open snock Snocket.TestFamily)
@@ -381,20 +381,42 @@ prop_released_however_ended (Fixed rnd) Ending { enOutbound, enInbound, enInboun
             manager "node-0" (enFailsEarly == Just False) stdGen0 snock socket0 addr0 $ \connectionManager0 _ _ ->
               manager "node-1" (enFailsEarly == Just True) stdGen1 snock socket1 addr1 $ \connectionManager1 _ _ ->
                 case enFailsEarly of
-                  Just _ -> do
-                    -- node 0 connects, and one side fails as it makes its mux.
-                    -- A handler that fails before it gives its connection
-                    -- manager the handle leaves the one who asked for the
-                    -- connection waiting, so the connect is given up on
-                    r <- timeout 10 $ try @_ @SomeException $
+                  Just False -> do
+                    -- node 0 connects, and fails as it makes its mux: its
+                    -- handler answers the one who asked for the connection
+                    r <- try @_ @SomeException $
                            acquireOutboundConnection connectionManager0
                                                      InitiatorAndResponderDiffusionMode
                                                      addr1 Outbound
                     threadDelay 10
                     return ( Nothing, Nothing, Nothing
                            , case r of
-                               Just (Right Connected {}) -> True
-                               _                         -> False )
+                               Right Connected {} -> False
+                               _                  -> True )
+                  Just True ->
+                    -- node 0 connects to a socket no server listens on; the
+                    -- connection is handed to node 1's connection manager,
+                    -- whose handler fails as it makes its mux and answers
+                    bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \socket2 -> do
+                      let addr2 = Snocket.TestAddress 2
+                      Snocket.bind   snock socket2 addr2
+                      Snocket.listen snock socket2
+                      withAsync (try @_ @SomeException $
+                                   acquireOutboundConnection connectionManager0
+                                                             InitiatorAndResponderDiffusionMode
+                                                             addr2 Outbound) $ \outbound -> do
+                        accepted <- Snocket.accept snock socket2 >>= Snocket.runAccept
+                        r <- case accepted of
+                          (Snocket.Accepted socket remote, _) ->
+                            timeout 10 $ includeInboundConnection connectionManager1 maxBound socket
+                                                                  (ConnectionId addr2 remote)
+                          (Snocket.AcceptFailure err, _) -> throwIO err
+                        _ <- wait outbound
+                        threadDelay 10
+                        return ( Nothing, Nothing, Nothing
+                               , case r of
+                                   Just Disconnected {} -> True
+                                   _                    -> False )
                   Nothing -> do
                     -- node 0 connects; node 1 takes the same connection, its
                     -- inbound one
@@ -434,8 +456,8 @@ prop_released_however_ended (Fixed rnd) Ending { enOutbound, enInbound, enInboun
                   (threw === [ if inbound then "node-1" else "node-0" | Just inbound <- [enFailsEarly] ])
            .&&. counterexample "asked and released as both sides hold the connection"
                   (held === ((2, Map.empty) <$ guard (isNothing enFailsEarly)))
-           .&&. counterexample "a handle from the outbound side, which failed as it made its mux"
-                  (gotHandle === (enFailsEarly /= Just False))
+           .&&. counterexample "a handle from the side that failed as it made its mux, or no answer"
+                  (answered === True)
   where
     clean :: Maybe (Maybe SomeException) -> Bool
     clean (Just Nothing) = True
