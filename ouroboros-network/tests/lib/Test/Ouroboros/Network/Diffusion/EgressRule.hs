@@ -17,7 +17,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.List (tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word16, Word8)
 import Network.Mux (EgressPolicy (..), MiniProtocolNum (..), Rank (..),
            Tier (..), directionSplit, numberTier, tierNumber)
@@ -29,8 +29,10 @@ import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
 
 import Ouroboros.Network.ConnectionManager.Types (DataFlow (..))
-import Ouroboros.Network.Diffusion (mkEgressPolicy, standingWith)
+import Ouroboros.Network.Diffusion (mkEgressPolicy)
 import Ouroboros.Network.Diffusion.Configuration (defaultEgressSchedulingWith)
+import Ouroboros.Network.Diffusion.EgressStanding (StandingClass (..),
+           classStanding, standingClassWith)
 import Ouroboros.Network.Diffusion.PoolAllowances
 import Ouroboros.Network.Diffusion.Types (EgressScheduling (..), Failure (..),
            egressSharesFit)
@@ -55,7 +57,7 @@ tests =
     , testProperty "the floor's classes and the turns threshold follow the rule's tiers" prop_floorClass_follows_rank
     , testProperty "a relay queued dry is served once its credit refills" prop_refill_reaches_queued
     , testProperty "the slice's and the floor's shares fit the budget or are refused" prop_shares_fit
-    , testProperty "a standing follows the groups, the tenure and the remote side, asking no more than it needs" prop_standing
+    , testProperty "a standing and its class follow the groups, the tenure and the remote side, asking no more than they need" prop_standing
     ]
 
 -- | What happens to a connection, at a time in seconds: a batch is granted
@@ -786,9 +788,11 @@ data Asked = AskedSince | AskedRemote
 -- | A peer's standing against the definition that builds the structure: a
 -- local root is a member of the groups' 'LocalRootPeers.fromGroups'; a
 -- partner is a duplex peer hot upstream for the threshold or longer whose
--- remote side is hot; the rest are the others. Since when a peer is hot is
--- asked of no local root, the remote side only of a duplex peer past the
--- threshold, once each.
+-- remote side is hot; the rest are the others. Its class tells the others
+-- apart: past the threshold with the remote side not hot, past it over a
+-- connection that is not duplex, hot upstream but short of it, or not hot
+-- upstream. Since when a peer is hot is asked of no local root, the remote
+-- side only of a duplex peer past the threshold, once each.
 prop_standing :: StandingCase -> Property
 prop_standing StandingCase { .. } = checkCoverage $
     cover 10 member "a local root"
@@ -797,8 +801,9 @@ prop_standing StandingCase { .. } = checkCoverage $
   . cover 5 (not member && tenured && not stRemoteHot) "tenured, the remote side not hot"
   . cover 5 (not member && stDuplex && isJust stSince && not longEnough) "duplex, short of the threshold"
   . cover 5 (not member && not stDuplex && longEnough) "long enough, not duplex"
+  . cover 5 (not member && isNothing stSince) "not hot upstream"
   . cover 2 (not member && stDuplex && isJust stSince && stHotFor == stThreshold) "at the threshold"
-  $ got === expected
+  $ got === (expectedClass, expectedStanding, expectedAsked)
   where
     ms :: Fractional a => Int -> a
     ms n = fromIntegral n / 1000
@@ -807,19 +812,26 @@ prop_standing StandingCase { .. } = checkCoverage $
     named      = any (\(_, _, g) -> Map.member stPeer g) stGroups
     longEnough = isJust stSince && stHotFor >= stThreshold
     tenured    = stDuplex && longEnough
-    expected
+    (expectedStanding, expectedAsked)
       | member    = (LocalRoot, [])
       | tenured   = (if stRemoteHot then Partner else Other, [AskedSince, AskedRemote])
       | otherwise = (Other, [AskedSince])
+    expectedClass
+      | member                 = ClassLocalRoot
+      | tenured && stRemoteHot = ClassPartner
+      | tenured                = ClassTenuredRemoteNotHot
+      | longEnough             = ClassTenuredOneWay
+      | isJust stSince         = ClassBelowTenure
+      | otherwise              = ClassOther
     got = runSimOrThrow $ do
       asked <- newTVarIO []
       let askSince  = modifyTVar asked (AskedSince :)  >> return (Time . ms <$> stSince)
           askRemote = modifyTVar asked (AskedRemote :) >> return stRemoteHot
-      standing <- atomically $
-        standingWith stGroups askSince (ms stThreshold)
-                     (if stDuplex then Duplex else Unidirectional)
-                     askRemote now stPeer
-      (,) standing . reverse <$> readTVarIO asked
+      cls <- atomically $
+        standingClassWith stGroups askSince (ms stThreshold)
+                          (if stDuplex then Duplex else Unidirectional)
+                          askRemote now stPeer
+      (,,) cls (classStanding cls) . reverse <$> readTVarIO asked
 
 prop_refill_reaches_queued :: Refill -> Property
 prop_refill_reaches_queued Refill { rfRate, rfCap, rfFloor, rfBatch, rfFresh, rfMax } =

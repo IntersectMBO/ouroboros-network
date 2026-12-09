@@ -190,7 +190,8 @@ prop_bidirectional_IO_scheduled (Fixed rnd) data0 data1 =
               ioTimeouts
               (socketSnocket iomgr)
               makeBearer
-              (Just policy)
+              -- every connection ranks alike
+              (Just (policy, \_ _ _ -> return (\_ -> return (Mx.Rank 0), \_ _ _ -> return (), return ())))
               (`configureSocket` Nothing)
               socket0
               socket1

@@ -81,6 +81,9 @@ import Ouroboros.Network.ConnectionId
 import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
+import Ouroboros.Network.Diffusion.EgressStanding (StandingChange (..),
+           StandingClass, StandingCounts (..), TraceEgressStanding (..),
+           countOf)
 import Ouroboros.Network.Diffusion.Policies qualified as Diffusion
 import Ouroboros.Network.ExitPolicy (RepromoteDelay (..))
 import Ouroboros.Network.InboundGovernor qualified as IG
@@ -287,6 +290,10 @@ tests =
                      prop_egress_shrink
       , testProperty "local roots are served first"
                      prop_egress_local_roots_first
+      , testProperty "the standings swept are of the node's connections"
+                     prop_egress_standings
+      , testProperty "the standings swept are of the node's connections, initiator-only nodes among them"
+                     prop_egress_standings_initiator_only
       ]
     , testGroup "local root diffusion mode"
         [ testProperty "InitiatorOnly"
@@ -6782,6 +6789,174 @@ prop_local_roots_first ioSimTrace traceNumber =
         groups  = [ (i, LocalRootPeers.keysSet (LocalRootPeers.fromGroups gs))
                   | (i, WithName _ (WithTime _ (DiffusionLocalRootPeerTrace
                                                   (TraceLocalRootGroups gs)))) <- indexed ]
+
+-- | A node with scheduled egress reports the standings of its connections.
+prop_egress_standings :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_standings bi es =
+  checkCoverage (egressIOSim (prop_standings Set.empty) long_trace bi es)
+
+-- | So does a node that only initiates connections: one of the script's
+-- nodes, the one picked, runs in initiator-only mode.
+prop_egress_standings_initiator_only :: AbsBearerInfo -> EgressScript -> NonNegative Int -> Property
+prop_egress_standings_initiator_only bi es (NonNegative nth) =
+    checkCoverage (testWithIOSim (prop_standings initiatorOnly) long_trace bi script)
+  where
+    DiffusionScript sa dm nodes = egressRun es
+
+    picked :: [(Bool, (NodeArgs, [Command]))]
+    picked = [ (i == nth `mod` length nodes, node) | (i, node) <- zip [0 ..] nodes ]
+
+    script :: DiffusionScript
+    script = DiffusionScript sa dm
+      [ (if only then na { naDiffusionMode = InitiatorOnlyDiffusionMode } else na, cmds)
+      | (only, (na, cmds)) <- picked ]
+
+    initiatorOnly :: Set NtNAddr
+    initiatorOnly = Set.fromList [ naAddr na | (True, (na, _)) <- picked ]
+
+-- | A sweep of a node's connections as the trace has it: its counts, the
+-- times each class was taken and the counts of the pools' connections, the
+-- times taken as of the sweep before, how many connections the connection
+-- manager had with a handler running at some point of the sweep's instant,
+-- and the classes and pools the changes traced up to this sweep give, when
+-- the trace is known to hold all of them.
+data StandingSweep = StandingSweep {
+    swNode     :: NtNAddr,
+    swTime     :: Time,
+    swCounts   :: StandingCounts,
+    swTaken    :: StandingCounts,
+    swPools    :: StandingCounts,
+    swBefore   :: StandingCounts,
+    swLive     :: Int,
+    swReplayed :: Maybe (IntMap.IntMap (StandingClass, Bool))
+  }
+
+-- | Every sweep counts no more connections than the node's connection manager
+-- had between the start of their handshake and their terminating at that
+-- moment, so no connection is counted before its handler runs or stays
+-- counted after it ends; the changes traced so far, replayed, give the
+-- sweep's counts, those of the pools' connections too; a class was taken at
+-- least as often as it is held; and the times taken never fall. Given the
+-- nodes that run in initiator-only mode, some sweep of theirs is to have a
+-- connection, and none a pool's: such a node keeps no pools.
+prop_standings :: Set NtNAddr -> SimTrace DiffSimResult -> Int -> Property
+prop_standings initiatorOnly ioSimTrace traceNumber =
+  let events = fmap (\(WithTime t (WithName name b)) -> WithName name (WithTime t b))
+             . withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+             . Trace.take traceNumber
+             $ ioSimTrace
+      nodes  = map nodeSweeps (Trace.toList (splitWithNameTrace events))
+      sweeps = concatMap snd nodes
+  in cover (need 30) (any ((> 0) . sum . perClass . swCounts) sweeps) "a sweep with a connection"
+   . cover (need 10) (any ((> 0) . stLocalRoot . swCounts) sweeps) "a local root held"
+   . cover (need 10) (any (\sw -> sum (perClass (swTaken sw)) > sum (perClass (swCounts sw))) sweeps)
+                     "a connection ended or changed its class"
+   . cover (need 10) (any (\sw -> sum (perClass (swPools sw)) > 0) sweeps) "a pool's connection held"
+   . cover (need 10) (any (\sw -> sum (perClass (swPools sw)) < sum (perClass (swCounts sw))) sweeps)
+                     "a connection of no pool held"
+   . (if Set.null initiatorOnly
+         then id
+         else cover 10 (any (\sw -> swNode sw `Set.member` initiatorOnly
+                                  && sum (perClass (swCounts sw)) > 0) sweeps)
+                       "an initiator-only node's sweep with a connection")
+   . classify (null sweeps) "no sweep"
+   $ conjoin
+       ( counterexample "changes traced before any counts" (property (all fst nodes))
+       : [ counterexample (show (swNode, swTime, swCounts, swTaken)) $
+                counterexample ("more than the " ++ show swLive ++ " connections")
+                  (property (sum (perClass swCounts) <= swLive))
+           .&&. counterexample "replayed"
+                  (maybe (property True)
+                         (\classes -> (perClass swCounts, perClass swPools)
+                                        === ( [ length (filter ((== c) . fst) (IntMap.elems classes))
+                                              | c <- [minBound .. maxBound] ]
+                                            , [ length (filter (== (c, True)) (IntMap.elems classes))
+                                              | c <- [minBound .. maxBound] ] ))
+                         swReplayed)
+           .&&. counterexample ("more of a pool than held: " ++ show swPools)
+                  (property (and (zipWith (>=) (perClass swCounts) (perClass swPools))))
+           .&&. counterexample ("an initiator-only node's pools: " ++ show swPools)
+                  (property (swNode `Set.notMember` initiatorOnly || all (== 0) (perClass swPools)))
+           .&&. counterexample "held more often than taken"
+                  (property (and (zipWith (>=) (perClass swTaken) (perClass swCounts))))
+           .&&. counterexample "the times taken fell"
+                  (property (and (zipWith (>=) (perClass swTaken) (perClass swBefore))))
+         | StandingSweep { swNode, swTime, swCounts, swTaken, swPools, swBefore, swLive, swReplayed }
+             <- sweeps ] )
+  where
+    -- with an initiator-only node there are fewer connections, and the
+    -- sweeps of that node are what is asked for
+    need :: Double -> Double
+    need p = if Set.null initiatorOnly then p else p / 2
+
+    perClass :: StandingCounts -> [Int]
+    perClass counts = [ countOf c counts | c <- [minBound .. maxBound] ]
+
+    -- one node's sweeps, and whether its changes all follow counts
+    nodeSweeps :: [WithName NtNAddr (WithTime DiffusionTestTrace)] -> (Bool, [StandingSweep])
+    nodeSweeps evs = (all fst perRun, concatMap snd perRun)
+      where
+        perRun = map runSweeps (runsOf evs)
+
+    -- a node's events by its runs, each from its joining the network to its
+    -- being killed or terminating: a node that joins again starts afresh
+    runsOf :: [WithName NtNAddr (WithTime DiffusionTestTrace)]
+           -> [[WithName NtNAddr (WithTime DiffusionTestTrace)]]
+    runsOf evs = case dropWhile (not . joining) evs of
+      []       -> []
+      _ : rest -> let (inRun, later) = break ending rest
+                  in inRun : runsOf later
+      where
+        joining (WithName _ (WithTime _ (DiffusionSimulationTrace TrJoiningNetwork {}))) = True
+        joining _                                                                       = False
+        ending (WithName _ (WithTime _ (DiffusionSimulationTrace TrKillingNode))) = True
+        ending (WithName _ (WithTime _ (DiffusionSimulationTrace TrTerminated)))  = True
+        ending _                                                                  = False
+
+    runSweeps :: [WithName NtNAddr (WithTime DiffusionTestTrace)] -> (Bool, [StandingSweep])
+    runSweeps evs = go IntMap.empty mempty standings
+      where
+        -- from when to when each connection has a handler: from its
+        -- handshake's start, the first state past the reserved one, to its
+        -- terminating
+        lives :: Map CM.ConnStateId (Time, Maybe Time)
+        lives = List.foldl' step Map.empty
+          [ (t, connStateId, to)
+          | WithName _ (WithTime t (DiffusionConnectionManagerTransitionTrace
+                                      (TransitionTrace connStateId (Transition _ to)))) <- evs ]
+          where
+            step m (t, connStateId, to)
+              | to `elem` [UnknownConnectionSt, ReservedOutboundSt, TerminatingSt, TerminatedSt]
+              = Map.adjust (\(from, end) -> (from, Just (fromMaybe t end))) connStateId m
+              | otherwise
+              = Map.insertWith (\_ old -> old) connStateId (t, Nothing) m
+
+        -- the connections live at some point of the instant
+        liveAt :: Time -> Int
+        liveAt t = length [ () | (from, end) <- Map.elems lives, from <= t, maybe True (>= t) end ]
+
+        standings :: [(NtNAddr, Time, TraceEgressStanding NtNAddr)]
+        standings = [ (node, t, ev)
+                    | WithName node (WithTime t (DiffusionEgressStandingTrace ev)) <- evs ]
+
+        go :: IntMap.IntMap (StandingClass, Bool) -> StandingCounts
+           -> [(NtNAddr, Time, TraceEgressStanding NtNAddr)] -> (Bool, [StandingSweep])
+        go _ _ [] = (True, [])
+        go _ _ ((_, _, EgressStandingChanges _) : _) = (False, [])
+        go classes before ((node, t, EgressStandingCounts counts taken pools) : rest) =
+          let sweep = StandingSweep node t counts taken pools before (liveAt t)
+          in case rest of
+               (_, _, EgressStandingChanges changes) : rest' ->
+                 let classes' = List.foldl' replay classes changes
+                 in (sweep (Just classes') :) <$> go classes' taken rest'
+               -- the last of the run: it may end before the sweep's changes
+               [] -> (True, [sweep Nothing])
+               _  -> (sweep (Just classes) :) <$> go classes taken rest
+
+        replay :: IntMap.IntMap (StandingClass, Bool) -> StandingChange NtNAddr
+               -> IntMap.IntMap (StandingClass, Bool)
+        replay m change =
+          IntMap.alter (const ((\cls -> (cls, scPool change)) <$> scNew change)) (scKey change) m
 
 -- | The governor's state stays valid.
 prop_egress_diffusion_nofail :: AbsBearerInfo -> EgressScript -> Property

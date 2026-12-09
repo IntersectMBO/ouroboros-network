@@ -1,15 +1,20 @@
+{-# LANGUAGE NamedFieldPuns    #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 
 {-# OPTIONS_GHC -Wno-orphans #-}
 module Ouroboros.Network.Tracing.PeerSelection () where
 
-import Data.Aeson (Value (String), (.=))
+import Data.Aeson (Value (String), object, (.=))
+import Data.Aeson.Key qualified as Key
 import Data.List qualified as List
-import Data.Text (pack)
+import Data.Text (Text, pack)
 import Numeric (showOct)
 
 import Cardano.Logging
+import Ouroboros.Network.Diffusion.EgressStanding (StandingChange (..),
+           StandingClass (..), StandingCounts, TraceEgressStanding (..),
+           countOf, standingClassName)
 import Ouroboros.Network.Diffusion.PoolRelays (TracePoolRelays (..))
 import Ouroboros.Network.Diffusion.Types qualified as Diff
 import Ouroboros.Network.OrphanInstances ()
@@ -484,3 +489,112 @@ instance MetaTrace TracePoolRelays where
       , Namespace [] ["Disabled"]
       , Namespace [] ["ResolveFailed"]
       ]
+
+--
+-- Egress standing: the standings the connections hold in scheduled egress
+--
+
+instance Show addr => LogFormatting (TraceEgressStanding addr) where
+  forMachine _dtal (EgressStandingCounts connections entered pool) =
+    mconcat
+      [ "kind" .= String "EgressStandingCounts"
+      , "connections" .= countsObject connections
+      , "entered" .= countsObject entered
+      , "pool" .= countsObject pool
+      ]
+    where
+      countsObject :: StandingCounts -> Value
+      countsObject counts =
+        object [ Key.fromString (standingClassName c) .= countOf c counts
+               | c <- standingClasses ]
+  forMachine _dtal (EgressStandingChanges changes) =
+    mconcat
+      [ "kind" .= String "EgressStandingChanges"
+      , "changes" .= map changeObject changes
+      ]
+    where
+      changeObject :: Show a => StandingChange a -> Value
+      changeObject StandingChange { scKey, scAddr, scOld, scNew, scPool, scHeldFor, scHotUpstream } =
+        object
+          [ "connection" .= scKey
+          , "peer" .= String (pack (show scAddr))
+          , "from" .= (standingClassName <$> scOld)
+          , "to" .= (standingClassName <$> scNew)
+          , "pool" .= scPool
+          , "heldFor" .= seconds scHeldFor
+          , "hotUpstream" .= (seconds <$> scHotUpstream)
+          ]
+
+      seconds :: Real t => t -> Double
+      seconds = realToFrac
+
+  forHuman = pack . show
+
+  asMetrics (EgressStandingCounts connections entered pool) =
+    concat [ [ IntM (standingMetric c ".connections") (fromIntegral (countOf c connections))
+             , IntM (standingMetric c ".entered") (fromIntegral (countOf c entered))
+             , IntM (standingMetric c ".pool") (fromIntegral (countOf c pool)) ]
+           | c <- standingClasses ]
+  asMetrics EgressStandingChanges {} = []
+
+standingClasses :: [StandingClass]
+standingClasses = [minBound .. maxBound]
+
+-- | A class's metric: @egress.standing.\<class\>@ and the suffix.
+standingMetric :: StandingClass -> Text -> Text
+standingMetric c suffix = "egress.standing." <> pack (standingClassName c) <> suffix
+
+instance MetaTrace (TraceEgressStanding addr) where
+    namespaceFor EgressStandingCounts {}  = Namespace [] ["Counts"]
+    namespaceFor EgressStandingChanges {} = Namespace [] ["Changes"]
+
+    severityFor (Namespace _ ["Counts"]) _  = Just Info
+    severityFor (Namespace _ ["Changes"]) _ = Just Info
+    severityFor _ _                         = Nothing
+
+    documentFor (Namespace _ ["Counts"]) = Just $ mconcat
+      [ "Every sweep of the scheduled connections: how many hold each standing at"
+      , " the sweep, how many times a connection took each standing since the"
+      , " node started, and how many of those holding each standing are a pool's,"
+      , " their address one the pools' buckets are shared by. Connections are"
+      , " counted, not distinct addresses. A connection is counted for the"
+      , " standing it has as it connects, exactly, and for a standing it takes"
+      , " later when a sweep sees it there." ]
+    documentFor (Namespace _ ["Changes"]) = Just $ mconcat
+      [ "The connections a sweep found new, gone, in another standing or in or"
+      , " out of a pool since the sweep before, each with its key, its peer, the"
+      , " standing it left and the one it took (the same when only its pool"
+      , " changed), whether its address is a pool's (of a connection that is gone,"
+      , " as the sweep before saw it), how long it held the standing it left (of a"
+      , " new connection, how long it is connected) and how long the peer is hot"
+      , " upstream (not told of a connection that is gone). What happens between"
+      , " two sweeps is not listed." ]
+    documentFor _ = Nothing
+
+    metricsDocFor (Namespace _ ["Counts"]) =
+      concat [ [ ( standingMetric c ".connections"
+                 , "Connections holding the standing at the last sweep: " <> doc <> "." )
+               , ( standingMetric c ".entered"
+                 , "Times a connection took the standing since the node started: " <> doc <> "." )
+               , ( standingMetric c ".pool"
+                 , "Connections holding the standing at the last sweep whose address is a pool's: " <> doc <> "." ) ]
+             | c <- standingClasses
+             , let doc = standingClassDoc c ]
+    metricsDocFor _ = []
+
+    allNamespaces = [
+        Namespace [] ["Counts"]
+      , Namespace [] ["Changes"]
+      ]
+
+-- | What a class is.
+standingClassDoc :: StandingClass -> Text
+standingClassDoc ClassLocalRoot           = "a local root"
+standingClassDoc ClassPartner             =
+  "a duplex peer hot upstream for the tenure threshold and hot from the remote side"
+standingClassDoc ClassTenuredRemoteNotHot =
+  "a duplex peer hot upstream for the tenure threshold, not hot from the remote side"
+standingClassDoc ClassTenuredOneWay       =
+  "a peer hot upstream for the tenure threshold over a connection that is not duplex"
+standingClassDoc ClassBelowTenure         = "a peer hot upstream for less than the tenure threshold"
+standingClassDoc ClassOther               = "a peer that is not hot upstream"

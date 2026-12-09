@@ -39,7 +39,7 @@ events =
     scheduling = Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0 [] 0 0 0 0 0 0 [] [] 0 []
     burst      = Mux.Burst (Time 0) (Time 0) False 0 0 Map.empty 0 0 0 0 0
 
--- | A new constructor fails to compile here until 'events' lists it.
+-- | A new constructor fails to compile here: 'events' is then to list it.
 _covered :: Mux.CountersTrace -> ()
 _covered = \case
     Mux.TraceRemoteCounters {} -> ()
