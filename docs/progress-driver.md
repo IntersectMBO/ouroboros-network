@@ -3,17 +3,19 @@
 ## Adapter and codec
 
 `Ouroboros.Network.Driver.Progress.progressDriverWithLimits` is an opt-in factory
-around `driverWithLimits`. Existing drivers and runners keep their
-behavior. Protocol states, element values and transport input are generic.
-There is no Leios import, new mux runner, channel-observer API or
-typed-protocols core modification.
+around `driverWithLimitsAndObservations`, the `driverWithLimits` of
+`Ouroboros.Network.Driver.Limits` with an observation tracer. Existing drivers
+and runners keep their behavior. Protocol states, element values and transport
+input are generic. There is no Leios import, new mux runner or typed-protocols
+core modification.
 
 The caller supplies a `ProgressCodec`, protocol size and fatal time limits, a
 physical input-chunk bound, a state-specific receive scope acquisition action,
-a send-completion hook and the ordinary channel.
-Run the resulting driver with the existing peer interpreter. Its opaque
-`ProgressState bytes` carries trailing bytes and their observations. Return
-`progressTrailingBytes` at the usual mux continuation boundary.
+a send-completion hook and the ordinary channel. The factory allocates its
+observer's state and returns the driver; run it with the existing peer
+interpreter. Its state is the ordinary trailing input, which goes back to the
+mux runner unchanged, while the observer keeps the read observations of those
+bytes for the next receive. Build one driver for each run of a mini-protocol.
 
 The existing size limits supply `dataSize`, which must count encoded bytes and
 be additive under concatenation. The driver uses the same size function for
@@ -164,36 +166,45 @@ Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time
 is retained for a terminal coincident with the final element. The number of
 spans is bounded by the represented nonempty input bytes; empty reads cannot
-grow the ledger. The adapter skips an empty read and
+grow the ledger. The driver skips an empty read and
 reads again without yielding, so the channel must block for input rather than
 return empty input repeatedly. Mux channels block until bytes arrive, and the
 socket channel reports an empty read as EOF. Completed scopes clear their
 temporary state.
 
-The existing `driverWithLimits` retains its decoding, byte-limit, timeout and
-tracing loops. A small decoder-outcome decorator checks the current message's
-endpoint, records it as the terminal receipt, and carries the following reply's
-bytes and their observations to the next receive. Consumers must account for
-their own retained decoded values and storage handoffs.
+`driverWithLimitsAndObservations` runs `driverWithLimits` unchanged, with its
+decoding, byte-limit, timeout and tracing loops, over a channel whose reads it
+reports to an observation tracer. It also reports the start, end and failure
+of each receive and the return of each send, synchronously and masked. The
+adapter is such an observer. It acquires each receive's scope at its start and
+binds the decoder's emitter to it. A decorator on the decoder stops a reply
+that outgrows its bound and records the message's endpoint as its terminal
+receipt. The observer keeps the observations of the following reply's bytes
+for the next receive. Consumers must account for their own retained decoded
+values and storage handoffs.
 
 ## Receive lifetime
 
-Scope acquisition runs under `mask` to prevent asynchronous cancellation in the
-handoff between `getScope` returning and the adapter installing its abort
-handler. This follows the usual bracket pattern: acquire while masked, install
-cleanup, then use `restore` for interruptible receive work. Masking postpones
+The driver installs its failure handler under `mask` before it reports the
+start of a receive. The adapter acquires the scope while handling that report
+and registers it for abort cleanup. Masking prevents asynchronous cancellation
+in the handoff between `getScope` returning and that registration. This
+follows the usual bracket pattern: acquire while masked with cleanup in place,
+then use `restore` for interruptible receive work. Masking postpones
 asynchronous exceptions; synchronous failures still propagate, and blocking
-interruptible operations can still be canceled.
-Private driver bookkeeping is allocated before acquiring the scope, so no
-effectful setup lies between the successful scope return and handler installation.
+interruptible operations can still be canceled. The adapter allocates its
+bookkeeping and evaluates the protocol limit before acquiring the scope, so
+nothing that can fail or be interrupted lies between the successful scope
+return and its registration.
 
 The **scope provider** (the supplied `getScope` action) owns any partial
 acquisition before it successfully returns. If it claims a receive token and
 then fails before returning the scope, it must undo that claim itself. The
-adapter has not received a scope and cannot invoke its abort callback. A
-provider that only reads an existing scope has nothing extra to undo. On a
-successful return, abort-cleanup ownership transfers to the adapter, which
-installs its handler before running scope callbacks or decoding. All callbacks
+adapter has not received a scope and cannot invoke its abort callback: the
+provider's exception propagates unchanged. A provider that only reads an
+existing scope has nothing extra to undo. On a successful return,
+abort-cleanup ownership transfers to the adapter, which registers the scope
+before running its callbacks or decoding. All callbacks
 are synchronous, masked and bounded. They
 must not wait on storage or create unbounded queues/threads. Request validation
 and the transfer of accepted values into reserved storage capacity are
