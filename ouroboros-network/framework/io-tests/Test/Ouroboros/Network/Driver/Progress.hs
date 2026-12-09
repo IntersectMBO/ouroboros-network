@@ -221,9 +221,9 @@ runFixture getEmitter install channel = withTimeoutSerial $ \timeoutFn -> do
           pure quietScope { receiveProgress = \event -> emitter
             (fromIntegral (progressStart event))
             (fromIntegral (progressEnd event)) (progressValue event) }
-        driver = fixtureDriver timeoutFn getScope nullTracer (const $ pure ()) channel
-    (result, state) <- runPipelinedPeerWithDriver driver (PeerPipelined $ twoRequests install)
-    unless (maybe True BL.null (progressTrailingBytes state)) $ fail "unexpected final trailing input"
+    driver <- fixtureDriver timeoutFn getScope nullTracer (const $ pure ()) channel
+    (result, trailing) <- runPipelinedPeerWithDriver driver (PeerPipelined $ twoRequests install)
+    unless (maybe True BL.null trailing) $ fail "unexpected final trailing input"
     pure result
 
 fragmented :: IO Property
@@ -333,12 +333,12 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
               atomically $ modifyTVar inputReads (+ 1)
               recv raw
           }
-        driver :: Driver BatchProtocol AsClient (ProgressState BS.ByteString) IO
-        driver = progressDriverWithLimits nullTracer timeoutFn codec
-          (ProtocolSizeLimits (const 1024) (fromIntegral . BS.length))
-          (ProtocolTimeLimits $ const $ Just 2)
-          4096 (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
-    (replies, state) <- runPipelinedPeerWithDriver driver $ PeerPipelined $ twoRequests install
+    (driver :: Driver BatchProtocol AsClient (Maybe BS.ByteString) IO)
+      <- progressDriverWithLimits nullTracer timeoutFn codec
+           (ProtocolSizeLimits (const 1024) (fromIntegral . BS.length))
+           (ProtocolTimeLimits $ const $ Just 2)
+           4096 (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
+    (replies, trailing) <- runPipelinedPeerWithDriver driver $ PeerPipelined $ twoRequests install
     observed <- atomically $ readTVar events
     terminal <- atomically $ readTVar receipts
     readCount <- atomically $ readTVar inputReads
@@ -352,7 +352,7 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
           , map receiptBytes [ra, rb] === [5, 5]
           , readCount === 4
           , sent === map BS.pack [[0x81, 0], [0x81, 0], [0x81, 2]]
-          , property $ maybe True BS.null (progressTrailingBytes state)
+          , property $ maybe True BS.null trailing
           ]
         _ -> property False
   where
@@ -388,7 +388,7 @@ quietScope = ReceiveScope
 fixtureDriver :: TimeoutFn IO -> IO (ReceiveScope IO Word)
               -> Tracer IO (TraceSendRecv BatchProtocol)
               -> (Time -> IO ()) -> Channel IO BL.ByteString
-              -> Driver BatchProtocol pr (ProgressState BL.ByteString) IO
+              -> IO (Driver BatchProtocol pr (Maybe BL.ByteString) IO)
 fixtureDriver timeoutFn getScope tracer sent =
     progressDriverWithLimits tracer timeoutFn productionCodec
       (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
@@ -468,11 +468,9 @@ trailingReadTimes = do
           let counted = channel {recv = do
                 atomically $ modifyTVar readCount (+ 1)
                 recv channel}
-              driver = fixtureDriver timeoutFn (atomically $ readTVar installed) tracer
-                (const $ pure ()) counted
-          (replies, state) <- runPipelinedPeerWithDriver driver $
-            PeerPipelined $ twoRequests install
-          pure (replies, progressTrailingBytes state)
+          driver <- fixtureDriver timeoutFn (atomically $ readTVar installed) tracer
+            (const $ pure ()) counted
+          runPipelinedPeerWithDriver driver $ PeerPipelined $ twoRequests install
     replies <- withMuxPair nullTracer id $ \client server -> do
       sr <- Mux.runMiniProtocol
               server
@@ -543,8 +541,8 @@ blockedSend = do
               pure ((), Nothing)
       cr <- Mux.runMiniProtocol client (Mux.MiniProtocolNum 2) Mux.InitiatorDirectionOnly
             $ \raw -> withTimeoutSerial $ \timeoutFn -> do
-              let driver :: Driver BatchProtocol AsServer (ProgressState BL.ByteString) IO
-                  driver = fixtureDriver timeoutFn (pure quietScope) nullTracer sent raw
+              (driver :: Driver BatchProtocol AsServer (Maybe BL.ByteString) IO)
+                <- fixtureDriver timeoutFn (pure quietScope) nullTracer sent raw
               sendMessage driver ReflServerAgency (MsgResp (Batch values))
               atomically $ putTMVar returnedFirst ()
               sendMessage driver ReflServerAgency (MsgResp (Batch [2]))
@@ -586,8 +584,8 @@ malformedTail = do
               pure bytes
           }
     result <- try $ withTimeoutSerial $ \timeoutFn -> do
-      let driver = fixtureDriver timeoutFn (atomically $ readTVar installed)
-            nullTracer (const $ pure ()) channel
+      driver <- fixtureDriver timeoutFn (atomically $ readTVar installed)
+        nullTracer (const $ pure ()) channel
       void $ runPipelinedPeerWithDriver driver $ PeerPipelined $
         twoRequests $ \name -> atomically $ writeTVar installed (scope name)
     p <- atomically $ readTVar progress
@@ -609,11 +607,11 @@ receiveWith :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteStr
             -> IO (ReceiveScope IO Word) -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
             -> IO Batch
 receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
-    let driver :: Driver BatchProtocol AsClient (ProgressState BL.ByteString) IO
-        driver = progressDriverWithLimits nullTracer timeoutFn codec
-          (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
-          (ProtocolTimeLimits $ const fatal)
-          (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
+    (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
+      <- progressDriverWithLimits nullTracer timeoutFn codec
+           (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
+           (ProtocolTimeLimits $ const fatal)
+           (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
     (message, _) <- recvMessage driver @StBusy ReflServerAgency (initialDState driver)
     case message of
       SomeMessage (MsgResp batch) -> pure batch
@@ -892,9 +890,9 @@ cancelledSend = do
     let channel = Channel { send = \_ -> atomically (putTMVar entered ()) >> atomically (readTMVar blocked)
                           , recv = pure Nothing }
     withTimeoutSerial $ \timeoutFn -> do
-      let driver :: Driver BatchProtocol AsClient (ProgressState BL.ByteString) IO
-          driver = fixtureDriver timeoutFn (pure quietScope) nullTracer
-            (\at -> atomically $ modifyTVar observations (++ [at])) channel
+      (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
+        <- fixtureDriver timeoutFn (pure quietScope) nullTracer
+             (\at -> atomically $ modifyTVar observations (++ [at])) channel
       withAsync (sendMessage driver ReflClientAgency (MsgReq ())) $ \sender -> do
         atomically $ readTMVar entered
         cancel sender
