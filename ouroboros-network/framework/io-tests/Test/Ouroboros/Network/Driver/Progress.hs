@@ -334,7 +334,7 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
               recv raw
           }
     (driver :: Driver BatchProtocol AsClient (Maybe BS.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec
+      <- progressDriverWithLimits nullTracer timeoutFn codec BS.null
            (ProtocolSizeLimits (const 1024) (fromIntegral . BS.length))
            (ProtocolTimeLimits $ const $ Just 2)
            4096 (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
@@ -390,7 +390,7 @@ fixtureDriver :: TimeoutFn IO -> IO (ReceiveScope IO Word)
               -> (Time -> IO ()) -> Channel IO BL.ByteString
               -> IO (Driver BatchProtocol pr (Maybe BL.ByteString) IO)
 fixtureDriver timeoutFn getScope tracer sent =
-    progressDriverWithLimits tracer timeoutFn productionCodec
+    progressDriverWithLimits tracer timeoutFn productionCodec BL.null
       (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
       (ProtocolTimeLimits $ const $ Just 2) 4096 (const getScope) (const sent)
 
@@ -592,7 +592,7 @@ receiveWith :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteStr
             -> IO Batch
 receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec
+      <- progressDriverWithLimits nullTracer timeoutFn codec BL.null
            (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
            (ProtocolTimeLimits $ const fatal)
            (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
