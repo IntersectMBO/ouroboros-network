@@ -165,6 +165,7 @@ data ProgressFailure
     -- ^ A physical read longer than the input-chunk bound, and the bound.
   | InvalidProgressTrailing
   | ProgressScopeClosed
+  | InvalidProgressChunkBound
   deriving (Eq, Show)
 
 instance Exception ProgressFailure
@@ -276,6 +277,8 @@ progressDriverWithLimits
   -> m (Driver ps pr (Maybe bytes) m)
 progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                          getScope sent channel = do
+    when (chunkLimit == 0) $
+      throwIO InvalidProgressChunkBound   -- new ProgressFailure constructor
     observerVar <- newTVarIO (ObserverState Seq.empty Nothing)
     return $ driverWithLimitsAndObservations
                tracer
@@ -339,8 +342,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                         , currentReceive =
                             Just $! bounded protocolBound scope inputVar
                         }
-        when (chunkLimit == 0
-              || supplied > word32to64 chunkLimit
+        when (   supplied > word32to64 chunkLimit
               || sum (fmap (word32to64 . inputBytes) spans) /= supplied) $
           throwIO InvalidProgressTrailing
         receiveStarted scope
