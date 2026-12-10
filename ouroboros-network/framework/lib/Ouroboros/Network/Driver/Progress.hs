@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE FlexibleContexts      #-}
 {-# LANGUAGE GADTs                 #-}
@@ -330,8 +331,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     begin observerVar tok trailing = do
         spans <- retainedSpans <$> readTVarIO observerVar
         let supplied = maybe 0 byteLength trailing
+            !protocolBound = fromIntegral (sizeLimitForState sizes tok)
         inputVar <- newTVarIO (InputState supplied 0 Nothing spans 0 Receiving)
-        protocolBound <- evaluate (fromIntegral (sizeLimitForState sizes tok))
         scope <- getScope tok
         atomically $ writeTVar observerVar
           ObserverState { retainedSpans  = Seq.empty
