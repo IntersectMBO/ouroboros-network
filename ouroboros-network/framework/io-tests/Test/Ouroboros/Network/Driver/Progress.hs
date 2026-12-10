@@ -23,7 +23,7 @@ import Control.Tracer (Tracer, mkTracer, nullTracer)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32)
 
 import Codec.CBOR.Decoding qualified as CBOR
 import Codec.CBOR.Encoding qualified as CBOR
@@ -65,6 +65,8 @@ tests = testGroup "Progress adapter"
         once $ ioProperty $ bounded strictByteInput
     , testProperty "the driver preserves and republishes read times across trailing replies" $
         once $ ioProperty $ bounded trailingReadTimes
+    , testProperty "input a decoder read ahead may span reads and exceed one chunk" $
+        once $ ioProperty $ bounded lookaheadTrailing
     , testProperty "blocked sends are timestamped only after send returns" $
         once $ ioProperty $ bounded blockedSend
     , testProperty "a malformed tail aborts the original scope after useful progress" $
@@ -510,6 +512,49 @@ trailingReadTimes = do
           ]
         _ -> property False
 
+-- A decoder may read past its message's end before it finishes. The input it
+-- leaves over then spans several reads and can exceed one chunk, although
+-- every read fits the chunk bound. The next reply starts from all of it, with
+-- the observations of both reads.
+lookaheadTrailing :: IO Property
+lookaheadTrailing = withTimeoutSerial $ \timeoutFn -> do
+    let -- Eight bytes: the four of the first reply and four of the second.
+        (firstRead, secondRead) =
+          BL.splitAt 8 (encodeReply [1] <> encodeReply [24, 25, 26])
+    channel <- fixedInputChannel [firstRead, secondRead]
+    inputs <- newTVarIO []
+    installed <- newTVarIO quietScope
+    let install name = atomically $ writeTVar installed quietScope
+          { receiveInput = \observation ->
+              atomically $ modifyTVar inputs (++ [(name, inputBytes observation)]) }
+        codec = productionCodec
+          { progressDecode = \emit tok ->
+              progressDecode productionCodec emit tok >>= readAhead }
+    (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
+      <- progressDriverWithLimits nullTracer timeoutFn codec BL.null
+           (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
+           (ProtocolTimeLimits $ const $ Just 2)
+           (fromIntegral (BL.length firstRead))
+           (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
+    (replies, trailing) <- runPipelinedPeerWithDriver driver $
+      PeerPipelined $ twoRequests install
+    published <- readTVarIO inputs
+    pure $ counterexample (show (replies, published)) $ conjoin
+      [ replies === [Batch [1], Batch [24, 25, 26]]
+      , property $ maybe True BL.null trailing
+        -- The second reply starts from the nine bytes the first left over.
+      , published === [("A", 8), ("A", 5), ("B", 4), ("B", 5)] ]
+  where
+    -- Once done with input left over, read once more before returning both.
+    readAhead :: DecodeStep BL.ByteString failure IO a
+              -> IO (DecodeStep BL.ByteString failure IO a)
+    readAhead (DecodePartial more) = pure $ DecodePartial $ \input ->
+      more input >>= readAhead
+    readAhead (DecodeDone message (Just rest)) | not (BL.null rest) =
+      pure $ DecodePartial $ \input ->
+        pure $ DecodeDone message (Just (rest <> maybe BL.empty id input))
+    readAhead step = pure step
+
 blockedSend :: IO Property
 blockedSend = do
     gate <- newEmptyTMVarIO
@@ -684,7 +729,7 @@ failsWith expected err = fromException err === Just expected
 
 -- The scope's message bound stopped the reply. How many of its bytes were
 -- known by then depends on how it was split into reads.
-exceedsScopeBound :: Word64 -> SomeException -> Property
+exceedsScopeBound :: Word -> SomeException -> Property
 exceedsScopeBound bound err = counterexample (show err) $ case fromException err of
     Just (ProgressMessageLimit _ limit) -> limit === bound
     _                                   -> property False
@@ -800,8 +845,7 @@ invalidRanges = fmap conjoin . sequence $
     | maxBound > maxWord32
     , endpoint <- [ checkOversizedEndpoint maxWord32 exceedsSizeLimit
                   , checkOversizedEndpoint maxBound
-                      (failsWith $ ProgressMessageLimit (fromIntegral end)
-                                                     (fromIntegral maxWord32)) ] ]
+                      (failsWith $ ProgressMessageLimit end maxWord32) ] ]
   where
     end :: Word
     end = maxWord32 + 2
