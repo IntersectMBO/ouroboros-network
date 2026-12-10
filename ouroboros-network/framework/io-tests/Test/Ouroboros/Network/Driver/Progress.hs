@@ -23,7 +23,7 @@ import Control.Tracer (Tracer, mkTracer, nullTracer)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32)
 
 import Codec.CBOR.Decoding qualified as CBOR
 import Codec.CBOR.Encoding qualified as CBOR
@@ -668,7 +668,7 @@ failsWith expected err = fromException err === Just expected
 
 -- The scope's message bound stopped the reply. How many of its bytes were
 -- known by then depends on how it was split into reads.
-exceedsScopeBound :: Word64 -> SomeException -> Property
+exceedsScopeBound :: Word -> SomeException -> Property
 exceedsScopeBound bound err = counterexample (show err) $ case fromException err of
     Just (ProgressMessageLimit _ limit) -> limit === bound
     _                                   -> property False
@@ -784,8 +784,7 @@ invalidRanges = fmap conjoin . sequence $
     | maxBound > maxWord32
     , endpoint <- [ checkOversizedEndpoint maxWord32 exceedsSizeLimit
                   , checkOversizedEndpoint maxBound
-                      (failsWith $ ProgressMessageLimit (fromIntegral end)
-                                                     (fromIntegral maxWord32)) ] ]
+                      (failsWith $ ProgressMessageLimit end maxWord32) ] ]
   where
     end :: Word
     end = maxWord32 + 2
