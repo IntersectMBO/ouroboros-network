@@ -32,8 +32,9 @@ the peer key afresh for every RTT read: that would lose the lifetime binding.
 When KeepAlive exits, cleanup permanently retires the cell and removes its
 registry entry before waiting for any BlockFetch cleanup. Existing readers then
 return `Nothing`. A replacement registration at the same key gets a fresh cell.
-An old producer context cannot revive a retired cell or write into its
-replacement. The underlying GSV and BlockFetch shutdown ordering remains intact.
+Each response checks its original registration in the transaction that publishes
+the raw RTT and updates the GSV. A retired registration discards the response
+before looking up the peer or emitting an `AddSample` trace.
 
 Scope follows the KeepAlive registration associated with the connection. A fetch
 restart alone does not remove its sample. Restarting KeepAlive itself creates
@@ -48,9 +49,9 @@ observations. Applications that need raw measurements pair
 `bracketKeepAliveClientWithRtt` with `keepAliveClientWithRtt`, passing the
 registration's opaque `KeepAliveClientContext` to the client.
 
-The producer context contains the existing GSV map and a private observation
-cell. Its `keepAliveGsvContext` accessor supports the shared implementation;
-`publishKeepAliveRtt` publishes a successful observation and ignores retirement.
+The producer context contains the shared GSV map, accessible through
+`keepAliveGsvContext`, and a private observation cell. `publishKeepAliveRtt`
+publishes a raw observation only while that registration is active.
 The registry's new `rttRegistry` contains read-only handles and is independent of
 the hot BlockFetch-client set. Warm peers can therefore acquire RTT measurements.
 
