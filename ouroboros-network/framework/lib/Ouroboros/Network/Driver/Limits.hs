@@ -253,14 +253,20 @@ driverWithLimitsAndObservations
   -> Tracer m (DriverObservation ps bytes)
   -> TimeoutFn m
   -> Codec ps failure m bytes
+  -> (bytes -> Bool)
+  -- ^ Test whether a channel chunk is empty. This runs under masking. The
+  -- driver drops a chunk it accepts and reads again, so it must never accept
+  -- a nonempty chunk. A chunk it rejects reaches the observer as 'RecvChunk'
+  -- and then the decoder. Use @const False@ for an identity codec where every
+  -- chunk is a message.
   -> ProtocolSizeLimits ps bytes
   -> ProtocolTimeLimits ps
   -> Channel m bytes
   -> Driver ps pr (Maybe bytes) m
 driverWithLimitsAndObservations tracer observer timeoutFn
                                 codec@Codec{encode}
-                                sizes@ProtocolSizeLimits{dataSize}
-                                times
+                                nullChunk
+                                sizes times
                                 channel@Channel{send, recv} =
     Driver { sendMessage   = sendMessageObserved
            , recvMessage   = recvMessageObserved
@@ -284,7 +290,7 @@ driverWithLimitsAndObservations tracer observer timeoutFn
                 chunk <- restore recv
                 case chunk of
                   Just bytes
-                    | dataSize bytes == 0 ->
+                    | nullChunk bytes ->
                       readNonempty
 
                     | otherwise -> do

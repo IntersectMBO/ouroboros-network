@@ -247,6 +247,14 @@ progressDriverWithLimits
   => Tracer m (TraceSendRecv ps)
   -> TimeoutFn m
   -> ProgressCodec ps failure m bytes element
+  -> (bytes -> Bool)
+  -- ^ Test whether a chunk contains zero encoded bytes, e.g.
+  -- @Data.ByteString.Lazy.null@ for lazy bytestrings. It must agree with the
+  -- size limits' 'dataSize': 'True' exactly when 'dataSize' is @0@. The
+  -- driver drops a chunk it accepts before the decoder sees it, and publishes
+  -- a chunk it rejects as input, so unlike for
+  -- 'driverWithLimitsAndObservations', @const False@ is wrong here: an empty
+  -- chunk would be published as a zero-byte input.
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
   -- retained input. It must be additive under concatenation.
@@ -265,7 +273,7 @@ progressDriverWithLimits
   -- pipelined peer, the reply's receive callbacks may run before it.
   -> Channel m bytes
   -> m (Driver ps pr (Maybe bytes) m)
-progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
+progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                          getScope sent channel = do
     observerVar <- newTVarIO (ObserverState Seq.empty Nothing)
     return $ driverWithLimitsAndObservations
@@ -273,6 +281,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                (observer observerVar)
                timeoutFn
                (scopedCodec observerVar)
+               nullChunk
                sizes
                times
                channel
@@ -392,8 +401,8 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
         case inputPhase state of
           Decoded receipt -> return receipt
           _               -> throwSTM ProgressScopeClosed
-      receiveComplete currentScope receipt
-                      (maybe False ((> 0) . byteLength) trailing)
+      let !notNull = maybe False (not . nullChunk) trailing
+      receiveComplete currentScope receipt notNull
       atomically $ do
         state <- readTVar currentInput
         writeTVar currentInput closedState

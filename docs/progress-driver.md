@@ -9,17 +9,27 @@ and runners keep their behavior. Protocol states, element values and transport
 input are generic. There is no Leios import, new mux runner or typed-protocols
 core modification.
 
-The caller supplies a `ProgressCodec`, protocol size and fatal time limits, a
-physical input-chunk bound, a state-specific receive scope acquisition action,
-a send-completion hook and the ordinary channel. The factory allocates its
-observer's state and returns the driver; run it with the existing peer
-interpreter. Its state is the ordinary trailing input, which goes back to the
-mux runner unchanged, while the observer keeps the read observations of those
-bytes for the next receive. Build one driver for each run of a mini-protocol.
+The caller supplies a `ProgressCodec`, an empty-chunk predicate, protocol size
+and fatal time limits, a physical input-chunk bound, a state-specific receive
+scope acquisition action, a send-completion hook and the ordinary channel.
+The factory allocates its observer's state and returns a driver for the
+existing peer interpreter. Its state is the ordinary trailing input, which
+goes back to the mux runner unchanged, while the observer keeps the read
+observations of those bytes for the next receive. Build one driver for each
+run of a mini-protocol.
 
-The existing size limits supply `dataSize`, which must count encoded bytes and
-be additive under concatenation. The driver uses the same size function for
-read bounds, empty-input detection and trailing-input accounting.
+Pass `BL.null` for lazy bytestrings or `BS.null` for strict bytestrings.
+The adapter uses the predicate to skip empty reads and report whether trailing
+input remains. Its `dataSize` function must count encoded bytes and be additive
+under concatenation for read bounds and trailing-input accounting. The
+predicate must agree with `dataSize`: it holds exactly when `dataSize` is 0. A
+chunk it accepts is dropped before the decoder sees it, and a chunk it rejects
+is published as input, so an empty chunk it missed would be published as a
+zero-byte input. It is a separate parameter because it is cheaper than
+`dataSize`, which for lazy bytestrings walks every chunk. An identity codec used
+directly with `driverWithLimitsAndObservations` can pass `const False` for
+emptiness and `const 0` for `dataSize`: there an empty chunk only reaches the
+decoder.
 
 The emitter accepts the existing `Codec.Utils.WithByteSpan element` wrapper.
 That utility now belongs to the common `api` component and is re-exported by
