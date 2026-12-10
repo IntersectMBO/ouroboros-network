@@ -102,7 +102,6 @@ library api
     Ouroboros.Network.PeerSelection.RelayAccessPoint
     Ouroboros.Network.PerasSupport
     Ouroboros.Network.Point
-    Ouroboros.Network.Protocol.Codec.Utils
     Ouroboros.Network.Protocol.Limits
     Ouroboros.Network.SizeInBytes
     Ouroboros.Network.Tx
@@ -610,7 +609,7 @@ test-suite framework-io-tests
     monoidal-synchronisation,
     network,
     network-mux,
-    ouroboros-network:{api, api-tests-lib, framework, framework-tests-lib, tests-lib},
+    ouroboros-network:{api, api-tests-lib, framework, framework-tests-lib, protocols, tests-lib},
     random,
     tasty,
     tasty-quickcheck,
@@ -800,6 +799,7 @@ library protocols
     Ouroboros.Network.Protocol.ChainSync.PipelineDecision
     Ouroboros.Network.Protocol.ChainSync.Server
     Ouroboros.Network.Protocol.ChainSync.Type
+    Ouroboros.Network.Protocol.Codec.Utils
     Ouroboros.Network.Protocol.KeepAlive.Client
     Ouroboros.Network.Protocol.KeepAlive.Codec
     Ouroboros.Network.Protocol.KeepAlive.Server
@@ -869,10 +869,6 @@ library protocols
     singletons,
     text,
     typed-protocols:{typed-protocols, cborg, stateful, stateful-cborg} ^>=1.2,
-
-  -- Preserve the existing protocol-component import for downstream users.
-  reexported-modules:
-    Ouroboros.Network.Protocol.Codec.Utils
 
 library protocols-tests-lib
   import: ghc-options-tests
