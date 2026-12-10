@@ -35,7 +35,7 @@ import Control.Monad.Class.MonadTime.SI
 import Control.Tracer (Tracer, mkTracer)
 import Data.Sequence (Seq, ViewL (..), (|>))
 import Data.Sequence qualified as Seq
-import Data.Word (Word32, Word64)
+import Data.Word (Word32)
 
 import Network.Mux.Timeout (TimeoutFn)
 import Network.TypedProtocol.Codec
@@ -159,13 +159,13 @@ data ByteSpan = ByteSpan {
 -- Decoder failures and the time limit keep their usual exception types.
 data ProgressFailure
   = InvalidProgressRange !Word !Word
-  | ProgressBeyondInput !Word64 !Word64
-  | ProgressMessageLimit !Word64 !Word64
+  | ProgressBeyondInput !Word !Word
+  | ProgressMessageLimit !Word !Word
     -- ^ The bytes known to belong to the message when it was stopped, which
     -- depend on how it was split into reads, and the scope's message bound.
-  | ProgressElementLimit !Word64 !Word64
+  | ProgressElementLimit !Word !Word
   | ProgressCountLimit !Word32
-  | ProgressInputLimit !Word64 !Word64
+  | ProgressInputLimit !Word !Word32
     -- ^ A physical read longer than the input-chunk bound, and the bound.
   | InvalidProgressTrailing
   | ProgressScopeClosed
@@ -189,10 +189,10 @@ data ObserverState m = ObserverState
 -- cannot reach a later one.
 data CurrentReceive m = CurrentReceive
   { currentScope    :: !(ReceiveScope m)
-  , currentBound    :: !Word64
+  , currentBound    :: !Word
     -- ^ The tighter of the scope's message bound and the protocol's size
     -- limit.
-  , currentOversize :: Word64 -> SomeException
+  , currentOversize :: Word -> SomeException
     -- ^ The failure of a message longer than 'currentBound', given the bytes
     -- known to belong to it.
   , currentInput    :: !(StrictTVar m InputState)
@@ -201,9 +201,11 @@ data CurrentReceive m = CurrentReceive
 -- | Span prefixes are discarded as checked progress advances. At most one span
 -- per nonempty input byte is retained, plus the most recent endpoint time.
 data InputState = InputState
-  { suppliedBytes :: !Word64
-    -- ^ Total bytes supplied to this decoder.
-  , cursorOffset  :: !Word64
+  { suppliedBytes :: !Word
+    -- ^ Total bytes supplied to this decoder. At most 'currentBound' plus one
+    -- chunk, both 'Word32' values, so on a 64-bit 'Word' the sum cannot
+    -- overflow.
+  , cursorOffset  :: !Word
     -- ^ Processed prefix whose span metadata was discarded.
   , cursorTime    :: !(Maybe Time)
     -- ^ Observation at that prefix's last byte.
@@ -294,8 +296,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                times
                channel
   where
-    byteLength :: bytes -> Word64
-    byteLength = fromIntegral . dataSize sizes
+    byteLength :: bytes -> Word
+    byteLength = dataSize sizes
 
     -- Run each driver observation's part of the receive in progress, or
     -- observe a send.
@@ -338,7 +340,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     begin observerVar tok trailing = do
         spans <- retainedSpans <$> readTVarIO observerVar
         let supplied = maybe 0 byteLength trailing
-            !protocolBound = fromIntegral (sizeLimitForState sizes tok)
+            !protocolBound = sizeLimitForState sizes tok
         inputVar <- newTVarIO (InputState supplied 0 Nothing spans 0 Receiving)
         scope <- getScope tok
         atomically $ writeTVar observerVar
@@ -346,15 +348,15 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                         , currentReceive =
                             Just $! bounded protocolBound scope inputVar
                         }
-        when (   supplied > word32to64 chunkLimit
-              || sum (fmap (word32to64 . inputBytes) spans) /= supplied) $
+        when (   supplied > fromWord32 chunkLimit
+              || sum (fmap (fromWord32 . inputBytes) spans) /= supplied) $
           throwIO InvalidProgressTrailing
         receiveStarted scope
         mapM_ (receiveInput scope) spans
       where
         -- The tighter bound applies, with its own failure: the scope's
         -- 'ProgressMessageLimit' or the protocol's 'ExceededSizeLimit'.
-        bounded :: Word64
+        bounded :: Word
                 -> ReceiveScope m
                 -> StrictTVar m InputState
                 -> CurrentReceive m
@@ -372,20 +374,20 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                   (const (toException (ExceededSizeLimit tok)))
                   inputVar
           where
-            scopeBound :: Word64
+            scopeBound :: Word
             scopeBound =
-              word32to64 (progressMessageBytes (receiveLimits scope))
+              fromWord32 (progressMessageBytes (receiveLimits scope))
 
     -- A nonempty chunk the channel returned: check that it fits one physical
     -- read, protect its publication, take its time and publish it, all before
     -- the decoder sees it. 'watch' stops a reply that outgrows its bound
-    -- before the driver reads again, so the supplied bytes stay below that
+    -- before the driver reads again, so the supplied bytes stay at most that
     -- bound plus one chunk.
     input :: bytes -> CurrentReceive m -> m ()
     input chunk CurrentReceive { currentScope, currentInput } = do
       let len = byteLength chunk
-      when (len > word32to64 chunkLimit) $
-        throwIO (ProgressInputLimit len (word32to64 chunkLimit))
+      when (len > fromWord32 chunkLimit) $
+        throwIO (ProgressInputLimit len chunkLimit)
       receiveInputStarting currentScope
       observedAt <- getMonotonicTime
       let observation = InputObservation (fromIntegral len) observedAt
@@ -444,16 +446,12 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     emit :: CurrentReceive m -> ProgressEmitter m
     emit CurrentReceive { currentScope, currentBound, currentOversize
                         , currentInput }
-         byteSpan@ByteSpan { spanStart, spanEnd } = mask_ $ do
+         byteSpan@ByteSpan { spanStart = start, spanEnd = end } = mask_ $ do
         (index, observedAt) <- atomically $ do
           state <- readTVar currentInput
           receiving state
-          when (spanStart < 0 || spanEnd <= spanStart) $
-            throwSTM (InvalidProgressRange spanStart spanEnd)
-          let start = fromIntegral spanStart
-              end   = fromIntegral spanEnd
-          when (start < cursorOffset state) $
-            throwSTM (InvalidProgressRange spanStart spanEnd)
+          when (end <= start || start < cursorOffset state) $
+            throwSTM (InvalidProgressRange start end)
           when (end > currentBound) $
             throwSTM (currentOversize end)
           when (end - start > elementBound) $
@@ -466,7 +464,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
         receiveProgress currentScope (ProgressEvent index observedAt byteSpan)
       where
         limits = receiveLimits currentScope
-        elementBound = word32to64 (progressElementBytes limits)
+        elementBound = fromWord32 (progressElementBytes limits)
 
     -- Follow a reply's decoder. When it has taken all the input supplied so
     -- far and needs more, the reply is longer than that input: stop it if
@@ -516,15 +514,16 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
       Receiving -> return ()
       _         -> throwSTM ProgressScopeClosed
 
-word32to64 :: Word32 -> Word64
-word32to64 = fromIntegral
+-- | Widen a 'Word32' bound. Lossless: 'Word' has at least 32 bits.
+fromWord32 :: Word32 -> Word
+fromWord32 = fromIntegral
 
 closedState :: InputState
 closedState = InputState 0 0 Nothing Seq.empty 0 Closed
 
 -- Resolve the final byte and discard its processed metadata prefix. Retaining
 -- the endpoint permits a terminal coincident with the final element boundary.
-advance :: Word64 -> InputState -> Either ProgressFailure (Time, InputState)
+advance :: Word -> InputState -> Either ProgressFailure (Time, InputState)
 advance end state
   | end == cursorOffset state, Just at <- cursorTime state = Right (at, state)
   | end <= cursorOffset state || end > suppliedBytes state =
@@ -538,13 +537,13 @@ advance end state
                    }
            )
   where
-    walk :: Word64
+    walk :: Word
          -> Seq InputObservation
          -> Either ProgressFailure (Time, Seq InputObservation)
     walk n spans = case Seq.viewl spans of
       EmptyL -> Left InvalidProgressTrailing
       InputObservation len32 at :< rest ->
-        let len = word32to64 len32 in
+        let len = fromWord32 len32 in
         if n < len
           then Right ( at
                      , InputObservation (fromIntegral (len - n)) at Seq.<| rest

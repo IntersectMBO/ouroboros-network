@@ -165,9 +165,11 @@ Physical reads have an explicit positive chunk bound matching the caller's
 ingress capacity. Message/element/chunk bounds and element counts use `Word32`.
 The protocol limit is a native `Word`, compared with the scope's bound before
 any narrowing. As a reply that outgrows its bound fails before the next read,
-total decoder input stays below that bound plus one physical chunk, under
-2^33 bytes. Cumulative and cursor arithmetic use `Word64`; narrowing to
-`Word32` occurs after checking the corresponding bound. A read longer than the
+total decoder input is at most that bound plus one physical chunk, under
+2^33 bytes. Cumulative and cursor arithmetic use `Word`, like
+`ProtocolSizeLimits`; on a 64-bit `Word` it cannot overflow. Subtractions
+follow a check that they cannot underflow, and narrowing to `Word32` occurs
+after checking the corresponding bound. A read longer than the
 chunk bound fails before any input or progress callback. The adapter has no
 arbitrary-precision counters.
 
