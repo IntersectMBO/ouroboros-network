@@ -211,7 +211,7 @@ tests =
     , testCaseSteps "nextPeerAction requests other work despite a blocked buffered tx" unit_nextPeerAction_requestsOtherWorkDespiteBlockedBufferedTx
     , testCaseSteps "nextPeerAction submits buffered bodies across a resolved-elsewhere gap" unit_nextPeerAction_submitsBufferedAcrossResolvedGap
     , testProperty "nextPeerAction keeps non-owner txids unacked until resolved" prop_nextPeerAction_nonOwnerWaitsUntilResolved
-    , testProperty "an advertiser doubles a stuck entry's cap its claim delay after the timeout; a bumped entry is claimed without the lease's spacing" prop_nextPeerAction_stuckCap
+    , testProperty "an advertiser doubles stuck entries' caps, in one round, its claim delay after the timeout; a bumped entry is claimed without the lease's spacing" prop_nextPeerAction_stuckCap
     , testProperty "a txid request without acks comes only on an empty unacked queue; an ackable prefix is acked with the window room requested" prop_nextPeerAction_blockingOnlyWhenEmpty
     , testProperty "nextPeerAction claims a claimable tx for the best idle advertiser" prop_nextPeerAction_claimsClaimableTx
     , testProperty "nextPeerAction requests no body for a key in flight that the peer re-advertises" prop_nextPeerAction_skipsInFlightReadvertised
@@ -5880,32 +5880,38 @@ unit_nextPeerAction_requestsOtherWorkDespiteBlockedBufferedTx step = do
     _ <- pure (submittingPeer :: PeerAddr)
     pure ()
 
--- | The cap an entry starts 'prop_nextPeerAction_stuckCap' with: the
--- policy's, one bumped already, or one a doubling would overflow.
-data StuckCap = BaseCap | BumpedCap | TopCap
+-- | The cap the entries start 'prop_nextPeerAction_stuckCap' with: the
+-- policy's, one bumped already, one a doubling would overflow, or
+-- 'maxBound', which no bump raises.
+data StuckCap = BaseCap | BumpedCap | TopCap | MaxCap
   deriving (Eq, Show)
 
--- | A peer that advertises an entry leased 'inflightTimeout' ago or
--- longer, its attempts at the cap, and has nothing else to do, doubles
--- the cap once its own claim delay has passed as well, and requests the
--- body; before that it parks until then at the latest.  With another
--- body to request it requests that one and leaves the cap.  Below the
--- cap it requests the body of a bumped entry from its claim delay after
--- the leaseholder's claim, and of any other from its claim delay after
--- the lease's end, parking until then.  A peer with an attempt of its
--- own on the entry neither bumps nor requests, and parks for the lease
--- alone.  A slow peer at its gate does all of the same, parked on the
--- claimable counter for the gate at the longest.  The shared generation
--- moves exactly when the cap does.  The claim's age is on and a
--- millisecond either side of each of those times.
+-- | A peer that advertises one to three alike entries leased
+-- 'inflightTimeout' ago or longer, their attempts at the cap, and has
+-- nothing else to do, doubles their caps once its own claim delay has
+-- passed as well, and requests the bodies; before that it parks until
+-- then at the latest.  With another body to request it requests that
+-- one and leaves the caps.  A cap at 'maxBound' never doubles: at it the
+-- peer parks for the lease alone.  Below the cap it requests the bodies
+-- of bumped entries from its claim delay after the leaseholder's claim,
+-- and of any others from its claim delay after the lease's end, parking
+-- until then.  A peer with attempts of its own on the entries neither
+-- bumps nor requests, and parks for the lease alone.  A slow peer at its
+-- gate does all of the same, parked on the claimable counter for the
+-- gate at the longest.  The shared generation moves exactly when the
+-- caps do, and by one however many double: the peer bumps them in a
+-- single round, after which it finds no bump due; a time limit fails a
+-- choice that never ends.  The claim's age is on and a millisecond
+-- either side of each of those times.
 prop_nextPeerAction_stuckCap
   :: ArbTxDecisionPolicy
   -> ArbTxSubmissionConfig
   -> Property
 prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
                              (ArbTxSubmissionConfig config) =
-  forAll (elements [BaseCap, BaseCap, BumpedCap, BumpedCap, TopCap]) $
+  forAll (elements [BaseCap, BaseCap, BumpedCap, BumpedCap, TopCap, MaxCap]) $
     \capKind ->
+  forAll (elements [1 .. 3 :: Int]) $ \copies ->
   forAll arbitrary $ \full ->
   forAll (frequency [(3, pure Nothing), (1, Just <$> elements [0.05, 0.5, 5])])
     $ \gate ->
@@ -5936,42 +5942,48 @@ prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
       BaseCap   -> base
       BumpedCap -> base * 2
       TopCap    -> maxBound `div` 2 + 1
+      MaxCap    -> maxBound
     cap' = case capKind of
       TopCap -> maxBound
+      MaxCap -> maxBound
       _      -> cap * 2
     attempts = if full then cap else cap - 1
     bumped   = cap > base
+    -- a cap no bump raises
+    saturated = cap == maxBound
     peer  = 1 :: PeerAddr
-    key   = TxKey 0
-    k     = unTxKey key
+    -- the entries, stuck alike
+    stuckKeys = map TxKey [0 .. copies - 1]
     -- a claimable entry the peer advertises too, when busy
-    key2  = TxKey 1
+    key2  = TxKey copies
     k2    = unTxKey key2
     sharedState :: SharedTxState PeerAddr TxId
     sharedState = emptySharedTxState
       { sharedTxTable = IntMap.fromList $
-          (k, TxEntry
-            { txLease = TxLeased (peer + 1) (addTime (spacing - age) now)
-            , txAttempt = attempts
-            , txDoom = Undoomed
-            , txInSubmission = False
-            , currentMaxInflightMultiplicity = cap
-            })
-          : [ (k2, TxEntry
-                { txLease = TxClaimable (addTime (-100) now)
-                , txAttempt = 0
-                , txDoom = Undoomed
-                , txInSubmission = False
-                , currentMaxInflightMultiplicity = base
-                })
-            | busy ]
-      , sharedTxIdToKey = Map.fromList $
-          (getRawTxId (1 :: TxId), key)
-          : [ (getRawTxId (2 :: TxId), key2) | busy ]
-      , sharedKeyToTxId = IntMap.fromList $ (k, 1) : [ (k2, 2) | busy ]
-      , sharedNextTxKey = 2
+          [ (unTxKey x, TxEntry
+              { txLease = TxLeased (peer + 1) (addTime (spacing - age) now)
+              , txAttempt = attempts
+              , txDoom = Undoomed
+              , txInSubmission = False
+              , currentMaxInflightMultiplicity = cap
+              })
+          | x <- stuckKeys ]
+          ++ [ (k2, TxEntry
+                 { txLease = TxClaimable (addTime (-100) now)
+                 , txAttempt = 0
+                 , txDoom = Undoomed
+                 , txInSubmission = False
+                 , currentMaxInflightMultiplicity = base
+                 })
+             | busy ]
+      -- a key's txid is one past it
+      , sharedTxIdToKey =
+          Map.fromList [ (getRawTxId (unTxKey x + 1), x) | x <- keys0 ]
+      , sharedKeyToTxId =
+          IntMap.fromList [ (unTxKey x, unTxKey x + 1) | x <- keys0 ]
+      , sharedNextTxKey = copies + 1
       }
-    keys0 = key : [ key2 | busy ]
+    keys0 = stuckKeys ++ [ key2 | busy ]
     peerState0 = emptyPeerTxLocalState
       { peerUnacknowledgedTxIds = StrictSeq.fromList keys0
       , peerAvailableTxIds = IntMap.fromList [ (unTxKey x, 100) | x <- keys0 ]
@@ -5982,14 +5994,20 @@ prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
       }
     peerInFlight0 = emptyPeerTxInFlight
       { pifAdvertised = IntSet.fromList (map unTxKey keys0)
-      -- one of the entry's attempts is the peer's own
-      , pifAttempting = if attempting then IntSet.singleton k else IntSet.empty
+      -- one of each entry's attempts is the peer's own
+      , pifAttempting = if attempting
+                          then IntSet.fromList (map unTxKey stuckKeys)
+                          else IntSet.empty
       }
     (action, _, _, sharedState') =
       nextPeerAction now policy config peer peerState0 peerInFlight0 sharedState
-    capAfter = currentMaxInflightMultiplicity
-                 <$> IntMap.lookup k (sharedTxTable sharedState')
-    bumpsNow = full && not attempting && not busy && age >= period + delay
+    -- the entries' caps after are all the one given
+    capsAre c = [ currentMaxInflightMultiplicity
+                    <$> IntMap.lookup (unTxKey x) (sharedTxTable sharedState')
+                | x <- stuckKeys ]
+                === (Just c <$ stuckKeys)
+    bumpsNow = full && not saturated && not attempting && not busy
+               && age >= period + delay
     -- from when the peer may claim an attempt below the cap
     claimAge | bumped    = delay
              | otherwise = spacing + delay
@@ -6008,9 +6026,16 @@ prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
       Just g  -> Just (maybe g (min g) wakeOwn)
     counter   = maybe WakeCounter (const ClaimableCounter) gate
   in
+    -- ten seconds for a choice of microseconds: one that never ends
+    -- fails rather than hangs
+    within 10000000 $
     checkCoverage $
     cover 3 bumpsNow "the cap doubled" $
     cover 0.5 (bumpsNow && capKind == TopCap) "the cap saturated" $
+    cover 1 (bumpsNow && copies > 1) "several caps doubled in one round" $
+    cover 0.5 (saturated && full && not attempting && not busy
+                 && age >= period + delay)
+            "a cap at maxBound past the bump time" $
     cover 10 (full && not bumpsNow) "parked at the cap" $
     cover 3 (not full && bumped && age >= delay && age < spacing + delay)
             "claimed inside the lease's spacing" $
@@ -6032,18 +6057,18 @@ prop_nextPeerAction_stuckCap (ArbTxDecisionPolicy policy0)
                       ++ ", delay " ++ show delay ++ ", cap " ++ show cap
                       ++ ", attempts " ++ show attempts
                       ++ ", gate " ++ show gate) $
-    counterexample "a bump, and nothing else here, wakes the parked peers"
-      (bumpsNow === (generations > 0)) .&&.
+    counterexample "a bump round, and nothing else here, wakes the parked peers, once"
+      (generations === if bumpsNow then 1 else 0) .&&.
     case action of
       PeerRequestTxs keys ->
-        keys === [ key | requests ] ++ [ key2 | busy ]
-          .&&. capAfter === Just (if bumpsNow then cap' else cap)
+        keys === [ x | requests, x <- stuckKeys ] ++ [ key2 | busy ]
+          .&&. capsAre (if bumpsNow then cap' else cap)
       _ | busy -> counterexample "the claimable body goes unrequested" False
-      -- nothing of the entry's is the peer's to wait for but the lease
-      PeerDoNothing md c | attempting ->
-        md === parkedOwn .&&. c === counter .&&. capAfter === Just cap
+      -- nothing of the entries' is the peer's to wait for but the lease
+      PeerDoNothing md c | attempting || (full && saturated) ->
+        md === parkedOwn .&&. c === counter .&&. capsAre cap
       PeerDoNothing (Just d) c ->
-        not requests .&&. c === counter .&&. capAfter === Just cap .&&.
+        not requests .&&. c === counter .&&. capsAre cap .&&.
           if full then property (d > 0 && d <= parked bumpWake)
                   else d === parked leaseWake
       _ -> property False
