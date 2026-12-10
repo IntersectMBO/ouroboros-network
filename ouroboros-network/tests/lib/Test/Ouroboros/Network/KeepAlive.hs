@@ -49,6 +49,7 @@ tests = testGroup "KeepAlive"
     , testCase "latest raw RTT remains independent of GSV smoothing" unit_latestRaw
     , testCase "reader reacquisition preserves the live registration's sample" unit_reacquire
     , testCase "reconnect cannot revive an old reader or producer" unit_reconnect
+    , testCase "a retired response is ignored while the peer is unregistered" unit_retiredResponse
     , testCase "cancellation retires readers and clears the registry" unit_cancellation
     , testCase "an outstanding probe does not publish a successful RTT" unit_pendingProbe
     , testCase "legacy client retains GSV behavior without raw publication" unit_legacy
@@ -56,17 +57,22 @@ tests = testGroup "KeepAlive"
 
 -- These direct client-continuation checks model successful exchanges. The
 -- convergence property below also exercises the cookie-checked wire driver.
-completeProbe :: DiffTime -> KeepAliveClient (IOSim s) () -> IOSim s ()
-completeProbe elapsed (KeepAliveClient start) = do
+startProbe :: KeepAliveClient (IOSim s) () -> IOSim s (IOSim s ())
+startProbe (KeepAliveClient start) = do
     request <- start
     case request of
-      SendMsgKeepAlive _ response -> do
-        threadDelay elapsed
+      SendMsgKeepAlive _ response -> pure $ do
         next <- response
         case next of
           SendMsgDone done -> done
-          _ -> error "completeProbe: expected termination after one success"
-      _ -> error "completeProbe: expected a probe"
+          _ -> error "startProbe: expected termination after one success"
+      _ -> error "startProbe: expected a probe"
+
+completeProbe :: DiffTime -> KeepAliveClient (IOSim s) () -> IOSim s ()
+completeProbe elapsed client = do
+    respond <- startProbe client
+    threadDelay elapsed
+    respond
 
 rawClient :: Tracer (IOSim s) (TraceKeepAliveClient String)
           -> KeepAliveClientContext String (IOSim s)
@@ -154,20 +160,38 @@ unit_reconnect :: Assertion
 unit_reconnect =
     runSimOrThrow (do
       registry <- newKeepAliveRegistry
-      (oldReader, oldProducer) <- bracketKeepAliveClientWithRtt registry "peer" $ \context -> do
+      (oldReader, oldResponse) <- bracketKeepAliveClientWithRtt registry "peer" $ \context -> do
         reader <- registeredReader registry
         completeProbe 0.1 (rawClient nullTracer context)
-        pure (reader, context)
+        respond <- startProbe (rawClient nullTracer context)
+        pure (reader, respond)
       retired <- atomically (readKeepAliveRtt oldReader)
+      threadDelay 1
       bracketKeepAliveClientWithRtt registry "peer" $ \context -> do
         reader <- registeredReader registry
         initial <- atomically (readKeepAliveRtt reader)
-        atomically (publishKeepAliveRtt oldProducer (KeepAliveRtt 99 (Time 99)))
         completeProbe 0.2 (rawClient nullTracer context)
+        oldResponse
         old <- atomically (readKeepAliveRtt oldReader)
         current <- atomically (readKeepAliveRtt reader)
-        pure (retired, initial, old, current))
-    @?= (Nothing, Nothing, Nothing, Just (KeepAliveRtt 0.2 (Time 0.3)))
+        estimates <- readTVarIO (keepAliveGsvContext context)
+        let gsv = estimates Map.! "peer"
+        pure (retired, initial, old, current, sampleTime gsv, gsvRtt gsv))
+    @?= (Nothing, Nothing, Nothing, Just (KeepAliveRtt 0.2 (Time 1.3)), Time 1.1, 0.2)
+
+unit_retiredResponse :: Assertion
+unit_retiredResponse =
+    runSimOrThrow (do
+      registry <- newKeepAliveRegistry
+      traced <- newTVarIO False
+      let tracer = mkTracer $ \_ -> atomically (writeTVar traced True)
+      respond <- bracketKeepAliveClientWithRtt registry "peer" $ \context ->
+        startProbe (rawClient tracer context)
+      respond
+      estimates <- readTVarIO (dqRegistry registry)
+      emitted <- readTVarIO traced
+      pure (Map.null estimates, emitted))
+    @?= (True, False)
 
 unit_cancellation :: Assertion
 unit_cancellation =

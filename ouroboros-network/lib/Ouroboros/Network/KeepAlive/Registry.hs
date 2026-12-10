@@ -13,7 +13,7 @@ module Ouroboros.Network.KeepAlive.Registry
   , readKeepAliveRtt
   , KeepAliveClientContext
   , keepAliveGsvContext
-  , publishKeepAliveRtt
+  , tryPublishKeepAliveRtt
   , readPeerGSVs
   ) where
 
@@ -85,17 +85,19 @@ readKeepAliveRtt (KeepAliveRttReader stateVar) = do
     RttActive sample -> sample
     RttRetired       -> Nothing
 
--- | Publish one successful observation, in the same STM transaction as its GSV
--- update. A retired producer cannot revive an old reader or affect a new one.
-publishKeepAliveRtt :: MonadSTM m
-                    => KeepAliveClientContext peer m
-                    -> KeepAliveRtt
-                    -> STM m ()
-publishKeepAliveRtt KeepAliveClientContext { keepAliveRttState } sample = do
+-- | Tell the client whether this registration accepted the sample so it can
+-- update the peer's GSV in the same transaction.
+tryPublishKeepAliveRtt :: MonadSTM m
+                       => KeepAliveClientContext peer m
+                       -> KeepAliveRtt
+                       -> STM m Bool
+tryPublishKeepAliveRtt KeepAliveClientContext { keepAliveRttState } sample = do
   state <- readTVar keepAliveRttState
   case state of
-    RttActive _ -> writeTVar keepAliveRttState (RttActive (Just sample))
-    RttRetired  -> pure ()
+    RttActive _ -> do
+      writeTVar keepAliveRttState (RttActive (Just sample))
+      pure True
+    RttRetired -> pure False
 
 -- | A registry which keeps `PeerGSV` information based on `keep-alive`
 -- measurements and independent connection-scoped raw RTT readers.
