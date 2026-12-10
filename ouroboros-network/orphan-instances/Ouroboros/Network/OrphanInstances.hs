@@ -19,6 +19,8 @@ module Ouroboros.Network.OrphanInstances
   , localRootPeersGroupsToJSON
   , peerSelectionTargetsToObject
   , demotionScoresToJSON
+  , sharedTxStateCounterPairs
+  , sharedTxStateTablePairs
   , JSONField (..)
   ) where
 
@@ -1860,35 +1862,37 @@ instance ( ToJSON txid
       , "numTxsToRequest" .= reqs
       ]
 
-traceSharedTxStateToJSON
+-- | The shared state's counters and counts as JSON pairs: what every
+-- rendering of a 'TraceSharedTxState' carries.
+sharedTxStateCounterPairs :: SharedTxState addr txid -> [Pair]
+sharedTxStateCounterPairs st@SharedTxState { sharedGeneration, sharedRevision } =
+    [ "sharedGeneration" .= sharedGeneration
+    , "sharedRevision" .= sharedRevision
+    ]
+    ++
+    [ Key.fromString name .= n
+    | (name, n) <- sharedTxStateCountFields (sharedTxStateCounts st)
+    ]
+
+-- | The shared state's tables as JSON pairs, for a rendering in full.
+sharedTxStateTablePairs
   :: (Show addr, Show txid, HasRawTxId txid)
   => SharedTxState addr txid
-  -> Value
-traceSharedTxStateToJSON st@SharedTxState {
-                           sharedTxTable,
-                           sharedRetainedTxs,
-                           sharedTxIdToKey,
-                           sharedKeyToTxId,
-                           sharedGeneration,
-                           sharedRevision
-                         } =
-    object $
-      [ "sharedGeneration" .= sharedGeneration
-      , "sharedRevision" .= sharedRevision
-      ]
-      ++
-      [ Key.fromString name .= n
-      | (name, n) <- sharedTxStateCountFields (sharedTxStateCounts st)
-      ]
-      ++
-      [ "sharedTxTable" .= [ (renderTxId txKey, show txEntry)
-                           | (txKey, txEntry) <- IntMap.toList sharedTxTable
-                           ]
-      , "sharedRetainedTxs" .= [ (renderTxId txKey, retainTimeSeconds retainUntil)
-                               | (txKey, retainUntil) <- retainedToList sharedRetainedTxs
-                               ]
-      , "internedTxIds" .= fmap show (Map.keys sharedTxIdToKey)
-      ]
+  -> [Pair]
+sharedTxStateTablePairs SharedTxState {
+                          sharedTxTable,
+                          sharedRetainedTxs,
+                          sharedTxIdToKey,
+                          sharedKeyToTxId
+                        } =
+    [ "sharedTxTable" .= [ (renderTxId txKey, show txEntry)
+                         | (txKey, txEntry) <- IntMap.toList sharedTxTable
+                         ]
+    , "sharedRetainedTxs" .= [ (renderTxId txKey, retainTimeSeconds retainUntil)
+                             | (txKey, retainUntil) <- retainedToList sharedRetainedTxs
+                             ]
+    , "internedTxIds" .= fmap show (Map.keys sharedTxIdToKey)
+    ]
   where
     renderTxId txKey =
       maybe "<missing-txid>" show (IntMap.lookup txKey sharedKeyToTxId)
@@ -1903,7 +1907,8 @@ instance ( Show addr
        => ToJSON (TraceTxLogic addr txid tx) where
   toJSON (TraceSharedTxState st) =
     object [ "kind" .= String "SharedTxState"
-           , "sharedTxState" .= traceSharedTxStateToJSON st
+           , "sharedTxState" .= object (sharedTxStateCounterPairs st
+                                        ++ sharedTxStateTablePairs st)
            ]
 
 

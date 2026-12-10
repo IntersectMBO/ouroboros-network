@@ -2007,7 +2007,7 @@ prop_check_inflight_ratio bi ds@(DiffusionScript simArgs _ _) =
         $ Signal.selectEvents
            (\case
                DiffusionTxLogic (TraceSharedTxState d) -> Just (inflightAttemptCounts d)
-               _                                       -> Nothing
+               _                                     -> Nothing
            )
           events
 

@@ -3375,6 +3375,8 @@ prop_countFields_everyField ss@SweepState { ssActive } dooms =
                    , ("submittingTxCount", count txInSubmission)
                    , ("doomedTxCount",     count ((== Doomed) . txDoom))
                    ])
+     .&&. counterexample "the docs against the traced names"
+            (map fst sharedTxStateCountDocs === map fst (sharedTxStateCountFields counts))
   where
     isSpared e = case txDoom e of Spared {} -> True; _ -> False
     isLeased e = case txLease e of TxLeased {} -> True; TxClaimable {} -> False
