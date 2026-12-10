@@ -23,7 +23,7 @@ import Control.Tracer (Tracer, mkTracer, nullTracer)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 
 import Codec.CBOR.Decoding qualified as CBOR
 import Codec.CBOR.Encoding qualified as CBOR
@@ -768,7 +768,7 @@ scopeFailure = do
     pure $ conjoin [ fmap (const ()) result === Left failure, reads' === 0 ]
 
 invalidRanges :: IO Property
-invalidRanges = conjoin <$> sequence
+invalidRanges = fmap conjoin . sequence $
     [ checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) -> WithByteSpan (value, 3, 99)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
     , checkReceiveFailure (rewritingCodec (\spanValue@(WithByteSpan (value, _, _)) ->
@@ -777,10 +777,19 @@ invalidRanges = conjoin <$> sequence
     , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
           WithByteSpan (value, -1, 1)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange (-1) 1) []
-    , checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
-          WithByteSpan (value, 3, 4294967297)))
-        (ProgressLimits maxBound maxBound maxBound) maxBound 4096
-        (failsWith $ ProgressMessageLimit 4294967297 4294967295) [] ]
+    , checkOversizedEndpoint maxWord32 exceedsSizeLimit
+    ] ++
+    [ checkOversizedEndpoint maxBound
+        (failsWith $ ProgressMessageLimit (fromIntegral end) (fromIntegral maxWord32))
+    | maxBound > maxWord32 ]
+  where
+    end :: Int64
+    end = fromIntegral maxWord32 + 2
+
+    checkOversizedEndpoint protocolLimit expected =
+      checkReceiveFailure (rewritingCodec (\(WithByteSpan (value, _, _)) ->
+          WithByteSpan (value, 3, end)))
+        (ProgressLimits maxBound maxBound maxBound) protocolLimit 4096 expected []
 
 callbackFailures :: IO Property
 callbackFailures = conjoin <$> forM ["start", "input-start", "input", "progress", "terminal"] (\phase -> do
@@ -958,13 +967,18 @@ byteSpanAnnotations =
         Utils.WithBytes original decoded = Utils.runWithByteSpan bytes annotated
     in conjoin [original === BL.pack [0x18, 0x01], decoded === bytes]
 
--- A scope bound near the Word32 maximum, with protocol limits at the native
--- Word maximum and just past the Word32 range. Narrowing a protocol limit to
--- Word32 before comparing it with the scope's bound would wrap the second one
--- to 5 and reject this tiny reply.
+-- The largest scope bound expressed as a native protocol limit.
+maxWord32 :: Word
+maxWord32 = fromIntegral (maxBound :: Word32)
+
+-- Always check the native Word maximum. On wider platforms, also check a
+-- protocol limit just above the Word32 range. Narrowing it to Word32 would
+-- wrap it to 5 and reject this seven-byte reply.
 fixedWidthBounds :: IO Property
-fixedWidthBounds = conjoin <$> mapM receiveWithin [maxBound, 2 ^ (32 :: Int) + 5]
+fixedWidthBounds = conjoin <$> mapM receiveWithin protocolLimits
   where
+    protocolLimits = maxBound : [2 ^ (32 :: Int) + 5 | maxBound > maxWord32]
+
     receiveWithin :: Word -> IO Property
     receiveWithin protocolLimit = do
       values <- newTVarIO []
