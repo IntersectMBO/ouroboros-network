@@ -15,7 +15,7 @@
 -- boundaries; consumers supply one immutable receive scope per reply.
 -- Rationale (repository-root path): @docs/progress-driver.md@.
 module Ouroboros.Network.Driver.Progress
-  ( WithByteSpan (..)
+  ( ByteSpan (..)
   , ProgressLimits (..)
   , InputObservation (..)
   , ProgressEvent (..)
@@ -33,7 +33,6 @@ import Control.Monad (forM_, when)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Tracer (Tracer, mkTracer)
-import Data.Int (Int64)
 import Data.Sequence (Seq, ViewL (..), (|>))
 import Data.Sequence qualified as Seq
 import Data.Word (Word32, Word64)
@@ -45,7 +44,6 @@ import Network.TypedProtocol.Driver (Driver)
 
 import Ouroboros.Network.Channel
 import Ouroboros.Network.Driver.Limits
-import Ouroboros.Network.Protocol.Codec.Utils (WithByteSpan (..))
 import Ouroboros.Network.Util.ShowProxy
 
 -- | Receive-context bounds checked before element callbacks. Message bounds
@@ -71,12 +69,12 @@ data InputObservation = InputObservation
   } deriving (Eq, Show)
 
 -- | One complete element whose limits and input boundary have been checked.
-data ProgressEvent element = ProgressEvent
+data ProgressEvent = ProgressEvent
   { progressIndex      :: !Word32
     -- ^ Zero-based position in this response.
   , progressObservedAt :: !Time
     -- ^ Read observation of its final byte.
-  , progressElement    :: !(WithByteSpan element)
+  , progressByteSpan   :: !ByteSpan
     -- ^ Candidate and original encoded-byte span relative to the message
     -- start.
   } deriving (Eq, Show)
@@ -95,7 +93,7 @@ data MessageReceipt = MessageReceipt
 -- wait for storage. Accepted elements remain consumer-owned after any later
 -- failure.
 -- Rationale: @docs/progress-driver.md#receive-lifetime@.
-data ReceiveScope m element = ReceiveScope
+data ReceiveScope m = ReceiveScope
   { receiveLimits        :: !ProgressLimits
     -- ^ Request-specific encoded-byte and element bounds.
   , receiveStarted       :: m ()
@@ -110,7 +108,7 @@ data ReceiveScope m element = ReceiveScope
   , receiveAwaitInput    :: m ()
     -- ^ Decoding exhausted available input. Settle local validation gates
     -- before waiting.
-  , receiveProgress      :: ProgressEvent element -> m ()
+  , receiveProgress      :: ProgressEvent -> m ()
     -- ^ Validate and hand off one complete candidate without waiting for
     -- durability.
   , receiveComplete      :: MessageReceipt -> Bool -> m ()
@@ -124,13 +122,13 @@ data ReceiveScope m element = ReceiveScope
 
 -- | Codec-supplied complete-element event. Offsets must reflect actual
 -- parsing, increase monotonically and refer only to already supplied input.
-type ProgressEmitter m element = WithByteSpan element -> m ()
+type ProgressEmitter m = ByteSpan -> m ()
 
 -- | One codec for both directions. Sending only encodes. Decoding receives the
 -- scope-bound emitter of the message it decodes, next to its state token, so
 -- every decoder continuation reports into that message's scope.
 -- Rationale: @docs/progress-driver.md#adapter-and-codec@.
-data ProgressCodec ps failure m bytes element = ProgressCodec
+data ProgressCodec ps failure m bytes = ProgressCodec
   { progressEncode :: forall (st :: ps) (st' :: ps).
                       StateTokenI st
                    => ActiveState st
@@ -139,12 +137,18 @@ data ProgressCodec ps failure m bytes element = ProgressCodec
     -- ^ An ordinary encoder; it never reports progress.
   , progressDecode :: forall (st :: ps).
                       ActiveState st
-                   => ProgressEmitter m element
+                   => ProgressEmitter m
                    -> StateToken st
                    -> m (DecodeStep bytes failure m (SomeMessage st))
     -- ^ Decode one message incrementally, reporting each complete element to
     -- the given emitter as soon as it is parsed.
   }
+
+data ByteSpan = ByteSpan {
+    spanStart :: {-# UNPACK #-} !Word,
+    spanEnd   :: {-# UNPACK #-} !Word
+  }
+  deriving (Show, Eq)
 
 -- | Invalid codec boundaries or exceeded opt-in resource bounds.
 --
@@ -154,7 +158,7 @@ data ProgressCodec ps failure m bytes element = ProgressCodec
 -- two depends only on the bounds, not on how the reply was split into reads.
 -- Decoder failures and the time limit keep their usual exception types.
 data ProgressFailure
-  = InvalidProgressRange !Int64 !Int64
+  = InvalidProgressRange !Word !Word
   | ProgressBeyondInput !Word64 !Word64
   | ProgressMessageLimit !Word64 !Word64
     -- ^ The bytes known to belong to the message when it was stopped, which
@@ -172,19 +176,19 @@ instance Exception ProgressFailure
 
 -- | The observer's state: the observations of the input the last decoded
 -- reply left over, and the receive in progress.
-data ObserverState m element = ObserverState
+data ObserverState m = ObserverState
   { retainedSpans  :: !(Seq InputObservation)
     -- ^ Observations covering the driver's trailing bytes, which the next
     -- receive takes over.
-  , currentReceive :: !(Maybe (CurrentReceive m element))
+  , currentReceive :: !(Maybe (CurrentReceive m))
     -- ^ Set from the scope's acquisition to the end of its receive.
   }
 
 -- | One receive: its scope, the bound on its message and its input ledger.
 -- Each receive has its own ledger, so an emitter retained past its reply
 -- cannot reach a later one.
-data CurrentReceive m element = CurrentReceive
-  { currentScope    :: !(ReceiveScope m element)
+data CurrentReceive m = CurrentReceive
+  { currentScope    :: !(ReceiveScope m)
   , currentBound    :: !Word64
     -- ^ The tighter of the scope's message bound and the protocol's size
     -- limit.
@@ -235,7 +239,7 @@ data InputPhase = Receiving | Decoded !MessageReceipt | Closed
 -- Rationale: @docs/progress-driver.md#adapter-and-codec@ and
 -- @docs/progress-driver.md#receive-lifetime@.
 progressDriverWithLimits
-  :: forall ps (pr :: PeerRole) failure element bytes m.
+  :: forall ps (pr :: PeerRole) failure bytes m.
      ( MonadEvaluate m
      , MonadMask m
      , MonadMonotonicTime m
@@ -248,7 +252,7 @@ progressDriverWithLimits
      )
   => Tracer m (TraceSendRecv ps)
   -> TimeoutFn m
-  -> ProgressCodec ps failure m bytes element
+  -> ProgressCodec ps failure m bytes
   -> (bytes -> Bool)
   -- ^ Test whether a chunk contains zero encoded bytes, e.g.
   -- @Data.ByteString.Lazy.null@ for lazy bytestrings. It must agree with the
@@ -263,7 +267,7 @@ progressDriverWithLimits
   -> ProtocolTimeLimits ps
   -> Word32
   -- ^ Maximum bytes in one physical input chunk, matching the ingress budget.
-  -> (forall (st :: ps). StateToken st -> m (ReceiveScope m element))
+  -> (forall (st :: ps). StateToken st -> m (ReceiveScope m))
   -- ^ Acquire the scope for the message this receiver is about to decode.
   -- A pipelined client installs its next FIFO request's scope before
   -- @ReceiverAwait@. Capture it once: callbacks must retain that request's
@@ -295,7 +299,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- Run each driver observation's part of the receive in progress, or
     -- observe a send.
-    observer :: StrictTVar m (ObserverState m element)
+    observer :: StrictTVar m (ObserverState m)
              -> Tracer m (DriverObservation ps bytes)
     observer observerVar = mkTracer $ \observation -> case observation of
       RecvStarting tok trailing ->
@@ -313,8 +317,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- Run an observation's part in the receive in progress. The driver
     -- reports these only between 'RecvStarting' and the end of the receive.
-    withReceive :: StrictTVar m (ObserverState m element)
-                -> (CurrentReceive m element -> m a)
+    withReceive :: StrictTVar m (ObserverState m)
+                -> (CurrentReceive m -> m a)
                 -> m a
     withReceive observerVar k = do
       state <- readTVarIO observerVar
@@ -327,7 +331,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- registration, which hands its cleanup to 'abort'.
     begin :: forall (st :: ps).
              ActiveState st
-          => StrictTVar m (ObserverState m element)
+          => StrictTVar m (ObserverState m)
           -> StateToken st
           -> Maybe bytes
           -> m ()
@@ -351,9 +355,9 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
         -- The tighter bound applies, with its own failure: the scope's
         -- 'ProgressMessageLimit' or the protocol's 'ExceededSizeLimit'.
         bounded :: Word64
-                -> ReceiveScope m element
+                -> ReceiveScope m
                 -> StrictTVar m InputState
-                -> CurrentReceive m element
+                -> CurrentReceive m
         bounded protocolBound scope inputVar
             | scopeBound < protocolBound =
                 CurrentReceive
@@ -377,7 +381,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- the decoder sees it. 'watch' stops a reply that outgrows its bound
     -- before the driver reads again, so the supplied bytes stay below that
     -- bound plus one chunk.
-    input :: bytes -> CurrentReceive m element -> m ()
+    input :: bytes -> CurrentReceive m -> m ()
     input chunk CurrentReceive { currentScope, currentInput } = do
       let len = byteLength chunk
       when (len > word32to64 chunkLimit) $
@@ -393,9 +397,9 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- The driver accepted the decoded reply: report its receipt, then close
     -- its receive and retain the observations of the input it left over.
-    complete :: StrictTVar m (ObserverState m element)
+    complete :: StrictTVar m (ObserverState m)
              -> Maybe bytes
-             -> CurrentReceive m element
+             -> CurrentReceive m
              -> m ()
     complete observerVar trailing
              CurrentReceive { currentScope, currentInput } = do
@@ -414,7 +418,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- Close the receive in progress and run its abort callback, once.
     -- Without a receive in progress, the scope's acquisition failed: its
     -- provider undid it, and its failure surfaces unchanged.
-    abort :: StrictTVar m (ObserverState m element) -> SomeException -> m ()
+    abort :: StrictTVar m (ObserverState m) -> SomeException -> m ()
     abort observerVar err = do
       receive <- atomically $ do
         state <- readTVar observerVar
@@ -427,7 +431,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- The codec the driver decodes with: each decoder reports to the emitter
     -- of the receive in progress, and 'watch' follows it to its reply's end.
-    scopedCodec :: StrictTVar m (ObserverState m element)
+    scopedCodec :: StrictTVar m (ObserverState m)
                 -> Codec ps failure m bytes
     scopedCodec observerVar = Codec
       { encode = progressEncode codec
@@ -437,19 +441,19 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- The emitter bound to a receive: check an element against the limits
     -- and the supplied input before handing it to the scope.
-    emit :: CurrentReceive m element -> ProgressEmitter m element
+    emit :: CurrentReceive m -> ProgressEmitter m
     emit CurrentReceive { currentScope, currentBound, currentOversize
                         , currentInput }
-         element@(WithByteSpan (_, rawStart, rawEnd)) = mask_ $ do
+         byteSpan@ByteSpan { spanStart, spanEnd } = mask_ $ do
         (index, observedAt) <- atomically $ do
           state <- readTVar currentInput
           receiving state
-          when (rawStart < 0 || rawEnd <= rawStart) $
-            throwSTM (InvalidProgressRange rawStart rawEnd)
-          let start = fromIntegral rawStart
-              end   = fromIntegral rawEnd
+          when (spanStart < 0 || spanEnd <= spanStart) $
+            throwSTM (InvalidProgressRange spanStart spanEnd)
+          let start = fromIntegral spanStart
+              end   = fromIntegral spanEnd
           when (start < cursorOffset state) $
-            throwSTM (InvalidProgressRange rawStart rawEnd)
+            throwSTM (InvalidProgressRange spanStart spanEnd)
           when (end > currentBound) $
             throwSTM (currentOversize end)
           when (end - start > elementBound) $
@@ -459,7 +463,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
           (at, next) <- either throwSTM pure (advance end state)
           writeTVar currentInput next { elementCount = elementCount state + 1 }
           pure (elementCount state, at)
-        receiveProgress currentScope (ProgressEvent index observedAt element)
+        receiveProgress currentScope (ProgressEvent index observedAt byteSpan)
       where
         limits = receiveLimits currentScope
         elementBound = word32to64 (progressElementBytes limits)
@@ -468,7 +472,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- far and needs more, the reply is longer than that input: stop it if
     -- that already exceeds its bound, before the driver checks the protocol
     -- limit or reads again. When it is done, record where the reply ends.
-    watch :: CurrentReceive m element
+    watch :: CurrentReceive m
           -> DecodeStep bytes failure m a
           -> m (DecodeStep bytes failure m a)
     watch receive step = case step of
@@ -482,7 +486,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                         >> pure step
       DecodeFail _      -> pure step
 
-    outgrown :: CurrentReceive m element -> m ()
+    outgrown :: CurrentReceive m -> m ()
     outgrown CurrentReceive { currentBound, currentOversize, currentInput } = do
       supplied <- suppliedBytes <$> readTVarIO currentInput
       when (supplied > currentBound) $
@@ -491,7 +495,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- Check where the reply ends, before the driver checks the protocol
     -- limit, and record its receipt. The trailing input's observations stay
     -- in the ledger.
-    decoded :: CurrentReceive m element -> Maybe bytes -> m ()
+    decoded :: CurrentReceive m -> Maybe bytes -> m ()
     decoded CurrentReceive { currentBound, currentOversize, currentInput }
             rest = atomically $ do
       state <- readTVar currentInput

@@ -31,11 +31,10 @@ directly with `driverWithLimitsAndObservations` can pass `const False` for
 emptiness and `const 0` for `dataSize`: there an empty chunk only reaches the
 decoder.
 
-The emitter accepts the existing `Codec.Utils.WithByteSpan element` wrapper.
-That utility now belongs to the common `api` component and is re-exported by
-`protocols`, preserving its module name and existing downstream imports. Its
-signed CBOR offsets are checked before conversion to unsigned byte counters.
-Fresh staged decoders must rebase their local spans to the message origin.
+The emitter takes a `ByteSpan`: an element's start and end offsets, in bytes,
+from the start of the message. A codec built on `Codec.Utils.decodeWithByteSpan`
+converts cborg's signed offsets itself. Fresh staged decoders must rebase their
+local spans to the message origin.
 
 A pipelined receiver installs its immutable request context in `ReceiverEffect`
 before `ReceiverAwait`. The factory acquires that context once for each receive
