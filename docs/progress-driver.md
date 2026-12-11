@@ -32,17 +32,22 @@ emptiness and `const 0` for `dataSize`: there an empty chunk only reaches the
 decoder.
 
 The emitter takes a `ByteSpan`: an element's start and end offsets, in bytes,
-from the start of the message. A codec built on `Codec.Utils.decodeWithByteSpan`
-converts cborg's signed offsets itself. Fresh staged decoders must rebase their
-local spans to the message origin.
+from the start of the message. A CBOR codec can be built with
+`Ouroboros.Network.Driver.Progress.CBOR.mkProgressCodecCborLazyBS`, from an
+encoder and a `ProgressDecoder`: a monadic decoder made of cborg decoding
+steps, with `liftDecoder Silent` for framing and `liftDecoder Emit` for each
+element. It runs each decoding step on the trailing bytes the previous one left
+over, rebases each element's span from the decoding step's own origin onto the
+message's, and reports it before the next decoding step starts. A codec written
+by hand must do the same.
 
 A pipelined receiver installs its immutable request context in `ReceiverEffect`
 before `ReceiverAwait`. The factory acquires that context once for each receive
 and passes the emitter bound to it to `progressDecode`. The decoder must
 genuinely parse complete elements incrementally and call that emitter with
-their half-open encoded-byte ranges. Staged monadic CBOR decoding already
-supports this; wrapping an unchanged whole-vector decoder cannot manufacture
-element progress.
+their half-open encoded-byte ranges. Monadic CBOR decoding in decoding steps
+already supports this; wrapping an unchanged whole-vector decoder cannot
+manufacture element progress.
 
 A `ProgressCodec` serves both directions. `progressEncode` is an ordinary
 encoder, so sending needs no emitter: the driver writes the encoded message,
@@ -132,7 +137,7 @@ the read observation of its final required byte. `MessageReceipt` similarly
 contains the original terminal byte count and time. A second message decoded
 from an earlier read retains that read's time even if its decoder, tracer or
 consumer runs later. These are local channel observations, not physical socket
-timestamps or fresh transport reads at each decoding stage.
+timestamps or fresh transport reads at each decoding step.
 
 ## Bounds and input ownership
 
@@ -241,8 +246,8 @@ bounded; the existing decoder guard is not a general callback watchdog.
 
 ## Validation and consumer integration
 
-The framework driver tests exercise staged CBOR, ordinary mux runners,
-fragmentation, coalescing, lazy and strict bytestring
-input, pre-callback limits, callback failures, fatal timeouts and cancellation.
+The framework driver tests exercise CBOR decoding in decoding steps, ordinary
+mux runners, fragmentation, coalescing, lazy and strict bytestring input,
+pre-callback limits, callback failures, fatal timeouts and cancellation.
 Protocol-specific codec validation and storage ownership remain consumer
 integration responsibilities.

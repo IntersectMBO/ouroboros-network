@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds           #-}
+{-# LANGUAGE FlexibleContexts    #-}
 {-# LANGUAGE GADTs               #-}
 {-# LANGUAGE KindSignatures      #-}
 {-# LANGUAGE LambdaCase          #-}
@@ -14,15 +15,15 @@ import Control.Concurrent.Class.MonadSTM
 import Control.Concurrent.Class.MonadSTM.Strict qualified as Strict
 import Control.DeepSeq (NFData (rnf))
 import Control.Exception (SomeException, fromException, throwIO, try)
-import Control.Monad (forM, unless, void, when)
+import Control.Monad (forM, replicateM, unless, void, when)
 import Control.Monad.Class.MonadAsync (cancel, concurrently, link, withAsync)
-import Control.Monad.Class.MonadST (stToIO)
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time, getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
 import Control.Tracer (Tracer, mkTracer, nullTracer)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Word (Word32)
 
 import Codec.CBOR.Decoding qualified as CBOR
@@ -31,7 +32,6 @@ import Codec.CBOR.Read qualified as CBOR
 import Codec.CBOR.Write qualified as CBOR
 
 import Network.TypedProtocol.Codec
-import Network.TypedProtocol.Codec.CBOR (convertCborDecoderLBS)
 import Network.TypedProtocol.Core
 import Network.TypedProtocol.Driver (Driver (..), runPipelinedPeerWithDriver)
 import Network.TypedProtocol.Peer
@@ -40,6 +40,7 @@ import Network.TypedProtocol.ReqResp.Type
 import Ouroboros.Network.Channel
 import Ouroboros.Network.Driver.Limits
 import Ouroboros.Network.Driver.Progress
+import Ouroboros.Network.Driver.Progress.CBOR
 import Ouroboros.Network.Driver.Simple (DecoderFailure)
 import Ouroboros.Network.Mux (MiniProtocolCb (..))
 import Ouroboros.Network.Protocol.Codec.Utils qualified as Utils
@@ -103,6 +104,8 @@ tests = testGroup "Progress adapter"
         once $ property byteSpanAnnotations
     , testProperty "bounds near and beyond the Word32 range compare without wrapping" $
         once $ ioProperty $ bounded fixedWidthBounds
+    , testProperty "staged decoding reports each element's exact span once it is complete"
+        prop_elementSpans
     ]
   where
     bounded action = do
@@ -118,9 +121,6 @@ instance NFData Batch where
     rnf (Batch values) = rnf values
 
 type BatchProtocol = ReqResp () Batch
--- The codec's view of an element: its span and the value it decoded. The
--- driver only checks the span; values reach the client through the reply.
-type Emitter = Word -> Word -> Word -> IO ()
 
 -- A consumer's view of an element: its span and its index in the reply.
 type Observer = Word -> Word -> Word32 -> IO ()
@@ -131,73 +131,60 @@ progressStart = spanStart . progressByteSpan
 progressEnd :: ProgressEvent -> Word
 progressEnd = spanEnd . progressByteSpan
 
--- One codec for both directions: decode receives the emitter bound to the
--- message it decodes, and each monadic continuation closes over it.
--- CBOR's ST decoder handles one syntactic stage at a time. Effects occur
--- between stages, without changing the core DecodeStep or Peer interpreter.
-progressCodec :: (ProgressEmitter IO -> IO Emitter)
-              -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-progressCodec getEmitter = ProgressCodec
-    { progressEncode = \case
-        MsgReq () -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 0
-        MsgResp (Batch values) -> encodeReply values
-        MsgDone -> CBOR.toLazyByteString $ CBOR.encodeListLen 1 <> CBOR.encodeWord 2
-    , progressDecode = \emitter -> \case
-        SingBusy -> do
-          emit <- getEmitter emitter
-          header <- stage $ do
-            outer <- CBOR.decodeListLen
-            tag <- CBOR.decodeWord
-            unless (outer == 2 && tag == 1) $ fail "invalid batch envelope"
-            count <- CBOR.decodeListLen
-            unless (count > 0 && count <= 8) $ fail "invalid fixture batch count"
-            pos <- CBOR.peekByteOffset
-            pure (count, fromIntegral pos)
-          bindStep header $ \(count, pos) trailing -> items emit count pos [] trailing
-        SingIdle -> stage $ do
-          _ <- CBOR.decodeListLenOf 1
-          tag <- CBOR.decodeWord
-          case tag of
-            0 -> pure $ SomeMessage $ MsgReq ()
-            2 -> pure $ SomeMessage MsgDone
-            _ -> fail "invalid idle message"
-        tok@SingDone -> notActiveState tok
-    }
+-- The codec a protocol would use: one codec for both directions, built with
+-- 'mkProgressCodecCborLazyBS'. The envelope is a framing stage, and each
+-- element a stage which reports its span.
+productionCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+productionCodec = mkProgressCodecCborLazyBS encodeBatchMsg decodeBatchMsg
   where
-    items :: Emitter -> Int -> Word -> [Word] -> Maybe BL.ByteString
-          -> IO (DecodeStep BL.ByteString CBOR.DeserialiseFailure IO
-                    (SomeMessage (StBusy :: BatchProtocol)))
-    items emit count pos acc trailing = do
-      next <- stage (Utils.decodeWithByteSpan CBOR.decodeWord)
-      supplied <- supply trailing next
-      bindStep supplied $ \(Utils.WithByteSpan (value, start, localEnd)) rest -> do
-        -- Each fresh staged decoder has its own byte-offset origin.
-        let end = pos + fromIntegral localEnd
-        emit (pos + fromIntegral start) end value
-        if count == 1
-          then pure $ DecodeDone (SomeMessage $ MsgResp $ Batch (reverse (value : acc))) rest
-          else items emit (count - 1) end (value : acc) rest
+    encodeBatchMsg :: Message BatchProtocol st st'
+                   -> CBOR.Encoding
+    encodeBatchMsg = \case
+      MsgReq ()              -> CBOR.encodeListLen 1 <> CBOR.encodeWord 0
+      MsgResp (Batch values) -> encodeBatch values
+      MsgDone                -> CBOR.encodeListLen 1 <> CBOR.encodeWord 2
 
-    stage :: (forall s. CBOR.Decoder s a) -> IO (DecodeStep BL.ByteString CBOR.DeserialiseFailure IO a)
-    stage decoder = convertCborDecoderLBS decoder stToIO
+    decodeBatchMsg :: ActiveState st
+                   => StateToken (st :: BatchProtocol)
+                   -> ProgressDecoder IO (SomeMessage st)
+    decodeBatchMsg = \case
+      SingBusy -> do
+        count <- liftDecoder Silent $ do
+          outer <- CBOR.decodeListLen
+          tag <- CBOR.decodeWord
+          unless (outer == 2 && tag == 1) $ fail "invalid batch envelope"
+          count <- CBOR.decodeListLen
+          unless (count > 0 && count <= 8) $ fail "invalid fixture batch count"
+          pure count
+        values <- replicateM count (liftDecoder Emit CBOR.decodeWord)
+        pure $ SomeMessage $ MsgResp $ Batch values
 
--- Sequence independently parsed CBOR stages, preserving both lazy chunks and
--- trailing bytes. This is the small missing combinator being tested, rather
--- than a change to the typed-protocols decoder algebra.
-bindStep :: DecodeStep bytes failure IO a
-         -> (a -> Maybe bytes -> IO (DecodeStep bytes failure IO b))
-         -> IO (DecodeStep bytes failure IO b)
-bindStep (DecodeDone value trailing) k = k value trailing
-bindStep (DecodeFail failure) _ = pure $ DecodeFail failure
-bindStep (DecodePartial more) k = pure $ DecodePartial $ \input -> more input >>= (`bindStep` k)
+      SingIdle -> liftDecoder Silent $ do
+        _ <- CBOR.decodeListLenOf 1
+        tag <- CBOR.decodeWord
+        case tag of
+          0 -> pure $ SomeMessage $ MsgReq ()
+          2 -> pure $ SomeMessage MsgDone
+          _ -> fail "invalid idle message"
 
-supply :: Maybe bytes -> DecodeStep bytes failure IO a -> IO (DecodeStep bytes failure IO a)
-supply Nothing step = pure step
-supply (Just input) (DecodePartial more) = more $ Just input
-supply (Just _) _ = error "fixture stage unexpectedly completed without input"
+      tok@SingDone -> notActiveState tok
+
+
+-- 'productionCodec' with its emitter wrapped by the given action, once per
+-- decoded message.
+withEmitter :: (ProgressEmitter IO -> IO (ProgressEmitter IO))
+            -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+withEmitter wrap = productionCodec
+    { progressDecode = \emit tok -> do
+        emit' <- wrap emit
+        progressDecode productionCodec emit' tok
+    }
 
 encodeReply :: [Word] -> BL.ByteString
-encodeReply values = CBOR.toLazyByteString $
+encodeReply = CBOR.toLazyByteString . encodeBatch
+
+encodeBatch :: [Word] -> CBOR.Encoding
+encodeBatch values =
     CBOR.encodeListLen 2 <> CBOR.encodeWord 1 <>
     CBOR.encodeListLen (fromIntegral $ length values) <> foldMap CBOR.encodeWord values
 
@@ -328,7 +315,9 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
             }
         codec = ProgressCodec
           { progressEncode = BL.toStrict . progressEncode productionCodec
-          , progressDecode = \emit tok -> progressDecode productionCodec emit tok >>= strictStep
+          , progressDecode = \emit tok ->
+              isoDecodeStep BL.toStrict BL.fromStrict
+                <$> progressDecode productionCodec emit tok
           }
         channel = raw
           { send = \bytes -> atomically $ modifyTVar sends (++ [bytes])
@@ -358,24 +347,11 @@ strictByteInput = withTimeoutSerial $ \timeoutFn -> do
           , property $ maybe True BS.null trailing
           ]
         _ -> property False
-  where
-    strictStep :: DecodeStep BL.ByteString failure IO a
-               -> IO (DecodeStep BS.ByteString failure IO a)
-    strictStep (DecodePartial more) = pure $ DecodePartial $ \input ->
-      more (BL.fromStrict <$> input) >>= strictStep
-    strictStep (DecodeDone message rest) = pure $
-      DecodeDone message (BL.toStrict <$> rest)
-    strictStep (DecodeFail failure) = pure $ DecodeFail failure
 
-productionCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-productionCodec = rewritingCodec (const id)
-
--- Rewrite each element's span, given its value, before it reaches the
--- driver's emitter.
-rewritingCodec :: (Word -> ByteSpan -> ByteSpan)
+-- Rewrite each element's span before it reaches the driver's emitter.
+rewritingCodec :: (ByteSpan -> ByteSpan)
                -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-rewritingCodec rewrite = progressCodec $ \emit -> pure $ \start end value ->
-    emit (rewrite value (ByteSpan start end))
+rewritingCodec rewrite = withEmitter $ \emit -> pure (emit . rewrite)
 
 quietScope :: ReceiveScope IO
 quietScope = ReceiveScope
@@ -832,12 +808,13 @@ scopeFailure = do
 
 invalidRanges :: IO Property
 invalidRanges = fmap conjoin . sequence $
-    [ checkReceiveFailure (rewritingCodec (\_ _ -> ByteSpan 3 99))
+    [ checkReceiveFailure (rewritingCodec (const (ByteSpan 3 99)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
-    , checkReceiveFailure (rewritingCodec (\value byteSpan ->
-          if value == 25 then ByteSpan 0 1 else byteSpan))
+      -- The second element, 25, starts at byte 5.
+    , checkReceiveFailure (rewritingCodec (\byteSpan ->
+          if spanStart byteSpan == 5 then ByteSpan 0 1 else byteSpan))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 0 1) [0]
-    , checkReceiveFailure (rewritingCodec (\_ _ -> ByteSpan 3 3))
+    , checkReceiveFailure (rewritingCodec (const (ByteSpan 3 3)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 3 3) []
     ] ++
     -- An endpoint just past the Word32 range needs a wider 'Word'.
@@ -851,7 +828,7 @@ invalidRanges = fmap conjoin . sequence $
     end = maxWord32 + 2
 
     checkOversizedEndpoint protocolLimit expected =
-      checkReceiveFailure (rewritingCodec (\_ _ -> ByteSpan 3 end))
+      checkReceiveFailure (rewritingCodec (const (ByteSpan 3 end)))
         (ProgressLimits maxBound maxBound maxBound) protocolLimit 4096 expected []
 
 callbackFailures :: IO Property
@@ -926,9 +903,9 @@ lateEmitter :: IO Property
 lateEmitter = do
     saved <- newTVarIO Nothing
     values <- newTVarIO []
-    let codec = progressCodec $ \emit -> do
+    let codec = withEmitter $ \emit -> do
           atomically $ writeTVar saved (Just emit)
-          pure $ \start end _value -> emit (ByteSpan start end)
+          pure emit
         scope = quietScope { receiveProgress = \event -> atomically $ modifyTVar values (++ [progressIndex event]) }
     channel <- fixedInputChannel [encodeReply [1]]
     _ <- receiveOne codec scope 1024 4096 (Just 1) channel
@@ -958,7 +935,7 @@ cancelledSend = do
 noElementProgress :: IO Property
 noElementProgress = do
     receipts <- newTVarIO []
-    let codec = progressCodec (\_ -> pure $ \_ _ _ -> pure ())
+    let codec = withEmitter (\_ -> pure (\_ -> pure ()))
         scope = quietScope
           { receiveLimits = ProgressLimits 1024 0 0
           , receiveProgress = const $ fail "no-element context received progress"
@@ -1057,3 +1034,157 @@ fixedWidthBounds = conjoin <$> mapM receiveWithin protocolLimits
       pure $ counterexample (show protocolLimit) $ conjoin
         [ either (Left . show) Right (result :: Either SomeException Batch) === Right (Batch [24, 25])
         , accepted === [0, 1], terminal === [7] ]
+
+-- | A batch reply and the reads it arrives in, as a channel may deliver it.
+data ChunkedReply = ChunkedReply
+  { chunkedValues :: [Word]
+  , chunkedReads  :: [Int]
+    -- ^ The size of each read, 0 for an empty one. They add up to the length
+    -- of the encoded reply.
+  }
+  deriving Show
+
+-- | The encoded reply, cut into its reads.
+chunkedBytes :: ChunkedReply -> [BL.ByteString]
+chunkedBytes ChunkedReply { chunkedValues, chunkedReads } =
+    go chunkedReads (encodeReply chunkedValues)
+  where
+    go []             _     = []
+    go (size : sizes) bytes = let (chunk, rest) = BL.splitAt (fromIntegral size) bytes
+                              in  chunk : go sizes rest
+
+instance Arbitrary ChunkedReply where
+    arbitrary = do
+      values <- listOf genCborWord
+      reads' <- genReads (replyLength values)
+      pure (ChunkedReply values reads')
+      where
+        -- Mostly reads shorter than an element, so that elements are split
+        -- across reads, with some longer and some empty ones.
+        genReads :: Int -> Gen [Int]
+        genReads 0         = pure []
+        genReads remaining = do
+          size <- frequency [ (1, pure 0)
+                            , (6, choose (1, 4))
+                            , (2, choose (5, 16))
+                            , (1, choose (17, 64)) ]
+          let size' = min size remaining
+          (size' :) <$> genReads (remaining - size')
+
+    -- Shrink the values, keeping the reads where they fit, or merge two
+    -- adjacent reads.
+    shrink ChunkedReply { chunkedValues, chunkedReads } =
+         [ ChunkedReply values' (fitReads (replyLength values') chunkedReads)
+         | values' <- shrinkList shrink chunkedValues ]
+      ++ [ ChunkedReply chunkedValues reads'
+         | reads' <- mergeAdjacent chunkedReads ]
+      where
+        fitReads :: Int -> [Int] -> [Int]
+        fitReads remaining []             = [remaining | remaining > 0]
+        fitReads 0         _              = []
+        fitReads remaining (size : sizes) =
+          let size' = min size remaining
+          in  size' : fitReads (remaining - size') sizes
+
+        mergeAdjacent :: [Int] -> [[Int]]
+        mergeAdjacent (x : y : rest) =
+          (x + y : rest) : map (x :) (mergeAdjacent (y : rest))
+        mergeAdjacent _ = []
+
+-- | Words of every CBOR width, 1, 2, 3, 5 and 9 bytes, and the values where the
+-- width changes.
+genCborWord :: Gen Word
+genCborWord = frequency
+    [ (5, oneof [ choose (0, 23), choose (24, 0xff), choose (0x100, 0xffff)
+                , choose (0x10000, 0xffffffff), choose (0x100000000, maxBound) ])
+    , (1, elements [ 23, 24, 0xff, 0x100, 0xffff, 0x10000
+                   , 0xffffffff, 0x100000000, maxBound ])
+    ]
+
+replyLength :: [Word] -> Int
+replyLength = fromIntegral . BL.length . encodeReply
+
+-- Decode a generated reply, fed in its reads, with a codec built by
+-- 'mkProgressCodecCborLazyBS'. The decoder must report one span per element,
+-- in order, covering exactly that element's encoding, and must report it while
+-- the read that completes the element is being decoded.
+prop_elementSpans :: ChunkedReply -> Property
+prop_elementSpans reply@ChunkedReply { chunkedValues = values } =
+    tabulate "element widths" (map (show . byteLength) encoded) $
+    cover 50 (any splitAcrossReads expected) "an element split across reads" $
+    cover 10 (0 `elem` chunkedReads reply) "an empty read" $
+    ioProperty $ do
+      -- Bytes supplied before the read being decoded, and including it.
+      supplied <- newIORef (0, 0)
+      reported <- newIORef []
+      let emit byteSpan = do
+            during <- readIORef supplied
+            modifyIORef' reported ((byteSpan, during) :)
+      result <- progressDecode unboundedCodec emit SingBusy >>= feed supplied chunks
+      spans <- reverse <$> readIORef reported
+      pure $ counterexample (show (chunks, spans)) $ conjoin
+        [ result === Right (values, True)
+        , map fst spans === expected
+        , map (slice message . fst) spans === encoded
+          -- Reported as soon as the element is complete, not later.
+        , conjoin [ counterexample (show (byteSpan, during)) $
+                      before < spanEnd byteSpan && spanEnd byteSpan <= after
+                  | (byteSpan, during@(before, after)) <- spans ]
+        ]
+  where
+    message  = encodeReply values
+    encoded  = map (CBOR.toLazyByteString . CBOR.encodeWord) values
+    envelope = byteLength message - sum (map byteLength encoded)
+    offsets  = scanl (+) envelope (map byteLength encoded)
+    expected = zipWith ByteSpan offsets (drop 1 offsets)
+    chunks   = chunkedBytes reply
+
+    -- Where one read ends and the next begins.
+    boundaries :: [Word]
+    boundaries = scanl1 (+) (map fromIntegral (chunkedReads reply))
+
+    splitAcrossReads :: ByteSpan -> Bool
+    splitAcrossReads ByteSpan { spanStart, spanEnd } =
+      any (\boundary -> spanStart < boundary && boundary < spanEnd) boundaries
+
+    byteLength :: BL.ByteString -> Word
+    byteLength = fromIntegral . BL.length
+
+    slice :: BL.ByteString -> ByteSpan -> BL.ByteString
+    slice bytes ByteSpan { spanStart, spanEnd } =
+      BL.take (fromIntegral (spanEnd - spanStart)) (BL.drop (fromIntegral spanStart) bytes)
+
+    -- Feed the reads in order, recording the bytes supplied around each, and
+    -- return the decoded values and whether nothing was left over.
+    feed :: IORef (Word, Word)
+         -> [BL.ByteString]
+         -> DecodeStep BL.ByteString CBOR.DeserialiseFailure IO
+              (SomeMessage (StBusy :: BatchProtocol))
+         -> IO (Either String ([Word], Bool))
+    feed supplied (chunk : rest) (DecodePartial k) = do
+      (_, after) <- readIORef supplied
+      writeIORef supplied (after, after + byteLength chunk)
+      k (Just chunk) >>= feed supplied rest
+    feed _ [] DecodePartial {} = pure $ Left "the decoder wants more input"
+    feed _ _ (DecodeDone (SomeMessage (MsgResp (Batch decoded))) trailing) =
+      pure $ Right (decoded, maybe True BL.null trailing)
+    feed _ _ (DecodeFail failure) = pure $ Left (show failure)
+
+    -- A reply codec without the fixture's bound on the batch length. It only
+    -- decodes replies.
+    unboundedCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+    unboundedCodec = mkProgressCodecCborLazyBS (const mempty) decodeReply
+      where
+        decodeReply :: ActiveState st
+                    => StateToken (st :: BatchProtocol)
+                    -> ProgressDecoder IO (SomeMessage st)
+        decodeReply = \case
+          SingBusy -> do
+            count <- liftDecoder Silent $ do
+              _ <- CBOR.decodeListLenOf 2
+              _ <- CBOR.decodeWord
+              CBOR.decodeListLen
+            SomeMessage . MsgResp . Batch
+              <$> replicateM count (liftDecoder Emit CBOR.decodeWord)
+          SingIdle -> fail "not a reply"
+          tok@SingDone -> notActiveState tok

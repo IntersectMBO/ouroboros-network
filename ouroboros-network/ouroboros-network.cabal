@@ -355,6 +355,7 @@ library framework
     Ouroboros.Network.Driver
     Ouroboros.Network.Driver.Limits
     Ouroboros.Network.Driver.Progress
+    Ouroboros.Network.Driver.Progress.CBOR
     Ouroboros.Network.Driver.Simple
     Ouroboros.Network.Driver.Stateful
     Ouroboros.Network.Hashable
