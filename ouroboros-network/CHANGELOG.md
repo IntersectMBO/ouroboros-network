@@ -2,6 +2,392 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-3.0.0.0'></a>
+## 3.0.0.0 -- 2026-12-11
+
+### Breaking
+
+- Remove the disablePipelinedTxIdRequests field from TxDecisionPolicy
+
+- `PeerTxLocalState` loses `peerLastTxIdReplyWasEmpty`: the empty-reply
+  backoff it fed cannot fire since a txid request needs an ack while
+  txids sit unacked.
+
+- Parameterize `byteLimitsObjectDiffusion` by the encoded ID-list and object-list message size limits.
+- Add `MsgServerIdle` to Object Diffusion so an idle server can return agency to the client, allowing graceful protocol termination.
+- Add `MsgAwaitReply` and distinguish the blocking states before and after it, making server idleness explicit to the client. Update the Object Diffusion client and server APIs and codec accordingly.
+
+- Added `TxSubmissionConfig` to
+  `Ouroboros.Network.TxSubmission.Inbound.V2.Policy`: tx-submission options
+  shared by the inbound and outbound sides (`maxNumUnacknowledgedTxIds` and
+  `maxNumTxIdsToRequest`).  `TxDecisionPolicy` no longer has the
+  `maxNumTxIdsToRequest` and `maxUnacknowledgedTxIds` fields; use
+  `maxNumTxIdsToRequest` and `maxNumUnacknowledgedTxIds` (a `NumTxIdsToAck`)
+  of `TxSubmissionConfig` instead.
+- Added the `txsSizePerBatch` field to `TxDecisionPolicy`: a hard limit on the
+  total advertised size of the txs requested in a single `MsgRequestTxs`,
+  except for the first tx, which is requested even if it is larger.
+  `mkTxDecisionPolicy` sets it about 2% below the size limit of
+  `MsgReplyTxs`; `saneTxDecisionPolicy` checks that it is positive and that
+  the reply to the largest batch (including the
+  `const_MAX_TX_SIZE_DISCREPANCY` tolerance of each tx) fits within the
+  `MsgReplyTxs` size limit.
+- `defaultTxDecisionPolicy` is replaced by `mkTxDecisionPolicy`, which takes
+  a `TxSubmissionConfig`, computes `txsSizeInflightPerPeer` from its
+  `maxNumTxIdsToRequest` (the value is unchanged for
+  `defaultTxSubmissionConfigV2`), and returns
+  `Either TxConfigurationError TxDecisionPolicy`: the node should report
+  a `TxConfigurationError` and halt.
+- `saneTxDecisionPolicy` also checks a `TxSubmissionConfig`, and returns
+  `Either TxConfigurationError ()` instead of a `Bool`.  Added
+  `TxConfigurationError` to
+  `Ouroboros.Network.TxSubmission.Inbound.V2.Policy` (re-exported by
+  `Ouroboros.Network.TxSubmission.Inbound.V2`); it names the first violated
+  bound and carries the offending values.
+- `Ouroboros.Network.TxSubmission.Inbound.V2.Registry.withPeer`, and
+  `nextPeerAction` and `nextPeerActionPipelined` in
+  `Ouroboros.Network.TxSubmission.Inbound.V2.State`, take a
+  `TxSubmissionConfig`.
+- `txSubmissionOutbound` takes a `TxSubmissionConfig` instead of the maximum
+  number of unacknowledged txids, and a `TxOutboundVersion` instead of a
+  `version` argument.  With `TxOutboundV_1` a request that would exceed
+  `maxNumUnacknowledgedTxIds` unacknowledged txids is a protocol error
+  (`ProtocolErrorRequestedTooManyTxids`), as before.  With `TxOutboundV_2` it
+  replies with only as many txids as fit, which may be none for a non-blocking
+  request.
+- `Ouroboros.Network.TxSubmission.Inbound.V1.txSubmissionInbound` takes a
+  `TxSubmissionConfig` and a `NumTxsToReq` instead of the maximum number of
+  unacknowledged txids, and no longer takes a `version` argument.  The numbers
+  of txids and txs it requests at once are no longer hard-coded: they are
+  `maxNumTxIdsToRequest` and the `NumTxsToReq` argument.  The latter is
+  clamped to the range checked by the new `saneMaxNumTxsToRequest`: at least
+  1, and at most `maxSaneNumTxsToRequest` (38), so that an honest reply fits
+  within the `MsgReplyTxs` size limit (see also `clampMaxNumTxsToRequest`).
+  `defaultTxSubmissionConfigV1` (10 unacknowledged txids, 3 txids per request)
+  and `defaultMaxNumTxsToRequest` (2 txs per request) keep the previous values.
+- Added `ProtocolErrorTxSizeTooLarge` to `TxSubmissionProtocolError` in
+  `Ouroboros.Network.TxSubmission.Inbound.V2.Types`: the V2 inbound
+  disconnects from a peer which advertises a tx larger than `max_TX_SIZE`,
+  on every node-to-node version, including those before `NodeToNodeV_16`.
+- `ouroboros-network:ouroboros-network-tests-lib`: `Impairment` in
+  `Test.Ouroboros.Network.TxSubmission.Impaired` has new
+  `impairSplitAcknowledgements` and `impairOversizedTxIds` fields.
+
+- Removed `retainedExpiredKeys`, `retainedDeleteKeys` and
+  `retainedRestrictKeys`, the last two unused; `retainedExpireUpTo` is the
+  bounded form.
+- `sweepSharedState` no longer takes the peers' references, and returns
+  the keys it doomed beside the state: a lookup entry lives with its
+  residence and goes with it.  A key a peer still queues may therefore
+  die and its txid be interned again under a new key by another peer's
+  advertisement, and the queue's walk skips the dead key: a child
+  submitted ahead of such a parent is rejected and comes back from another
+  peer, a case reachable across a rollback that revalidates the parent
+  inside its retention and re-fetch only, accepted so that the sweep reads
+  no peer's references.  An active entry claimable
+  for a grace (`doomGrace`, two sweep intervals) with nobody attempting or
+  submitting it is doomed by a sweep (`TxDoom` on `TxEntry`), and the
+  counters thread's next tick reviews it: every live peer's advertised set
+  read one peer per transaction, then `reviewDoomed` drops the doomed
+  entries no peer holds and spares the rest.  An advertisement or a claim
+  of a doomed entry clears the doom, so advertising an existing entry
+  writes nothing shared unless the entry is under review.
+  `PeerTxInFlight` loses `pifAcksPending`, which nothing read.
+- `handleSubmittedTxs` and the peer API's `applySubmittedTxs` take the
+  accepted txids with their keys: a tx accepted under a key whose
+  residence ended while the submission ran is retained afresh under a new
+  key.
+- `PeerTxRegistry` holds each peer's counters and in-flight cells
+  (`PeerCells`); `registerPeerCells` takes both.
+
+- `RetainedTxs` keys its deadlines on `RetainTime`, a newtype over `Word64`
+  nanoseconds of monotonic time, instead of `Time`: `retainedSingleton`,
+  `retainedFromList`, `retainedToList`, `retainedLookup`,
+  `retainedInsertMax`, `retainedExpireUpTo` and `retainedDueBy` take or
+  return `RetainTime`.  It is only compared, never computed with: make a
+  deadline with `retainDeadline` (rounds up) and the current time with
+  `retainNow` (rounds down), so an entry never expires before its deadline;
+  a negative time is due at once, a time past the range at its end.
+  `retainTimeSeconds` reads one as seconds, for traces.
+- In the `TraceSharedTxState` JSON, the `sharedRetainedTxs` deadlines are
+  numbers, in seconds, where they were strings.
+
+- `PeerTxRegistry` is a record keyed by `PeerRegistration`, the peer's
+  address and a registration number, so a release removes its own entry
+  when an address is registered twice; `retirePeerCounters` takes the
+  registration.
+
+- `SharedTxStateCounts` no longer derives `Data`: the counts' names are
+  listed by hand rather than derived.
+
+- Inbound tx-submission (V2) polls its peers for txids in two tiers.
+  Local roots, tx sources (peers that delivered `txSourceCount` novel
+  accepted txs inside `txSourceWindow`, among those asked for off a slow
+  tier of their own) and
+  `txFastPeers` inbound peers drawn at random every `txTierRotation` are
+  polled as before; every other peer waits `txSlowCadence`, jittered by
+  `txSlowJitter`, between txid requests, blocking ones included, and parks
+  meanwhile on a counter that moves when an entry becomes claimable, not
+  on the shared generation, unless it holds a body it could not submit;
+  acknowledgements that free a buffered body go out meanwhile, in a
+  request for no txids.
+  Promotion is upward only.  `TxDecisionPolicy` carries the six knobs,
+  bounded by `saneTxDecisionPolicy` (a `TxConfigurationError` per bound,
+  among them a source window over an hour, `maxSourceWindow`, a slow
+  wait, the cadence jittered up, over a minute, `maxSlowWait`, within
+  which the governor's demotion of a hot peer must find a blocking
+  request to end the protocol at, a source count over a hundred,
+  `maxSourceCount`, and a rotation period under the sweep interval,
+  `minTierRotation`, at which the rotation is served);
+  `txCountersThreadV2` takes the `TxSubmissionConfig` and throws the
+  error at start on a policy and config that fail it; the counters gain
+  `txIdSlowReqsSent`, the requests for txids sent on the slow tier, and
+  `txIdAckOnlySent`, the requests for acknowledgements alone; the shared
+  state's trace gains the gauge
+  `txSubmission.sharedState.claimable`.
+- `PeerTxLocalState` gains `peerTier`, `peerTxIdRequests` (the outstanding
+  txid requests as their replies are counted and credited, each a
+  `TxIdRequest`: for txids on the fast tier, on the slow tier carrying
+  the wait the request drew, as a source's, or for acknowledgements
+  alone), `peerCreditedTxIds` (the keys brought off a slow tier of its
+  own, whose accepts make the peer a source), `peerSlowGate` (set a wait
+  past a slow-tier request and the request's own wait past its reply
+  where later, so requests are a cadence and a round trip apart whatever
+  the send took), `peerNovelAt` (one entry per
+  accepting submission inside the source window) and `peerJitterSeed`; `SharedTxState` gains
+  `sharedClaimable`, a counter that moves whenever an entry becomes
+  claimable (the count of claimable entries is `claimableTxCount`); the
+  registry mirrors it and `sharedGeneration` in variables of its own
+  (`registryMirrors`, a `CounterMirrors`) so a parked peer wakes when the
+  counter it parks on moves and not on every write of the shared state;
+  `PeerTxAPI` gains `apiJitterSeed`;
+  `PeerTxRegistry` gains `peerTiers`, `registrySalt`, `registryRng` and
+  `registryMirrors`, and `newPeerTxRegistry` takes the coin's generator;
+  a peer's tier entry is two cells, its place (`pteState`) and its source
+  deadline (`pteSource`, written when it moved against the peer's own
+  copy, `peerSourceUntil`, and read by the census alone), so that a
+  decision's write of the deadline
+  restarts neither a placement nor the root refresh, which read every
+  place in one transaction, and `tierCensus` reads the deadlines one peer
+  per transaction;
+  `PeerTier`, `TierStanding`, `PeerTierState` and `PeerTierEntry` are new;
+  `withTier` takes the policy and runs in the decision's transaction;
+  `newPeerTxRegistry` takes whether a peer is a local root, which a join
+  asks for the joining peer and the counters thread `txCountersThreadV2`,
+  which runs the coin's rotation too, asks once a sweep for every peer in
+  the order (`refreshTierRoots`), placing the order again on a change,
+  each in a transaction of its own, so that no decision reads the
+  governor's state.
+- `PublicPeerSelectionState` is a record with `localRootAddrs` beside
+  `availableToShare`, both strict and with a `NoThunks` instance, so the
+  responder can ask whether a peer is a local root: one whose connection
+  comes from its listening address, as an initiator-and-responder node's
+  does.
+- `ouroboros-network:ouroboros-network-tests-lib`: the test node's
+  `NodeArguments` gain `aTxSubmissionConfig`, its `newNodeKernel` takes
+  the seed of the registry's coin and the registry asks the node's public
+  state for the local roots; `PeerAddr` has a `NoThunks` instance;
+  `Test.Ouroboros.Network.TxSubmission.SizedBytes` exports `messageSize`,
+  `isReplyTxs` and `isRequestTxs`.
+
+- Inbound tx-submission (V2) tells the slow tier's txids apart and
+  counts the peers on each tier: the counters gain `txIdsReceivedSlow`
+  (the ids carried by replies to requests sent on the slow tier) and
+  the counters thread emits a `TraceTxTiers` census, the peers served
+  fast by standing, by the coin, as tx sources, and the slow ones, as
+  four gauges `txSubmission.tiers.{fastByRoot,fastByCoin,fastBySource,slow}`,
+  as of the emission: a source's standing lapses a window after the
+  accepts that made it one, with or without a decision in between.
+
+- The inbound tx-submission (V2) fast tier is the first `txFastPeers` of
+  the inbound peers in a salted order, the salt drawn afresh every
+  `txTierRotation`, as the peer-sharing responder orders its answer: a
+  peer leaving a fast slot hands it to the next in the order at once, and
+  an arrival takes its place.  A peer enters the order once its server's
+  initial delay has passed, before its first decision, so a peer not
+  polling yet holds no fast slot: the server calls the peer API's
+  `joinTiers` once.  `withPeer`, `rotateTiers` and `txCountersThreadV2`
+  require `Hashable peeraddr`; `registerPeerTier` only makes the entry,
+  `joinTier` and `leaveTier` move a peer in and out of the order.
+
+- The inbound tx-submission (V2) counters gain five reply-size counts,
+  `txIdReplies0`, `txIdReplies1`, `txIdReplies2to4`, `txIdReplies5to9`
+  and `txIdReplies10`, a partition of the replies to requests for txids by
+  the number a reply carried, published as metrics; a reply to a request
+  for acknowledgements alone, empty by construction, bumps none.
+
+- The inbound tx-submission (V2) registry resolves a decision in the
+  transaction that makes it: `runNextPeerAction` and
+  `runNextPeerActionPipelined` return a `ResolvedPeerAction`, the action
+  with the txids and sizes to request or the bodies to submit, and
+  `resolveTxRequest` and `resolveBufferedTxs` are gone from `PeerTxAPI`.
+  Before, the keys were resolved in a later read, and a key whose tx
+  another peer had submitted meanwhile and whose retention had expired
+  failed the resolution and the peer.
+- `PeerDoNothing` names the counter to park on, a `ParkCounter` (the wake
+  counter or the claimable counter), and `ResolvedDoNothing` carries that
+  counter's value as the deciding transaction read it; the pure layer
+  reads neither counter for a park.  `awaitSharedChange` of `PeerTxAPI`
+  becomes `awaitPark`, which takes the counter, the value to wait past and
+  the tier the decision was served on: the park ends too when the peer's
+  coin or root flag no longer gives that tier, so a slow peer promoted
+  while gated takes its fast slot at once instead of sleeping out a slow
+  wait of it, at the shortest rotation the policy accepts the whole slot.
+
+- The inbound tx-submission (V2) server parks straight after a decision
+  with nothing to do.  It used to decide once more when the peer had
+  just come from a request or a submission, in case the idle peer could
+  claim what the busy one could not; nothing in a decision reads that
+  phase, so the second decision could only repeat the first.
+  `PeerTxLocalState` loses `peerPhase`, and `PeerPhase` is gone.
+
+- A park of the inbound tx-submission (V2) server keeps its timer across
+  wakes while the park's deadline is unchanged, as it is for a gate a
+  wake left as it was, and cancels the timer when the deadline changes
+  or the park ends.  Every wake used to register the delay again, and a
+  registered delay could not be cancelled, so each claimable bump left
+  one dead timer per parked slow peer until its gate passed.
+  `Ouroboros.Network.RegisteredDelay` is built on the timer library's
+  `registerDelayCancellable` and gains `cancel`; a non-positive delay is
+  fired at birth.
+
+- A slow peer whose gate holds, with no body buffered and no advertised
+  key with a live entry, parks on its gate's timer alone (`NoCounter`): a
+  park on the claimable counter would wake it for every entry becoming
+  claimable or lease released, for a decision that could act on nothing,
+  since the keys it holds stay dead until it acknowledges them, after the
+  gate.  `ResolvedDoNothing` carries a zero for such a park, and
+  `awaitMirrorChange` takes the mirror as a `Maybe`, none for a park on
+  the delay alone.
+
+- `connectToNodeWithMux` and `connectToNodeWithMux'` start the negotiated
+  mini-protocols before they start the mux, and pass their completion actions
+  (`[MiniProtocolCompletion mode m (Either a b)]`) to the callback as a new
+  last argument.  `simpleMuxCallback` is replaced by `registerMiniProtocols`
+  and `waitForFirstMiniProtocol`.  `Server.Simple.with` no longer requires
+  `NFData b`.
+
+### Non-Breaking
+
+- V2 tx-submission pipelines a txid request only when it both acks and
+  requests, so a peer whose txids are all unacked and unresolved is not
+  polled with `ack=0, req=N` messages.  Stricter than V1, which pipelines
+  such a poll after a body request while the window has room.
+
+- Add a `NoThunks` instance for `PerasSupport`.
+
+- Added `TxOutboundVersion` (`TxOutboundV_1`, `TxOutboundV_2`) to
+  `Ouroboros.Network.TxSubmission.Outbound`.
+- Added `defaultTxSubmissionConfigV1` and `defaultMaxNumTxsToRequest` to
+  `Ouroboros.Network.TxSubmission.Inbound.V1`, and
+  `defaultTxSubmissionConfigV2` to
+  `Ouroboros.Network.TxSubmission.Inbound.V2.Policy` (re-exported by
+  `Ouroboros.Network.TxSubmission.Inbound.V2`).
+- Added `max_TXID_SIZE` to `Ouroboros.Network.TxSubmission.Inbound.V2.Policy`.
+  `saneTxDecisionPolicy` checks that a `MsgRequestTxs` with
+  `maxNumUnacknowledgedTxIds` txids of size `max_TXID_SIZE` fits within the
+  `StIdle` size limit (at most 1489 unacknowledged txids).
+- `TxSubmissionConfig` is re-exported by
+  `Ouroboros.Network.TxSubmission.Inbound.V1`,
+  `Ouroboros.Network.TxSubmission.Inbound.V2` and
+  `Ouroboros.Network.TxSubmission.Outbound`.
+- `ouroboros-network:protocols`: added `NumTxsToReq` to
+  `Ouroboros.Network.Protocol.TxSubmission2.Type`.
+- `ouroboros-network:ouroboros-network-tests-lib`:
+  - `Test.Ouroboros.Network.TxSubmission.Types` exports the
+    `ArbTxSubmissionConfig` and `ArbTxOutboundVersion` generators and
+    re-exports `TxSubmissionConfig`.
+  - `Test.Ouroboros.Network.TxSubmission.Impaired` exports
+    `splitAcknowledgements`, `impairmentSplitAcknowledgements` and
+    `oversizedTxIds`.
+
+- Fixed the V2 tx-submission sweep stalling under load. One sweep expired
+  every retained transaction past its deadline in a single STM transaction;
+  once that transaction ran longer than the gap between peers' writes it
+  never committed, nothing expired, and each retry had more to do. The
+  counters thread spun in it and stopped emitting counters. Each sweep now
+  does at most 1000 units of work, a tick's doom review counted against
+  the same budget: it expires up to half of them, earliest first, examines
+  the rest as entries of the tx table from where the last sweep stopped,
+  and while expired entries remain, or entries are abandoned faster than
+  a tick's walk reaches them, goes on in further transactions of that
+  size, 10 ms apart. A sweep reads nothing but the state, and never drops
+  an entry a peer still advertises; acknowledging txids the node already
+  has writes nothing shared, as before.
+- A body arriving after its key's residence ended counts as late only, not
+  as omitted too; a submission completing after another peer retained the
+  tx and that retention expired retains it afresh under a new key, never
+  under the dead one, unless the txid is interned again meanwhile: active
+  under another key, that entry is retained as after a mempool hit, since
+  the mempool holds the tx now; retained again, its retention is extended;
+  every write of the shared state advances `sharedRevision`.
+- Added `retainedExpireUpTo`, which expires at most a given number of
+  entries (none for a limit of zero or less), `retainedDueBy`,
+  `sweepSharedStateUpTo`, the bounded sweep, which takes and returns a
+  `SweepCursor` and reports whether expired entries remain, whatever its
+  limit allowed, and
+  `expireSharedStateUpTo`, expiry alone, with which the counters thread
+  drains a backlog; `sweepInterval`, `sweepBatch` and `drainPause` are the
+  thread's constants.
+- `TraceSharedTxState` carries `sharedRevision`, whose growth between two
+  traces is the rate of writes to the shared state.
+
+- The retention queue compares machine words instead of `Integer`
+  picoseconds; the comparisons were a fifth of the sweep's time under load.
+
+- The V2 counters snapshot reads in small transactions: the retired
+  accumulator with the list of live cells, then each cell on its own. One
+  transaction over every peer's cell was restarted by each peer's write.
+  Retiring a peer still moves its counts in the transaction that
+  unregisters it, so every peer is counted exactly once.
+- Exported `snapshotCountersWith`, which takes the transaction runner, and
+  `retirePeerCounters` from `Ouroboros.Network.TxSubmission.Inbound.V2.Registry`.
+
+- The V2 shared tx state's counts are metrics as well as a trace:
+  `TraceSharedTxState` now carries `txSubmission.sharedState.revision`,
+  `txSubmission.sharedState.generation` and one gauge per count of
+  `sharedTxStateCounts` (`activeTxCount`, `retainedTxCount`,
+  `internedTxCount`, `leasedTxCount`, `claimableTxCount`,
+  `totalAttemptCount`, `submittingTxCount`, `doomedTxCount`), emitted
+  when the state changed, at the counters thread's cadence and whatever
+  the trace's severity, so the rate of writes to the shared state and its
+  sizes can be watched without the Debug trace.
+
+- `defaultTxSubmissionConfigV2` requests up to 10 txids per message, the
+  unacknowledged window, instead of 6, so a peer hands over what
+  accumulated between two requests in one exchange; `mkTxDecisionPolicy`
+  sizes the per-peer in-flight limit from it, ten maximal txs.
+
+- The inbound tx-submission (V2) server rejects a `MsgReplyTxs` that
+  carries a txid twice as `ProtocolErrorTxNotRequested`, traced like the
+  other body errors.  The second copy answered no pending key and passed
+  for a late body, which cancelled the omission of a key the peer had left
+  out of the same reply.
+- `ouroboros-network:ouroboros-network-tests-lib`: `Impairment` gains
+  `impairDuplicateBody`, which sends the first body of each non-empty
+  reply twice; the generator draws it among the other impairments.
+
+- A peer's score, which delays its claims, takes a batch's accepted txs
+  off the score the peer had and adds the batch's rejections after: a
+  batch mixing invalid bodies with valid ones penalises the peer, where
+  before up to seven invalid beside three valid netted to nothing at the
+  default decrement.
+
+- `ouroboros-network:ouroboros-network-tests-lib`:
+  `Test.Ouroboros.Network.TxSubmission.Types` exports
+  `blockingTxIdRequest`, the continuation of a server state that is a
+  blocking txid request, for a test that answers it by hand.
+
+- tx-submission V2: a peer that advertises a stuck entry may bump its
+  inflight cap, a bump doubles the cap, and a bumped entry is claimed
+  without the lease's `interTxSpace`.
+
+### Patch
+
+- Document that mini-protocols running at the same time with the same
+  `ConnectionId` run on the same connection, so a connection's mini-protocols
+  can use its `ConnectionId` as the key for the state they share.
+
 <a id='changelog-2.1.1.0'></a>
 ## 2.1.1.0 -- 2026-12-01
 
