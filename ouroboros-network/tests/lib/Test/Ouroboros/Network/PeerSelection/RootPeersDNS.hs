@@ -30,7 +30,7 @@ module Test.Ouroboros.Network.PeerSelection.RootPeersDNS
   ) where
 
 import Control.Applicative (Alternative)
-import Control.Monad (foldM, forever, replicateM_, when)
+import Control.Monad (foldM, forM, forever, replicateM_, when)
 import Data.Bifunctor (bimap)
 import Data.ByteString.Char8 (pack)
 import Data.ByteString.Char8 qualified as BSC
@@ -102,6 +102,10 @@ tests =
     , testGroup "publicRootPeersProvider"
        [ testProperty "resolves domains correctly"
                       prop_public_resolvesDomainsCorrectly
+       ]
+    , testGroup "srvRecordLookupWithTTL"
+       [ testProperty "every target is picked when the weights sum past a Word16"
+                      prop_srv_weighted_pick_wide
        ]
     , testGroup "delayedResource"
        [
@@ -500,7 +504,9 @@ mockDNSActions tracer ofType0 toPeerAddr dnsMapVar dnsTimeoutScript dnsLookupDel
     DNSActions {
       dnsResolverResource,
       dnsAsyncResolverResource,
-      dnsLookupWithTTL = dispatchLookupWithTTL ofType0 mockLookup tracer toPeerAddr
+      dnsLookupWithTTL = dispatchLookupWithTTL ofType0 mockLookup tracer toPeerAddr,
+      dnsLookupSRV     = \kind d conf resolver -> srvTargetsWithTTL tracer kind d (mockLookup resolver conf),
+      dnsLookupIPs     = \kind d conf resolver -> addressLookupsWithTTL tracer ofType0 kind d (mockLookup resolver conf)
     }
  where
    dnsResolverResource      _ = return (Right <$> constantResource ())
@@ -783,6 +789,66 @@ selectDnsResultEvents trace = [(t, r)
 -- | The 'localRootPeersProvider' should use the IP addresses. This property
 -- tests whether local root peer groups contain the IP addresses provided.
 --
+-- | The pick among an SRV name's targets (RFC 2782): only the lowest
+-- priority level is considered; one target there is taken, several are
+-- drawn by weight, a draw in [0, sum] taking the first target, in record
+-- order, whose running sum reaches it. Weights are summed wide: past
+-- 65,535 a 'Word16' sum wraps.
+prop_srv_weighted_pick_wide :: Property
+prop_srv_weighted_pick_wide =
+  forAllShrink genRecs shrinkRecs $ \recs ->
+  -- a hundred generators from one seed: QuickCheck's small first sizes would
+  -- otherwise make the seeds equal
+  forAll (arbitrary :: Gen Int) $ \seed ->
+    let svc = pack "svc"
+        indexed = zip [0 :: Int ..] recs
+        nameOf i = pack ("t" ++ show i ++ ".svc")
+        ipOf i = read ("10.0.0." ++ show (i + 1))
+        addrOf i = toSockAddr (ipOf i, 3001)
+        dnsMap :: MockDNSMap
+        dnsMap = Map.fromList $
+            ((svc, DNS.SRV), Right [ (nameOf i, p, w, 3001) | (i, (p, w)) <- indexed ])
+          : [ ((nameOf i, DNS.A), Left [(ipOf i, 300)]) | (i, _) <- indexed ]
+        picked = runSimOrThrow $ do
+          dnsMapVar <- newTVarIO dnsMap
+          timeouts  <- initScript' (singletonScript (DNSTimeout 10))
+          delays    <- initScript' (singletonScript (DNSLookupDelay 0.01))
+          let actions = mockDNSActions nullTracer LookupReqAOnly (curry toSockAddr)
+                                       dnsMapVar timeouts delays
+          forM draws $ \s -> do
+            r <- dnsLookupWithTTL actions DNSPublicPeer (RelayAccessSRVDomain svc)
+                                  DNS.defaultResolvConf () (mkStdGen s)
+            return [ a | Right as <- [r], (a, _) <- as ]
+        draws = take 100 (randoms (mkStdGen seed) :: [Int])
+        topPrio  = minimum (map fst recs)
+        topLevel = [ (i, fromIntegral w :: Int) | (i, (p, w)) <- indexed, p == topPrio ]
+        wsum     = sum (map snd topLevel)
+        running  = zip (map fst topLevel) (scanl1 (+) (map snd topLevel))
+        pickFor s = case topLevel of
+          [(i, _)] -> i
+          _ -> let x = fst (randomR (0, wsum) (mkStdGen s))
+               in case [ i | (i, c) <- running, c >= x ] of
+                    i : _ -> i
+                    []    -> error "a draw past the sum"
+        expected = [ [addrOf (pickFor s)] | s <- draws ]
+    in checkCoverage
+     $ cover 10 (wsum > 65535) "the top level's weights sum past a Word16"
+     $ cover 10 (length topLevel == 1) "one target at the top level"
+     $ cover 30 (any ((/= topPrio) . fst) recs) "a lower priority level beside the top"
+     $ cover 5 (length topLevel > 1 && any ((== 0) . snd) topLevel) "a zero weight in a drawn level"
+     $ counterexample (show picked)
+     $ picked === expected
+  where
+    genRecs :: Gen [(Word16, Word16)]
+    genRecs = do
+      n <- chooseInt (1, 5)
+      vectorOf n ((,) <$> elements [0, 1, 2] <*> genW)
+    genW = frequency [ (1, pure 0)
+                     , (2, fromIntegral <$> chooseInt (1, 100))
+                     , (5, fromIntegral <$> chooseInt (20000, 65535)) ]
+    -- fewer records, priorities and weights toward zero; never empty
+    shrinkRecs = filter (not . null) . shrinkList shrink
+
 prop_local_preservesIPs :: MockRoots
                         -> Script DNSTimeout
                         -> Script DNSLookupDelay
