@@ -354,6 +354,7 @@ library framework
     Ouroboros.Network.Context
     Ouroboros.Network.Driver
     Ouroboros.Network.Driver.Limits
+    Ouroboros.Network.Driver.Progress
     Ouroboros.Network.Driver.Simple
     Ouroboros.Network.Driver.Stateful
     Ouroboros.Network.Hashable
@@ -588,6 +589,7 @@ test-suite framework-io-tests
   hs-source-dirs: framework/io-tests
   other-modules:
     Test.Ouroboros.Network.Driver
+    Test.Ouroboros.Network.Driver.Progress
     Test.Ouroboros.Network.RawBearer
     Test.Ouroboros.Network.Server.IO
     Test.Ouroboros.Network.Socket
@@ -597,7 +599,9 @@ test-suite framework-io-tests
     base >=4.14 && <4.23,
     bytestring,
     cardano-base:testlib >=0.1.5.0,
+    cborg,
     contra-tracer,
+    deepseq,
     directory,
     formatting,
     io-classes:{io-classes, si-timers, strict-stm},
@@ -605,12 +609,12 @@ test-suite framework-io-tests
     monoidal-synchronisation,
     network,
     network-mux,
-    ouroboros-network:{api, api-tests-lib, framework, framework-tests-lib, tests-lib},
+    ouroboros-network:{api, api-tests-lib, framework, framework-tests-lib, protocols, tests-lib},
     random,
     tasty,
     tasty-quickcheck,
     time,
-    typed-protocols:{typed-protocols, examples, stateful},
+    typed-protocols:{typed-protocols, cborg, examples, stateful},
     with-utf8,
 
   if os(windows)

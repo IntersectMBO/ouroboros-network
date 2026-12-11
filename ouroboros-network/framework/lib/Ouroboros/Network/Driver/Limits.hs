@@ -33,6 +33,8 @@ module Ouroboros.Network.Driver.Limits
   , TraceSendRecv (..)
     -- * Driver utilities
   , driverWithLimits
+  , driverWithLimitsAndObservations
+  , DriverObservation (..)
   , driverWithLimitsRnd
   , annotatedDriverWithLimits
     -- TODO:
@@ -178,6 +180,157 @@ annotatedDriverWithLimits
   -> Channel m bytes
   -> Driver ps pr (Maybe bytes) m
 annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runAnnotator
+
+
+-- | What 'driverWithLimitsAndObservations' reports to its observation
+-- tracer, at fixed points of each receive and send.
+--
+-- Each receive starts with 'RecvStarting' and ends with 'RecvDecoded' or
+-- 'RecvFailed'; 'RecvFailed' also follows a 'RecvDecoded' whose observer
+-- throws.  In between, each wait for input is a 'RecvAwaiting', followed by
+-- a 'RecvChunk' for the non-empty chunk the channel returns.
+--
+-- 'SendReturned' is observed in the sending thread.  In a pipelined peer it
+-- is not ordered with the receive observations, not even with those of the
+-- reply to the same message: the reply can be received before 'send'
+-- returns.
+--
+data DriverObservation ps bytes where
+    -- | 'recvMessage' starts receiving a message in this state.  The decoder
+    -- first gets the input the previous message left over.
+    RecvStarting :: forall ps (st :: ps) bytes.
+                    ActiveState st
+                 => StateToken st
+                 -> Maybe bytes
+                 -> DriverObservation ps bytes
+
+    -- | The decoder needs more input: the driver is about to wait for the
+    -- channel.
+    RecvAwaiting :: DriverObservation ps bytes
+
+    -- | The channel returned this non-empty chunk, which the decoder has not
+    -- seen yet.
+    RecvChunk    :: bytes -> DriverObservation ps bytes
+
+    -- | The message was decoded, passed the size limit and was traced.  These
+    -- bytes are left over for the next message.
+    RecvDecoded  :: Maybe bytes -> DriverObservation ps bytes
+
+    -- | The receive failed with this exception, which the driver rethrows.
+    RecvFailed   :: SomeException -> DriverObservation ps bytes
+
+    -- | The channel's 'send' returned for this message.
+    SendReturned :: AnyMessage ps -> DriverObservation ps bytes
+
+
+-- | 'driverWithLimits' which also reports each receive and send to an
+-- observation tracer: see 'DriverObservation'.
+--
+-- The driver runs the observation tracer synchronously, in its own thread,
+-- with asynchronous exceptions masked.  Only the channel, the codec and the
+-- 'TraceSendRecv' tracer run unmasked.  The failure handler is in place
+-- before 'RecvStarting', and a chunk that was read is always observed.  So
+-- each receive that starts ends in 'RecvDecoded' or 'RecvFailed', even when an
+-- asynchronous exception interrupts it.  An observer that throws fails the
+-- receive or the send; if it throws on 'RecvFailed', its exception replaces
+-- the original one.  An observation tracer that defers or drops observations
+-- loses these guarantees.
+--
+-- An empty read carries no input, so the driver reads again without telling
+-- the observer.  The channel's 'recv' must block until it has input, as
+-- mux's does, rather than keep returning empty input.
+--
+driverWithLimitsAndObservations
+  :: forall ps (pr :: PeerRole) failure bytes m.
+     ( MonadEvaluate m
+     , MonadMask m
+     , ShowProxy ps
+     , forall (st' :: ps) tok. tok ~ StateToken st' => Show tok
+     , NFData failure
+     , Show failure
+     )
+  => Tracer m (TraceSendRecv ps)
+  -> Tracer m (DriverObservation ps bytes)
+  -> TimeoutFn m
+  -> Codec ps failure m bytes
+  -> (bytes -> Bool)
+  -- ^ Test whether a channel chunk is empty. This runs under masking. The
+  -- driver drops a chunk it accepts and reads again, so it must never accept
+  -- a nonempty chunk. A chunk it rejects reaches the observer as 'RecvChunk'
+  -- and then the decoder. Use @const False@ for an identity codec where every
+  -- chunk is a message.
+  -> ProtocolSizeLimits ps bytes
+  -> ProtocolTimeLimits ps
+  -> Channel m bytes
+  -> Driver ps pr (Maybe bytes) m
+driverWithLimitsAndObservations tracer observer timeoutFn
+                                codec@Codec{encode}
+                                nullChunk
+                                sizes times
+                                channel@Channel{send, recv} =
+    Driver { sendMessage   = sendMessageObserved
+           , recvMessage   = recvMessageObserved
+           , initialDState = Nothing
+           }
+  where
+    -- Receive with 'driverWithLimits', over a channel whose reads are
+    -- observed.
+    driver :: Driver ps pr (Maybe bytes) m
+    driver = driverWithLimits tracer timeoutFn codec sizes times
+                              channel { recv = recvObservedChunk }
+      where
+        -- Observe the wait, then read until the channel returns input.  An
+        -- empty read carries no input: read again.  This loop relies on 'recv'
+        -- blocking until it has input, as mux's 'recv' does: a 'recv' that kept
+        -- returning empty input would make it spin.
+        recvObservedChunk :: m (Maybe bytes)
+        recvObservedChunk = mask $ \restore -> do
+          traceWith observer RecvAwaiting
+          let readNonempty = do
+                chunk <- restore recv
+                case chunk of
+                  Just bytes
+                    | nullChunk bytes ->
+                      readNonempty
+
+                    | otherwise -> do
+                      traceWith observer (RecvChunk bytes)
+                      return chunk
+                  Nothing -> return Nothing
+          readNonempty
+
+    sendMessageObserved
+      :: forall (st :: ps) (st' :: ps).
+         StateTokenI st
+      => ActiveState st
+      => WeHaveAgencyProof pr st
+      -> Message ps st st'
+      -> m ()
+    sendMessageObserved !_ msg = do
+      mask $ \restore -> do
+        restore (send (encode msg))
+        traceWith observer (SendReturned (AnyMessage msg))
+      traceWith tracer (TraceSendMsg (AnyMessage msg))
+
+    recvMessageObserved
+      :: forall (st :: ps).
+         StateTokenI st
+      => ActiveState st
+      => TheyHaveAgencyProof pr st
+      -> Maybe bytes
+      -> m (SomeMessage st, Maybe bytes)
+    recvMessageObserved proof trailing =
+        mask $ \restore -> flip catch failed $ do
+          traceWith observer (RecvStarting (stateToken @st) trailing)
+          result@(_, trailing') <-
+            restore (recvMessage driver proof trailing)
+          traceWith observer (RecvDecoded trailing')
+          return result
+      where
+        failed :: SomeException -> m (SomeMessage st, Maybe bytes)
+        failed e = do
+          traceWith observer (RecvFailed e)
+          throwIO e
 
 
 mkDriverWithLimitsRnd

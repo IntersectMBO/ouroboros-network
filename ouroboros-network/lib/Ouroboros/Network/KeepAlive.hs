@@ -7,6 +7,7 @@
 module Ouroboros.Network.KeepAlive
   ( KeepAliveInterval (..)
   , keepAliveClient
+  , keepAliveClientWithRtt
   , keepAliveServer
   , TraceKeepAliveClient (..)
   , module Registry
@@ -15,6 +16,7 @@ module Ouroboros.Network.KeepAlive
 import Control.Concurrent.Class.MonadSTM qualified as Lazy
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (assert)
+import Control.Monad (forM_)
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
 import Control.Tracer (Tracer, traceWith)
@@ -24,7 +26,9 @@ import System.Random (StdGen, random)
 
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 import Ouroboros.Network.DeltaQ
-import Ouroboros.Network.KeepAlive.Registry as Registry
+import Ouroboros.Network.KeepAlive.Registry (tryPublishKeepAliveRtt)
+import Ouroboros.Network.KeepAlive.Registry as Registry hiding
+           (tryPublishKeepAliveRtt)
 import Ouroboros.Network.Protocol.KeepAlive.Client
 import Ouroboros.Network.Protocol.KeepAlive.Server
 import Ouroboros.Network.Protocol.KeepAlive.Type
@@ -52,7 +56,41 @@ keepAliveClient
     -- ^ available from `KeepAliveRegistry`
     -> KeepAliveInterval
     -> KeepAliveClient m ()
-keepAliveClient tracer inRng controlMessageSTM peer dqCtx KeepAliveInterval { keepAliveInterval } =
+keepAliveClient tracer inRng controlMessageSTM peer dqCtx keepAliveInterval =
+  keepAliveClientWithSample tracer inRng controlMessageSTM peer dqCtx
+    (const (pure True)) keepAliveInterval
+
+-- | KeepAlive client which publishes the latest successful raw RTT and its
+-- completion time through a connection-scoped context. GSV smoothing, tracing
+-- and probe cadence retain the behavior of 'keepAliveClient'.
+-- Rationale: @docs/keepalive-rtt.md#observation@.
+keepAliveClientWithRtt
+    :: (MonadTimer m, Ord peer)
+    => Tracer m (TraceKeepAliveClient peer)
+    -> StdGen
+    -> ControlMessageSTM m
+    -> peer
+    -> KeepAliveClientContext peer m
+    -> KeepAliveInterval
+    -> KeepAliveClient m ()
+keepAliveClientWithRtt tracer rng controlMessageSTM peer context =
+  keepAliveClientWithSample tracer rng controlMessageSTM peer
+    (keepAliveGsvContext context) (tryPublishKeepAliveRtt context)
+
+keepAliveClientWithSample
+    :: forall m peer.
+       (MonadTimer m, Ord peer)
+    => Tracer m (TraceKeepAliveClient peer)
+    -> StdGen
+    -> ControlMessageSTM m
+    -> peer
+    -> StrictTVar m (M.Map peer PeerGSV)
+    -> (KeepAliveRtt -> STM m Bool)
+    -- ^ Accept a sample for this registration before updating its GSV.
+    -> KeepAliveInterval
+    -> KeepAliveClient m ()
+keepAliveClientWithSample tracer inRng controlMessageSTM peer dqCtx acceptSample
+                          KeepAliveInterval { keepAliveInterval } =
     let (cookie, rng) = random inRng in
     KeepAliveClient $ do
       startTime <- getMonotonicTime
@@ -74,22 +112,27 @@ keepAliveClient tracer inRng controlMessageSTM peer dqCtx KeepAliveInterval { ke
                  then return Continue
                  else retry
 
+    updateGsv :: PeerGSV -> STM m PeerGSV
+    updateGsv sample = do
+      m <- readTVar dqCtx
+      assert (peer `M.member` m) $ do
+        let (gsv', m') = M.updateLookupWithKey
+                (\_ a -> if sampleTime a == Time 0 -- Ignore the initial dummy value
+                            then Just sample
+                            else Just $ sample <> a
+                ) peer m
+        writeTVar dqCtx m'
+        return $ fromJust gsv'
+
     go :: StdGen -> Time -> m (KeepAliveClientSt m ())
     go rng startTime = do
       endTime <- getMonotonicTime
       let rtt = diffTime endTime startTime
           sample = fromSample startTime endTime payloadSize
-      gsv' <- atomically $ do
-          m <- readTVar dqCtx
-          assert (peer `M.member` m) $ do
-            let (gsv', m') = M.updateLookupWithKey
-                    (\_ a -> if sampleTime a == Time 0 -- Ignore the initial dummy value
-                                then Just sample
-                                else Just $ sample <> a
-                    ) peer m
-            writeTVar dqCtx m'
-            return $ fromJust gsv'
-      traceWith tracer $ AddSample peer rtt gsv'
+      gsv <- atomically $ do
+        active <- acceptSample (KeepAliveRtt rtt endTime)
+        if active then Just <$> updateGsv sample else pure Nothing
+      forM_ gsv $ traceWith tracer . AddSample peer rtt
 
       delayVar <- registerDelay keepAliveInterval
       decision <- atomically (decisionSTM delayVar)
