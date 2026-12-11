@@ -293,7 +293,7 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                tracer
                (observer observerVar)
                timeoutFn
-               (scopedCodec observerVar)
+               (codecFromProgressCodec byteLength observerVar codec)
                nullChunk
                sizes
                times
@@ -319,15 +319,6 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
         recvFailed observerVar err
       SendReturned msg ->
         getMonotonicTime >>= sendReturned msg
-
-    -- Run an observation's part in the receive in progress. The driver
-    -- reports these only between 'RecvStarting' and the end of the receive.
-    withReceive :: StrictTVar m (ObserverState m)
-                -> (CurrentReceive m -> m a)
-                -> m a
-    withReceive observerVar k = do
-      state <- readTVarIO observerVar
-      maybe (throwIO ProgressScopeClosed) k (currentReceive state)
 
     -- Acquire and register the scope of the receive that starts, then check
     -- the retained input and report it with its original read observations.
@@ -435,16 +426,35 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
       forM_ receive $ \CurrentReceive { currentScope } ->
         receiveAbort currentScope err
 
-    -- The codec the driver decodes with: each decoder reports to the emitter
-    -- of the receive in progress, and 'watch' follows it to its reply's end.
-    scopedCodec :: StrictTVar m (ObserverState m)
-                -> Codec ps failure m bytes
-    scopedCodec observerVar = Codec
-      { encode = progressEncode codec
-      , decode = \tok -> withReceive observerVar $ \receive ->
-          progressDecode codec (emit receive) tok >>= watch receive
-      }
+-- | Run an observation's part in the receive in progress. The driver
+-- reports these only between 'RecvStarting' and the end of the receive.
+withReceive :: (MonadSTM m, MonadThrow m)
+            => StrictTVar m (ObserverState m)
+            -> (CurrentReceive m -> m a)
+            -> m a
+withReceive observerVar k = do
+  state <- readTVarIO observerVar
+  maybe (throwIO ProgressScopeClosed) k (currentReceive state)
 
+-- | The codec the driver decodes with: each decoder reports to the emitter
+-- of the receive in progress, and 'watch' follows it to its reply's end.
+codecFromProgressCodec
+  :: forall ps failure m bytes.
+     ( MonadMask m
+     , MonadSTM m
+     , MonadThrow (STM m)
+     )
+  => (bytes -> Word)
+  -- ^ The number of encoded bytes in a chunk.
+  -> StrictTVar m (ObserverState m)
+  -> ProgressCodec ps failure m bytes
+  -> Codec ps failure m bytes
+codecFromProgressCodec byteLength observerVar codec = Codec
+    { encode = progressEncode codec
+    , decode = \tok -> withReceive observerVar $ \receive ->
+        progressDecode codec (emit receive) tok >>= watch receive
+    }
+  where
     -- The emitter bound to a receive: check an element against the limits
     -- and the supplied input before handing it to the scope.
     emit :: CurrentReceive m -> ProgressEmitter m
