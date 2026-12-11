@@ -285,7 +285,7 @@ progressDriverWithLimits
   -> Channel m bytes
   -> m (Driver ps pr (Maybe bytes) m)
 progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
-                         getScope sent channel = do
+                         getScope sendReturned channel = do
     when (chunkLimit == 0) $
       throwIO InvalidProgressChunkBound   -- new ProgressFailure constructor
     observerVar <- newTVarIO (ObserverState Seq.empty Nothing)
@@ -308,17 +308,17 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
              -> Tracer m (DriverObservation ps bytes)
     observer observerVar = mkTracer $ \observation -> case observation of
       RecvStarting tok trailing ->
-        begin observerVar tok trailing
+        recvStarting observerVar tok trailing
       RecvAwaiting ->
         withReceive observerVar (receiveAwaitInput . currentScope)
       RecvChunk chunk ->
-        withReceive observerVar (input chunk)
+        withReceive observerVar (recvChunk chunk)
       RecvDecoded trailing ->
-        withReceive observerVar (complete observerVar trailing)
+        withReceive observerVar (recvDecoded observerVar trailing)
       RecvFailed err ->
-        abort observerVar err
+        recvFailed observerVar err
       SendReturned msg ->
-        getMonotonicTime >>= sent msg
+        getMonotonicTime >>= sendReturned msg
 
     -- Run an observation's part in the receive in progress. The driver
     -- reports these only between 'RecvStarting' and the end of the receive.
@@ -333,14 +333,14 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- the retained input and report it with its original read observations.
     -- The ledger and the protocol limit come first, so nothing that can fail
     -- or be interrupted lies between the scope's acquisition and its
-    -- registration, which hands its cleanup to 'abort'.
-    begin :: forall (st :: ps).
-             ActiveState st
-          => StrictTVar m (ObserverState m)
-          -> StateToken st
-          -> Maybe bytes
-          -> m ()
-    begin observerVar tok trailing = do
+    -- registration, which hands its cleanup to 'recvFailed'.
+    recvStarting :: forall (st :: ps).
+                    ActiveState st
+                 => StrictTVar m (ObserverState m)
+                 -> StateToken st
+                 -> Maybe bytes
+                 -> m ()
+    recvStarting observerVar tok trailing = do
         spans <- retainedSpans <$> readTVarIO observerVar
         let supplied = maybe 0 byteLength trailing
             !protocolBound = sizeLimitForState sizes tok
@@ -387,8 +387,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- read, protect its publication, take its time and publish it, all before
     -- the decoder sees it. 'watch' stops a reply that outgrows its bound
     -- before the driver reads again, so a read adds to at most that bound.
-    input :: bytes -> CurrentReceive m -> m ()
-    input chunk CurrentReceive { currentScope, currentInput } = do
+    recvChunk :: bytes -> CurrentReceive m -> m ()
+    recvChunk chunk CurrentReceive { currentScope, currentInput } = do
       let len = byteLength chunk
       when (len > fromWord32 chunkLimit) $
         throwIO (ProgressInputLimit len chunkLimit)
@@ -403,12 +403,12 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
 
     -- The driver accepted the decoded reply: report its receipt, then close
     -- its receive and retain the observations of the input it left over.
-    complete :: StrictTVar m (ObserverState m)
-             -> Maybe bytes
-             -> CurrentReceive m
-             -> m ()
-    complete observerVar trailing
-             CurrentReceive { currentScope, currentInput } = do
+    recvDecoded :: StrictTVar m (ObserverState m)
+                -> Maybe bytes
+                -> CurrentReceive m
+                -> m ()
+    recvDecoded observerVar trailing
+                CurrentReceive { currentScope, currentInput } = do
       receipt <- atomically $ do
         state <- readTVar currentInput
         case inputPhase state of
@@ -424,8 +424,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- Close the receive in progress and run its abort callback, once.
     -- Without a receive in progress, the scope's acquisition failed: its
     -- provider undid it, and its failure surfaces unchanged.
-    abort :: StrictTVar m (ObserverState m) -> SomeException -> m ()
-    abort observerVar err = do
+    recvFailed :: StrictTVar m (ObserverState m) -> SomeException -> m ()
+    recvFailed observerVar err = do
       receive <- atomically $ do
         state <- readTVar observerVar
         writeTVar observerVar (ObserverState Seq.empty Nothing)
