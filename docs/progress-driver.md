@@ -165,8 +165,9 @@ input. The failure is the tighter bound's: `ExceededSizeLimit`, as with
 before the driver's own size checks, so which failure a reply gets depends
 only on the bounds, never on how the reply was split into reads.
 
-Physical reads have an explicit positive chunk bound matching the caller's
-ingress capacity. Message/element/chunk bounds and the sizes the adapter
+Physical reads have an explicit chunk bound matching the caller's ingress
+capacity. It must be positive and below 1 GiB (`maxChunkBound`); real chunks
+are likely under 1 MiB. Message/element/chunk bounds and the sizes the adapter
 reports use `SizeInBytes`, element counts use `Word32`, and byte offsets, such
 as a `ByteSpan`'s, use `Word`. The protocol limit is a native `Word`, compared
 with the scope's bound before any narrowing. As a reply that outgrows its bound
@@ -174,13 +175,15 @@ fails before the next read, a read adds to at most that bound, so decoder input
 is at most the bound plus one physical chunk. A decoder can read past its
 message's end, so a receive can start with more input than that, left over from
 the previous reply and spanning several reads; it obeys the same bound for that
-reply. Either way it stays under 2^33 bytes. Cumulative and cursor arithmetic
-use `Word`, like `ProtocolSizeLimits`; on a 64-bit `Word` it cannot overflow.
-Subtractions follow a check that they cannot underflow, and narrowing to
-`SizeInBytes` occurs after checking the corresponding bound; a failure reports
-a size beyond `maxBound` as `maxBound`. A read longer than the chunk bound
-fails before any input or progress callback. The adapter has no
-arbitrary-precision counters.
+reply. Either way it stays at most the message bound plus one chunk. Cumulative
+and cursor arithmetic use `Word`, like `ProtocolSizeLimits`. On a 32-bit
+platform the scope's message bound is capped at `maxBound` less the chunk
+bound, over 3 GiB, so that sum fits in `Word` there too; on 64-bit the cap is
+never the tighter bound. Subtractions follow a check that they cannot
+underflow, and narrowing to `SizeInBytes` occurs after checking the
+corresponding bound; a failure reports a size beyond `maxBound` as `maxBound`.
+A read longer than the chunk bound fails before any input or progress callback.
+The adapter has no arbitrary-precision counters.
 
 Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time

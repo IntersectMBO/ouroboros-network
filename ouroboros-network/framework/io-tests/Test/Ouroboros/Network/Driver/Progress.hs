@@ -103,6 +103,8 @@ tests = testGroup "Progress adapter"
         prop_emptyPublication
     , testProperty "shared byte-span annotations slice the element and retain the full input origin"
         prop_byteSpanAnnotations
+    , testProperty "the input-chunk bound is positive and below maxChunkBound"
+        prop_chunkBounds
     , testProperty "bounds near and beyond the Word32 range compare without wrapping"
         prop_fixedWidthBounds
     , testProperty "staged decoding reports each element's exact span once it is complete"
@@ -637,6 +639,25 @@ receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSe
     (message, _) <- recvMessage driver @StBusy ReflServerAgency (initialDState driver)
     case message of
       SomeMessage (MsgResp batch) -> pure batch
+
+-- The driver refuses a zero chunk bound and one of 'maxChunkBound' or more,
+-- before it reads, and accepts the largest bound below it.
+prop_chunkBounds :: Property
+prop_chunkBounds = once $ within timeLimit $ ioProperty $ do
+    rejected <- mapM (\bound -> reply bound >>= \result -> pure $
+                       counterexample (show bound) $
+                       fmap (const ()) result
+                         === Left (Just InvalidProgressChunkBound))
+                     [0, maxChunkBound, maxBound]
+    accepted <- reply (maxChunkBound - 1)
+    pure $ conjoin $ (fmap (const ()) accepted === Right ()) : rejected
+  where
+    reply :: SizeInBytes -> IO (Either (Maybe ProgressFailure) Batch)
+    reply bound = do
+      channel <- fixedInputChannel [encodeReply [1]]
+      either (Left . fromException) Right
+        <$> try (receiveWith batchCodec (pure quietScope) 1024
+                   (fromIntegral bound) (Just 1) channel)
 
 -- Split the input at the given lengths; a zero length makes an empty read.
 splitAtCuts :: [Int] -> BL.ByteString -> [BL.ByteString]

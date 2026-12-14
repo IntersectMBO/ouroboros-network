@@ -25,11 +25,12 @@ module Ouroboros.Network.Driver.Progress
   , ProgressCodec (..)
   , ProgressFailure (..)
   , progressDriverWithLimits
+  , maxChunkBound
   ) where
 
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.DeepSeq (NFData)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, unless)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Tracer (Tracer, mkTracer)
@@ -166,7 +167,8 @@ data ProgressFailure
   | ProgressBeyondInput !Word !Word
   | ProgressMessageLimit !SizeInBytes !SizeInBytes
     -- ^ The bytes known to belong to the message when it was stopped, which
-    -- depend on how it was split into reads, and the scope's message bound.
+    -- depend on how it was split into reads, and the scope's message bound,
+    -- capped on a 32-bit platform at 'maxBound' less the input-chunk bound.
   | ProgressElementLimit !SizeInBytes !SizeInBytes
   | ProgressCountLimit !Word32
   | ProgressInputLimit !SizeInBytes !SizeInBytes
@@ -174,6 +176,7 @@ data ProgressFailure
   | InvalidProgressTrailing
   | ProgressScopeClosed
   | InvalidProgressChunkBound
+    -- ^ An input-chunk bound which is zero or at least 'maxChunkBound'.
   deriving (Eq, Show)
 
 instance Exception ProgressFailure
@@ -212,10 +215,8 @@ data InputState = InputState
     -- previous reply, then each read. A read starts only while this is at
     -- most 'currentBound', so it stays at most the larger of the retained
     -- input and 'currentBound' plus one chunk. The retained input obeys the
-    -- same bound for the previous reply, so with 'SizeInBytes' bounds and
-    -- chunks the count stays under 2^33 and cannot overflow a 64-bit 'Word'.
-    -- On a 32-bit platform 'recvChunk' stops a reply whose read would carry
-    -- it past 'maxBound'.
+    -- same bound for the previous reply. 'currentBound' is at most 'maxBound'
+    -- less the chunk bound, so the count cannot overflow 'Word'.
   , cursorOffset  :: !Word
     -- ^ Processed prefix whose span metadata was discarded.
   , cursorTime    :: !(Maybe Time)
@@ -280,6 +281,9 @@ progressDriverWithLimits
   -> ProtocolTimeLimits ps
   -> SizeInBytes
   -- ^ Maximum bytes in one physical input chunk, matching the ingress budget.
+  -- It must be positive and less than 'maxChunkBound'. On a 32-bit platform
+  -- a message may then be up to 'maxBound' less this bound, over 3 GiB;
+  -- see 'ProgressMessageLimit'.
   -> (forall (st :: ps). StateToken st -> m (ReceiveScope m))
   -- ^ Acquire the scope for the message this receiver is about to decode.
   -- A pipelined client installs its next FIFO request's scope before
@@ -294,8 +298,8 @@ progressDriverWithLimits
   -> m (Driver ps pr (Maybe bytes) m)
 progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                          getScope sendReturned channel = do
-    when (chunkLimit == 0) $
-      throwIO InvalidProgressChunkBound   -- new ProgressFailure constructor
+    unless (0 < chunkLimit && chunkLimit < maxChunkBound) $
+      throwIO InvalidProgressChunkBound
     observerVar <- newTVarIO (ObserverState 0 Seq.empty Nothing)
     return $ driverWithLimitsAndObservations
                tracer
@@ -309,6 +313,11 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
   where
     byteLength :: bytes -> Word
     byteLength = dataSize sizes
+
+    -- The largest message bound which leaves room in 'Word' for one more
+    -- chunk. It caps the scope's bound only on a 32-bit platform.
+    messageCap :: Word
+    messageCap = maxBound - fromSizeInBytes chunkLimit
 
     -- Run each driver observation's part of the receive in progress, or
     -- observe a send.
@@ -368,7 +377,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                   scope
                   scopeBound
                   (\n -> toException
-                           (ProgressMessageLimit (toSizeInBytes n) scopeLimit))
+                           (ProgressMessageLimit (toSizeInBytes n)
+                                                 (toSizeInBytes scopeBound)))
                   inputVar
             | otherwise =
                 CurrentReceive
@@ -377,30 +387,20 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                   (const (toException (ExceededSizeLimit tok)))
                   inputVar
           where
-            scopeLimit :: SizeInBytes
-            scopeLimit = progressMessageBytes (receiveLimits scope)
-
             scopeBound :: Word
-            scopeBound = fromSizeInBytes scopeLimit
+            scopeBound =
+              min (fromSizeInBytes (progressMessageBytes (receiveLimits scope)))
+                  messageCap
 
     -- A nonempty chunk the channel returned: check that it fits one physical
     -- read, protect its publication, take its time and publish it, all before
     -- the decoder sees it. 'watch' stops a reply that outgrows its bound
     -- before the driver reads again, so a read adds to at most that bound.
     recvChunk :: bytes -> CurrentReceive m -> m ()
-    recvChunk chunk CurrentReceive { currentScope, currentOversize
-                                   , currentInput } = do
+    recvChunk chunk CurrentReceive { currentScope, currentInput } = do
       let len = byteLength chunk
-      when (len > fromSizeInBytes chunkLimit) $
+      unless (len <= fromSizeInBytes chunkLimit) $
         throwIO (ProgressInputLimit (toSizeInBytes len) chunkLimit)
-      -- A read starts only while the count is at most 'currentBound', so on
-      -- a 64-bit platform it stays under 2^33. On a 32-bit platform a read
-      -- can carry it past 'maxBound', and the reply is then longer than
-      -- 'currentBound'. Stopping it here keeps every count and offset in
-      -- range.
-      supplied <- suppliedBytes <$> readTVarIO currentInput
-      when (len > maxBound - supplied) $
-        throwIO (currentOversize maxBound)
       receiveInputStarting currentScope
       observedAt <- getMonotonicTime
       let observation = InputObservation (fromIntegral len) observedAt
@@ -549,6 +549,11 @@ codecFromProgressCodec byteLength observerVar codec = Codec
     receiving state = case inputPhase state of
       Receiving -> return ()
       _         -> throwSTM ProgressScopeClosed
+
+-- | The input-chunk bound must be less than 1 GiB. Real chunks are far
+-- smaller.
+maxChunkBound :: SizeInBytes
+maxChunkBound = 2 ^ (30 :: Int)
 
 -- | Widen a size. Lossless: 'Word' has at least 32 bits.
 fromSizeInBytes :: SizeInBytes -> Word
