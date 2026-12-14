@@ -5,12 +5,12 @@ Uncomment the section that is right (remove the HTML comment wrapper).
 For top level release notes, leave all the headers commented out.
 -->
 
-<!--
 ### Breaking
 
-- A bullet item for the Breaking category.
-
--->
+- `KeepAliveRegistry` has a new field, `rttRegistry`, which holds the raw RTT
+  readers of live KeepAlive registrations. Code which builds a
+  `KeepAliveRegistry` with its constructor must add it; use
+  `newKeepAliveRegistry`.
 
 ### Non-Breaking
 
@@ -18,10 +18,24 @@ For top level release notes, leave all the headers commented out.
   `Ouroboros.Network.Driver.Limits`: a `driverWithLimits` which also reports
   the start, input waits, chunks, end and failure of each receive, and the
   return of each send, to an observation tracer.
+- Added `Ouroboros.Network.Driver.Progress`: `progressDriverWithLimits` is a
+  `driverWithLimits` which reports each receive's reads, its decoded elements
+  with their byte spans, and its message's receipt to a `ReceiveScope`, under
+  per-scope message, element, element-count and input-chunk bounds.
+  `Ouroboros.Network.Driver.Progress.CBOR` builds its `ProgressCodec` from CBOR
+  decoders with `mkProgressCodecCborLazyBS`.
+- Added `keepAliveClientWithRtt` and `bracketKeepAliveClientWithRtt` to
+  `Ouroboros.Network.KeepAlive`: a KeepAlive client which also publishes the
+  latest raw RTT of its connection. Consumers read it with
+  `lookupKeepAliveRtt` and `readKeepAliveRtt`. The bracket takes the
+  connection's `ExpandedInitiatorContext`, and the client ends once its
+  registration is retired.
+- `keepAliveClient` no longer updates or traces the GSV for a response which
+  arrives after its control message returned `Terminate`.
+- `WithByteSpan` in `Ouroboros.Network.Protocol.Codec.Utils` derives `Eq` and
+  `Show`.
 
-<!--
 ### Patch
 
-- A bullet item for the Patch category.
-
--->
+- `ouroboros-network:tests-lib`: the diffusion test node keys its BlockFetch,
+  KeepAlive and candidate-chain registries by `ConnectionId`.
