@@ -209,7 +209,9 @@ data InputState = InputState
     -- most 'currentBound', so it stays at most the larger of the retained
     -- input and 'currentBound' plus one chunk. The retained input obeys the
     -- same bound for the previous reply, so with 'Word32' bounds and chunks
-    -- the count stays under 2^33 and cannot overflow a 64-bit 'Word'.
+    -- the count stays under 2^33 and cannot overflow a 64-bit 'Word'. On a
+    -- 32-bit platform 'recvChunk' stops a reply whose read would carry it
+    -- past 'maxBound'.
   , cursorOffset  :: !Word
     -- ^ Processed prefix whose span metadata was discarded.
   , cursorTime    :: !(Maybe Time)
@@ -379,10 +381,19 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     -- the decoder sees it. 'watch' stops a reply that outgrows its bound
     -- before the driver reads again, so a read adds to at most that bound.
     recvChunk :: bytes -> CurrentReceive m -> m ()
-    recvChunk chunk CurrentReceive { currentScope, currentInput } = do
+    recvChunk chunk CurrentReceive { currentScope, currentOversize
+                                   , currentInput } = do
       let len = byteLength chunk
       when (len > fromWord32 chunkLimit) $
         throwIO (ProgressInputLimit len chunkLimit)
+      -- A read starts only while the count is at most 'currentBound', so on
+      -- a 64-bit platform it stays under 2^33. On a 32-bit platform a read
+      -- can carry it past 'maxBound', and the reply is then longer than
+      -- 'currentBound'. Stopping it here keeps every count and offset in
+      -- range.
+      supplied <- suppliedBytes <$> readTVarIO currentInput
+      when (len > maxBound - supplied) $
+        throwIO (currentOversize maxBound)
       receiveInputStarting currentScope
       observedAt <- getMonotonicTime
       let observation = InputObservation (fromIntegral len) observedAt
