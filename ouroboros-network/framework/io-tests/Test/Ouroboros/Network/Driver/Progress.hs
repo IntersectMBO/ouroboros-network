@@ -18,7 +18,7 @@ import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (forM, replicateM, unless, void, when)
 import Control.Monad.Class.MonadAsync (cancel, concurrently, link, withAsync)
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time, getMonotonicTime)
-import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
+import Control.Monad.Class.MonadTimer.SI (threadDelay)
 import Control.Tracer (Tracer, mkTracer, nullTracer)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -58,61 +58,59 @@ import Test.Tasty.QuickCheck (testProperty)
 
 tests :: TestTree
 tests = testGroup "Progress adapter"
-    [ testProperty "complete elements precede the tail and retain their scope" $
-        once $ ioProperty $ bounded fragmented
-    , testProperty "coalesced replies retain separate scopes and original byte spans" $
-        once $ ioProperty $ bounded coalesced
-    , testProperty "strict byte input preserves fragmented messages and buffered reply times" $
-        once $ ioProperty $ bounded strictByteInput
-    , testProperty "the driver preserves and republishes read times across trailing replies" $
-        once $ ioProperty $ bounded trailingReadTimes
-    , testProperty "input a decoder read ahead may span reads and exceed one chunk" $
-        once $ ioProperty $ bounded lookaheadTrailing
-    , testProperty "blocked sends are timestamped only after send returns" $
-        once $ ioProperty $ bounded blockedSend
-    , testProperty "a malformed tail aborts the original scope after useful progress" $
-        once $ ioProperty $ bounded malformedTail
-    , testProperty "generated fragmentation and empty chunks preserve elements and messages" $
-        forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (fragmentation cuts)
-    , testProperty "message, protocol, element, count and input bounds precede callbacks" $
-        once $ ioProperty $ bounded progressLimits
-    , testProperty "an oversized reply fails with its tighter bound's failure however it is split" $
-        forAll (listOf (chooseInt (0, 8))) $ \cuts -> ioProperty $ bounded (oversizedSplits cuts)
-    , testProperty "a reply that outgrows its scope's bound fails before the next read" $
-        once $ ioProperty $ bounded outgrownReply
-    , testProperty "a failed scope acquisition surfaces unchanged and aborts nothing" $
-        once $ ioProperty $ bounded scopeFailure
-    , testProperty "invalid and unobserved ranges cannot reach the consumer" $
-        once $ ioProperty $ bounded invalidRanges
-    , testProperty "callback exceptions abort once while retaining accepted prefixes" $
-        once $ ioProperty $ bounded callbackFailures
-    , testProperty "async interruption cleans up every receive boundary once" $
-        once $ ioProperty $ bounded asyncBoundaries
-    , testProperty "the existing fatal timeout aborts a stalled response" $
-        once $ ioProperty $ bounded fatalTimeout
-    , testProperty "a retained emitter cannot revive a completed scope" $
-        once $ ioProperty $ bounded lateEmitter
-    , testProperty "cancelling a blocked send produces no completion observation" $
-        once $ ioProperty $ bounded cancelledSend
-    , testProperty "no-element contexts retain final messages and terminal accounting" $
-        once $ ioProperty $ bounded noElementProgress
-    , testProperty "input and await hooks bracket fragmented decoding" $
-        once $ ioProperty $ bounded inputBoundaries
-    , testProperty "empty reads and EOF never acquire input-publication protection" $
-        once $ ioProperty $ bounded emptyPublication
-    , testProperty "shared byte-span annotations slice the element and retain the full input origin" $
-        once $ property byteSpanAnnotations
-    , testProperty "bounds near and beyond the Word32 range compare without wrapping" $
-        once $ ioProperty $ bounded fixedWidthBounds
+    [ testProperty "complete elements precede the tail and retain their scope"
+        prop_fragmented
+    , testProperty "coalesced replies retain separate scopes and original byte spans"
+        prop_coalesced
+    , testProperty "strict byte input preserves fragmented messages and buffered reply times"
+        prop_strictByteInput
+    , testProperty "the driver preserves and republishes read times across trailing replies"
+        prop_trailingReadTimes
+    , testProperty "input a decoder read ahead may span reads and exceed one chunk"
+        prop_lookaheadTrailing
+    , testProperty "blocked sends are timestamped only after send returns"
+        prop_blockedSend
+    , testProperty "a malformed tail aborts the original scope after useful progress"
+        prop_malformedTail
+    , testProperty "generated fragmentation and empty chunks preserve elements and messages"
+        prop_fragmentation
+    , testProperty "message, protocol, element, count and input bounds precede callbacks"
+        prop_progressLimits
+    , testProperty "an oversized reply fails with its tighter bound's failure however it is split"
+        prop_oversizedSplits
+    , testProperty "a reply that outgrows its scope's bound fails before the next read"
+        prop_outgrownReply
+    , testProperty "a failed scope acquisition surfaces unchanged and aborts nothing"
+        prop_scopeFailure
+    , testProperty "invalid and unobserved ranges cannot reach the consumer"
+        prop_invalidRanges
+    , testProperty "callback exceptions abort once while retaining accepted prefixes"
+        prop_callbackFailures
+    , testProperty "async interruption cleans up every receive boundary once"
+        prop_asyncBoundaries
+    , testProperty "the existing fatal timeout aborts a stalled response"
+        prop_fatalTimeout
+    , testProperty "a retained emitter cannot revive a completed scope"
+        prop_lateEmitter
+    , testProperty "cancelling a blocked send produces no completion observation"
+        prop_cancelledSend
+    , testProperty "no-element contexts retain final messages and terminal accounting"
+        prop_noElementProgress
+    , testProperty "input and await hooks bracket fragmented decoding"
+        prop_inputBoundaries
+    , testProperty "empty reads and EOF never acquire input-publication protection"
+        prop_emptyPublication
+    , testProperty "shared byte-span annotations slice the element and retain the full input origin"
+        prop_byteSpanAnnotations
+    , testProperty "bounds near and beyond the Word32 range compare without wrapping"
+        prop_fixedWidthBounds
     , testProperty "staged decoding reports each element's exact span once it is complete"
         prop_elementSpans
     ]
-  where
-    bounded action = do
-      result <- timeout 5 action
-      pure $ case result of
-        Nothing -> counterexample "progress probe timed out" False
-        Just p  -> p
+
+-- Each IO property must finish within five seconds.
+timeLimit :: Int
+timeLimit = 5000000 -- microseconds
 
 newtype Batch = Batch [Word]
   deriving (Eq, Show)
@@ -216,8 +214,8 @@ runFixture getObserver install channel = withTimeoutSerial $ \timeoutFn -> do
     unless (maybe True BL.null trailing) $ fail "unexpected final trailing input"
     pure result
 
-fragmented :: IO Property
-fragmented = do
+prop_fragmented :: Property
+prop_fragmented = once $ within timeLimit $ ioProperty $ do
     input <- newTQueueIO
     events <- newTVarIO []
     installed <- newTVarIO (\_ _ _ -> pure ())
@@ -264,8 +262,8 @@ fragmented = do
       , replies === [Batch [24, 25], Batch [3]]
       ]
 
-coalesced :: IO Property
-coalesced = do
+prop_coalesced :: Property
+prop_coalesced = once $ within timeLimit $ ioProperty $ do
     -- Encode 1 with a longer valid CBOR representation, so its element ends at
     -- byte 5 rather than 4. Both replies arrive through one channel read.
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
@@ -294,8 +292,8 @@ coalesced = do
 -- Exercise another byte representation through the same staged CBOR codec.
 -- Conversion belongs to the fixture: the driver only sees strict input and
 -- must return strict trailing bytes without changing messages or read times.
-strictByteInput :: IO Property
-strictByteInput = withTimeoutSerial $ \timeoutFn -> do
+prop_strictByteInput :: Property
+prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial $ \timeoutFn -> do
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
         second = encodeReply [7, 8]
         wire = BL.toStrict (first <> second)
@@ -416,8 +414,8 @@ receiveBytes n channel
         Nothing -> fail "unexpected EOF"
         Just bytes -> receiveBytes (n - BL.length bytes) channel
 
-trailingReadTimes :: IO Property
-trailingReadTimes = do
+prop_trailingReadTimes :: Property
+prop_trailingReadTimes = once $ within timeLimit $ ioProperty $ do
     installed <- newTVarIO quietScope
     events <- newTVarIO []
     terminals <- newTVarIO []
@@ -492,8 +490,8 @@ trailingReadTimes = do
 -- leaves over then spans several reads and can exceed one chunk, although
 -- every read fits the chunk bound. The next reply starts from all of it, with
 -- the observations of both reads.
-lookaheadTrailing :: IO Property
-lookaheadTrailing = withTimeoutSerial $ \timeoutFn -> do
+prop_lookaheadTrailing :: Property
+prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSerial $ \timeoutFn -> do
     let -- Eight bytes: the four of the first reply and four of the second.
         (firstRead, secondRead) =
           BL.splitAt 8 (encodeReply [1] <> encodeReply [24, 25, 26])
@@ -531,8 +529,8 @@ lookaheadTrailing = withTimeoutSerial $ \timeoutFn -> do
         pure $ DecodeDone message (Just (rest <> maybe BL.empty id input))
     readAhead step = pure step
 
-blockedSend :: IO Property
-blockedSend = do
+prop_blockedSend :: Property
+prop_blockedSend = once $ within timeLimit $ ioProperty $ do
     gate <- newEmptyTMVarIO
     attemptedSecond <- newEmptyTMVarIO
     returnedFirst <- newEmptyTMVarIO
@@ -585,8 +583,8 @@ blockedSend = do
       , property (a < releasedAt && releasedAt <= b && b <= returnedAt)
       ]
 
-malformedTail :: IO Property
-malformedTail = do
+prop_malformedTail :: Property
+prop_malformedTail = once $ within timeLimit $ ioProperty $ do
     progress <- newTVarIO []
     terminals <- newTVarIO []
     aborted <- newTVarIO []
@@ -645,8 +643,9 @@ splitAtCuts [] bytes = [bytes]
 splitAtCuts (n : ns) bytes = let (a, b) = BL.splitAt (fromIntegral n) bytes
                              in a : splitAtCuts ns b
 
-fragmentation :: [Int] -> IO Property
-fragmentation cuts = do
+prop_fragmentation :: Property
+prop_fragmentation =
+    forAll (listOf (chooseInt (0, 8))) $ \cuts -> within timeLimit $ ioProperty $ do
     let wire = encodeReply [24, 25] <> encodeReply [1]
     channel <- fixedInputChannel (BL.empty : splitAtCuts cuts wire)
     installed <- newTVarIO (\_ _ _ -> pure ())
@@ -730,8 +729,8 @@ checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
   where
     wire = encodeReply [24, 25] <> encodeReply [3]
 
-progressLimits :: IO Property
-progressLimits = conjoin <$> sequence
+prop_progressLimits :: Property
+prop_progressLimits = once $ within timeLimit $ ioProperty $ conjoin <$> sequence
     [ checkReceiveFailure batchCodec (ProgressLimits 4 512 8) 1024 4096
         (failsWith $ ProgressMessageLimit 5 4) []
     , checkReceiveFailure batchCodec (ProgressLimits 1024 512 8) 6 4096
@@ -749,15 +748,17 @@ progressLimits = conjoin <$> sequence
 -- An oversized reply fails with the failure of the tighter of the scope's
 -- message bound and the protocol limit, whatever the reads. The protocol
 -- limit wins a tie. Both bounds admit the first element and stop the second.
-oversizedSplits :: [Int] -> IO Property
-oversizedSplits cuts = conjoin <$> sequence
-    [ failsAs (ProgressLimits 1024 512 8) 5 exceedsSizeLimit
-    , failsAs (ProgressLimits 6 512 8) 5 exceedsSizeLimit
-    , failsAs (ProgressLimits 5 512 8) 5 exceedsSizeLimit
-    , failsAs (ProgressLimits 5 512 8) 6 (exceedsScopeBound 5)
-    , failsAs (ProgressLimits 5 512 8) 1024 (exceedsScopeBound 5) ]
+prop_oversizedSplits :: Property
+prop_oversizedSplits =
+    forAll (listOf (chooseInt (0, 8))) $ \cuts -> within timeLimit $ ioProperty $
+      conjoin <$> sequence
+        [ failsAs cuts (ProgressLimits 1024 512 8) 5 exceedsSizeLimit
+        , failsAs cuts (ProgressLimits 6 512 8) 5 exceedsSizeLimit
+        , failsAs cuts (ProgressLimits 5 512 8) 5 exceedsSizeLimit
+        , failsAs cuts (ProgressLimits 5 512 8) 6 (exceedsScopeBound 5)
+        , failsAs cuts (ProgressLimits 5 512 8) 1024 (exceedsScopeBound 5) ]
   where
-    failsAs limits protocolLimit expected = do
+    failsAs cuts limits protocolLimit expected = do
       channel <- fixedInputChannel $
         splitAtCuts cuts (encodeReply [24, 25] <> encodeReply [3])
       outcome <- receiveOutcome batchCodec limits protocolLimit 4096 (Just 1) channel
@@ -766,8 +767,8 @@ oversizedSplits cuts = conjoin <$> sequence
 
 -- A partial reply which already exceeds its scope's bound fails as soon as
 -- its decoder asks for more input, rather than waiting for it.
-outgrownReply :: IO Property
-outgrownReply = do
+prop_outgrownReply :: Property
+prop_outgrownReply = once $ within timeLimit $ ioProperty $ do
     readCount <- newTVarIO (0 :: Int)
     let stalled = Channel
           { send = const $ pure ()
@@ -792,8 +793,8 @@ outgrownReply = do
 
 -- A failing scope provider has undone its own acquisition. Its exception
 -- surfaces unchanged, before any read, and no scope is aborted.
-scopeFailure :: IO Property
-scopeFailure = do
+prop_scopeFailure :: Property
+prop_scopeFailure = once $ within timeLimit $ ioProperty $ do
     readCount <- newTVarIO (0 :: Int)
     let failure = userError "no scope for this reply"
         channel = Channel
@@ -806,8 +807,8 @@ scopeFailure = do
     reads' <- readTVarIO readCount
     pure $ conjoin [ fmap (const ()) result === Left failure, reads' === 0 ]
 
-invalidRanges :: IO Property
-invalidRanges = fmap conjoin . sequence $
+prop_invalidRanges :: Property
+prop_invalidRanges = once $ within timeLimit $ ioProperty $ fmap conjoin . sequence $
     [ checkReceiveFailure (rewritingCodec (const (ByteSpan 3 99)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
       -- The second element, 25, starts at byte 5.
@@ -831,8 +832,8 @@ invalidRanges = fmap conjoin . sequence $
       checkReceiveFailure (rewritingCodec (const (ByteSpan 3 end)))
         (ProgressLimits maxBound maxBound maxBound) protocolLimit 4096 expected []
 
-callbackFailures :: IO Property
-callbackFailures = conjoin <$> forM ["start", "input-start", "input", "progress", "terminal"] (\phase -> do
+prop_callbackFailures :: Property
+prop_callbackFailures = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["start", "input-start", "input", "progress", "terminal"] (\phase -> do
     values <- newTVarIO []
     aborted <- newTVarIO (0 :: Int)
     let reject at = when (phase == at) (throwIO $ userError "consumer rejected input")
@@ -854,8 +855,8 @@ callbackFailures = conjoin <$> forM ["start", "input-start", "input", "progress"
       , accepted === case phase of "progress" -> [0]; "terminal" -> [0, 1]; _ -> []
       , property $ case result of Left _ -> True; Right _ -> False ])
 
-asyncBoundaries :: IO Property
-asyncBoundaries = conjoin <$> forM ["start", "input-start", "input", "await", "progress", "terminal"] (\phase -> do
+prop_asyncBoundaries :: Property
+prop_asyncBoundaries = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["start", "input-start", "input", "await", "progress", "terminal"] (\phase -> do
     entered <- newEmptyTMVarIO
     blocked <- newEmptyTMVarIO
     values <- newTVarIO []
@@ -885,8 +886,8 @@ asyncBoundaries = conjoin <$> forM ["start", "input-start", "input", "await", "p
       [ aborts === 1, terminals === 0
       , accepted === case phase of "progress" -> [0]; "terminal" -> [0, 1]; _ -> [] ])
 
-fatalTimeout :: IO Property
-fatalTimeout = do
+prop_fatalTimeout :: Property
+prop_fatalTimeout = once $ within timeLimit $ ioProperty $ do
     aborted <- newTVarIO (0 :: Int)
     blocked <- newEmptyTMVarIO
     let scope = quietScope { receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1) }
@@ -899,8 +900,8 @@ fatalTimeout = do
           Left err -> case fromException err of Just ExceededTimeLimit{} -> True; _ -> False
           Right _ -> False ]
 
-lateEmitter :: IO Property
-lateEmitter = do
+prop_lateEmitter :: Property
+prop_lateEmitter = once $ within timeLimit $ ioProperty $ do
     saved <- newTVarIO Nothing
     values <- newTVarIO []
     let codec = withEmitter $ \emit -> do
@@ -915,8 +916,8 @@ lateEmitter = do
     pure $ counterexample (show (result :: Either ProgressFailure (), accepted)) $
       conjoin [result === Left ProgressScopeClosed, accepted === [0]]
 
-cancelledSend :: IO Property
-cancelledSend = do
+prop_cancelledSend :: Property
+prop_cancelledSend = once $ within timeLimit $ ioProperty $ do
     entered <- newEmptyTMVarIO
     blocked <- newEmptyTMVarIO
     observations <- newTVarIO []
@@ -932,8 +933,8 @@ cancelledSend = do
     observed <- atomically $ readTVar observations
     pure $ observed === []
 
-noElementProgress :: IO Property
-noElementProgress = do
+prop_noElementProgress :: Property
+prop_noElementProgress = once $ within timeLimit $ ioProperty $ do
     receipts <- newTVarIO []
     let codec = withEmitter (\_ -> pure (\_ -> pure ()))
         scope = quietScope
@@ -945,8 +946,8 @@ noElementProgress = do
     observed <- atomically $ readTVar receipts
     pure $ conjoin [observed === [5], batch === Batch [1, 2]]
 
-inputBoundaries :: IO Property
-inputBoundaries = do
+prop_inputBoundaries :: Property
+prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
     events <- newTVarIO []
     inputTimes <- newTVarIO []
     terminalTimes <- newTVarIO []
@@ -985,8 +986,8 @@ inputBoundaries = do
           ([first, lastInput], [terminal]) -> first <= lastInput && lastInput == terminal
           _ -> False ]
 
-emptyPublication :: IO Property
-emptyPublication = do
+prop_emptyPublication :: Property
+prop_emptyPublication = once $ within timeLimit $ ioProperty $ do
     started <- newTVarIO (0 :: Int)
     aborted <- newTVarIO (0 :: Int)
     let scope = quietScope
@@ -1000,8 +1001,8 @@ emptyPublication = do
       [ starts === 0, aborts === 1
       , property $ case result of Left _ -> True; Right _ -> False ]
 
-byteSpanAnnotations :: Property
-byteSpanAnnotations =
+prop_byteSpanAnnotations :: Property
+prop_byteSpanAnnotations = once $
     let bytes = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
         annotated = Utils.WithByteSpan (id, 3, 5)
         Utils.WithBytes original decoded = Utils.runWithByteSpan bytes annotated
@@ -1014,8 +1015,8 @@ maxWord32 = fromIntegral (maxBound :: Word32)
 -- Always check the native Word maximum. On wider platforms, also check a
 -- protocol limit just above the Word32 range. Narrowing it to Word32 would
 -- wrap it to 5 and reject this seven-byte reply.
-fixedWidthBounds :: IO Property
-fixedWidthBounds = conjoin <$> mapM receiveWithin protocolLimits
+prop_fixedWidthBounds :: Property
+prop_fixedWidthBounds = once $ within timeLimit $ ioProperty $ conjoin <$> mapM receiveWithin protocolLimits
   where
     protocolLimits = maxBound : [2 ^ (32 :: Int) + 5 | maxBound > maxWord32]
 
@@ -1108,69 +1109,74 @@ replyLength = fromIntegral . BL.length . encodeReply
 -- 'mkProgressCodecCborLazyBS'. The decoder must report one span per element,
 -- in order, covering exactly that element's encoding, and must report it while
 -- the read that completes the element is being decoded.
-prop_elementSpans :: ChunkedReply -> Property
-prop_elementSpans reply@ChunkedReply { chunkedValues = values } =
-    tabulate "element widths" (map (show . byteLength) encoded) $
-    cover 50 (any splitAcrossReads expected) "an element split across reads" $
-    cover 10 (0 `elem` chunkedReads reply) "an empty read" $
-    ioProperty $ do
-      -- Bytes supplied before the read being decoded, and including it.
-      supplied <- newIORef (0, 0)
-      reported <- newIORef []
-      let emit byteSpan = do
-            during <- readIORef supplied
-            modifyIORef' reported ((byteSpan, during) :)
-      result <- progressDecode unboundedCodec emit SingBusy >>= feed supplied chunks
-      spans <- reverse <$> readIORef reported
-      pure $ counterexample (show (chunks, spans)) $ conjoin
-        [ result === Right (values, True)
-        , map fst spans === expected
-        , map (slice message . fst) spans === encoded
-          -- Reported as soon as the element is complete, not later.
-        , conjoin [ counterexample (show (byteSpan, during)) $
-                      before < spanEnd byteSpan && spanEnd byteSpan <= after
-                  | (byteSpan, during@(before, after)) <- spans ]
-        ]
+prop_elementSpans :: Property
+prop_elementSpans = property $ within timeLimit . elementSpans
   where
-    message  = encodeReply values
-    encoded  = map (CBOR.toLazyByteString . CBOR.encodeWord) values
-    envelope = byteLength message - sum (map byteLength encoded)
-    offsets  = scanl (+) envelope (map byteLength encoded)
-    expected = zipWith ByteSpan offsets (drop 1 offsets)
-    chunks   = chunkedBytes reply
+    elementSpans :: ChunkedReply -> Property
+    elementSpans reply@ChunkedReply { chunkedValues = values } =
+        tabulate "element widths" (map (show . byteLength) encoded) $
+        cover 50 (any splitAcrossReads expected) "an element split across reads" $
+        cover 10 (0 `elem` chunkedReads reply) "an empty read" $
+        ioProperty $ do
+          -- Bytes supplied before the read being decoded, and including it.
+          supplied <- newIORef (0, 0)
+          reported <- newIORef []
+          let emit byteSpan = do
+                during <- readIORef supplied
+                modifyIORef' reported ((byteSpan, during) :)
+          result <- progressDecode unboundedCodec emit SingBusy >>= feed supplied chunks
+          spans <- reverse <$> readIORef reported
+          pure $ counterexample (show (chunks, spans)) $ conjoin
+            [ result === Right (values, True)
+            , map fst spans === expected
+            , map (slice message . fst) spans === encoded
+              -- Reported as soon as the element is complete, not later.
+            , conjoin [ counterexample (show (byteSpan, during)) $
+                          before < spanEnd byteSpan && spanEnd byteSpan <= after
+                      | (byteSpan, during@(before, after)) <- spans ]
+            ]
+      where
+        message  = encodeReply values
+        encoded  = map (CBOR.toLazyByteString . CBOR.encodeWord) values
+        envelope = byteLength message - sum (map byteLength encoded)
+        offsets  = scanl (+) envelope (map byteLength encoded)
+        expected = zipWith ByteSpan offsets (drop 1 offsets)
+        chunks   = chunkedBytes reply
 
-    -- Where one read ends and the next begins.
-    boundaries :: [Word]
-    boundaries = scanl1 (+) (map fromIntegral (chunkedReads reply))
+        -- Where one read ends and the next begins.
+        boundaries :: [Word]
+        boundaries = scanl1 (+) (map fromIntegral (chunkedReads reply))
 
-    splitAcrossReads :: ByteSpan -> Bool
-    splitAcrossReads ByteSpan { spanStart, spanEnd } =
-      any (\boundary -> spanStart < boundary && boundary < spanEnd) boundaries
+        splitAcrossReads :: ByteSpan -> Bool
+        splitAcrossReads ByteSpan { spanStart, spanEnd } =
+          any (\boundary -> spanStart < boundary && boundary < spanEnd) boundaries
 
-    byteLength :: BL.ByteString -> Word
-    byteLength = fromIntegral . BL.length
+        byteLength :: BL.ByteString -> Word
+        byteLength = fromIntegral . BL.length
 
-    slice :: BL.ByteString -> ByteSpan -> BL.ByteString
-    slice bytes ByteSpan { spanStart, spanEnd } =
-      BL.take (fromIntegral (spanEnd - spanStart)) (BL.drop (fromIntegral spanStart) bytes)
+        slice :: BL.ByteString -> ByteSpan -> BL.ByteString
+        slice bytes ByteSpan { spanStart, spanEnd } =
+          BL.take (fromIntegral (spanEnd - spanStart)) (BL.drop (fromIntegral spanStart) bytes)
 
-    -- Feed the reads in order, recording the bytes supplied around each, and
-    -- return the decoded values and whether nothing was left over.
-    feed :: IORef (Word, Word)
-         -> [BL.ByteString]
-         -> DecodeStep BL.ByteString CBOR.DeserialiseFailure IO
-              (SomeMessage (StBusy :: BatchProtocol))
-         -> IO (Either String ([Word], Bool))
-    feed supplied (chunk : rest) (DecodePartial k) = do
-      (_, after) <- readIORef supplied
-      writeIORef supplied (after, after + byteLength chunk)
-      k (Just chunk) >>= feed supplied rest
-    feed _ [] DecodePartial {} = pure $ Left "the decoder wants more input"
-    feed _ _ (DecodeDone (SomeMessage (MsgResp (Batch decoded))) trailing) =
-      pure $ Right (decoded, maybe True BL.null trailing)
-    feed _ _ (DecodeFail failure) = pure $ Left (show failure)
+        -- Feed the reads in order, recording the bytes supplied around each, and
+        -- return the decoded values and whether nothing was left over.
+        feed :: IORef (Word, Word)
+             -> [BL.ByteString]
+             -> DecodeStep BL.ByteString CBOR.DeserialiseFailure IO
+                  (SomeMessage (StBusy :: BatchProtocol))
+             -> IO (Either String ([Word], Bool))
+        feed supplied (chunk : rest) (DecodePartial k) = do
+          (_, after) <- readIORef supplied
+          writeIORef supplied (after, after + byteLength chunk)
+          k (Just chunk) >>= feed supplied rest
+        feed _ [] DecodePartial {} = pure $ Left "the decoder wants more input"
+        feed _ _ (DecodeDone (SomeMessage (MsgResp (Batch decoded))) trailing) =
+          pure $ Right (decoded, maybe True BL.null trailing)
+        feed _ _ (DecodeFail failure) = pure $ Left (show failure)
 
-    -- A reply codec without the fixture's bound on the batch length. It only
+
+
+-- A reply codec without the fixture's bound on the batch length. It only
     -- decodes replies.
     unboundedCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
     unboundedCodec = mkProgressCodecCborLazyBS (const mempty) decodeReply
