@@ -12,6 +12,7 @@
 module Test.Ouroboros.Network.Driver (tests) where
 
 import Data.Bifunctor (bimap)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Kind (Type)
 import Data.List (intercalate)
 import Data.List qualified as List
@@ -19,6 +20,7 @@ import Text.Read (readMaybe)
 
 import Network.TypedProtocol.Codec
 import Network.TypedProtocol.Core
+import Network.TypedProtocol.Driver (runPeerWithDriver)
 import Network.TypedProtocol.Peer.Client (Client)
 import Network.TypedProtocol.Peer.Server (Server)
 import Network.TypedProtocol.Stateful.Codec qualified as Stateful
@@ -60,6 +62,7 @@ import Control.Monad.Class.MonadTimer.SI
 import Control.Monad.IOSim
 import Control.Tracer
 
+import Test.Ouroboros.Network.Driver.Progress qualified as Progress
 import Test.Ouroboros.Network.Orphans ()
 import Test.Ouroboros.Network.Utils (sayTracer)
 
@@ -76,7 +79,8 @@ import Text.Show.Functions ()
 tests :: TestTree
 tests =
   testGroup "Ouroboros.Network.Driver"
-  [ testGroup "Simple"
+  [ Progress.tests
+  , testGroup "Simple"
     [ testProperty "channel ReqResp ST"              prop_channel_simple_reqresp_ST
     , testProperty "channel ReqResp IO"              (BaseQC.withNumTests 33 prop_channel_simple_reqresp_IO)
     , testProperty "channel PingPong ST"             prop_channel_ping_pong_ST
@@ -86,6 +90,8 @@ tests =
     [ testProperty "channel ReqResp ST"              prop_channel_reqresp_ST
     , testProperty "channel ReqResp IO"              prop_channel_reqresp_IO
     , testProperty "channel PingPong with limits ST" prop_channel_ping_pong_with_limits_ST
+    , testProperty "observes and decodes an identity message with byte accounting disabled"
+        prop_observed_identity
     ]
   , testGroup "Stateful"
     [ testProperty "channel Stateful ReqResp ST"     prop_channel_stateful_reqresp_ST
@@ -266,6 +272,20 @@ prop_channel_ping_pong_IO (NonNegative a) (NonNegative b) (NonNegative n) =
 --
 -- Driver with Limits
 --
+
+prop_observed_identity :: Property
+prop_observed_identity = once $ ioProperty $ do
+    channel <- fixedInputChannel [AnyMessage (MsgResp True)]
+    chunks <- newIORef (0 :: Int)
+    let observer = mkTracer $ \observation -> case observation of
+          RecvChunk _ -> modifyIORef' chunks (+ 1)
+          _           -> pure ()
+        driver = driverWithLimitsAndObservations nullTracer observer timeout
+                   codecReqRespId (const False)
+                   (ProtocolSizeLimits (const 0) (const 0)) timeUnLimitsReqResp channel
+    (replies, _) <- runPeerWithDriver driver (reqRespClientPeer $ reqRespClientMap [()])
+    observed <- readIORef chunks
+    pure $ (replies, observed) === ([True], 1)
 
 
 data ReqRespPayloadWithLimit = ReqRespPayloadWithLimit Word (String, DiffTime)
