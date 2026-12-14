@@ -201,7 +201,6 @@ data DriverObservation ps bytes where
     RecvStarting :: forall ps (st :: ps) bytes.
                     ActiveState st
                  => StateToken st
-                 -> Maybe bytes
                  -> DriverObservation ps bytes
 
     -- | The decoder needs more input: the driver is about to wait for the
@@ -212,9 +211,8 @@ data DriverObservation ps bytes where
     -- seen yet.
     RecvChunk    :: bytes -> DriverObservation ps bytes
 
-    -- | The message was decoded, passed the size limit and was traced.  These
-    -- bytes are left over for the next message.
-    RecvDecoded  :: Maybe bytes -> DriverObservation ps bytes
+    -- | The message was decoded, passed the size limit and was traced.
+    RecvDecoded  :: DriverObservation ps bytes
 
     -- | The receive failed with this exception, which the driver rethrows.
     RecvFailed   :: SomeException -> DriverObservation ps bytes
@@ -321,10 +319,9 @@ driverWithLimitsAndObservations tracer observer timeoutFn
       -> m (SomeMessage st, Maybe bytes)
     recvMessageObserved proof trailing =
         mask $ \restore -> flip catch failed $ do
-          traceWith observer (RecvStarting (stateToken @st) trailing)
-          result@(_, trailing') <-
-            restore (recvMessage driver proof trailing)
-          traceWith observer (RecvDecoded trailing')
+          traceWith observer (RecvStarting (stateToken @st))
+          result <- restore (recvMessage driver proof trailing)
+          traceWith observer RecvDecoded
           return result
       where
         failed :: SomeException -> m (SomeMessage st, Maybe bytes)

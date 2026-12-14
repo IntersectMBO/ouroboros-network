@@ -18,18 +18,17 @@ goes back to the mux runner unchanged, while the observer keeps the read
 observations of those bytes for the next receive. Build one driver for each
 run of a mini-protocol.
 
-Pass `BL.null` for lazy bytestrings or `BS.null` for strict bytestrings.
-The adapter uses the predicate to skip empty reads and report whether trailing
-input remains. Its `dataSize` function must count encoded bytes and be additive
-under concatenation for read bounds and trailing-input accounting. The
-predicate must agree with `dataSize`: it holds exactly when `dataSize` is 0. A
-chunk it accepts is dropped before the decoder sees it, and a chunk it rejects
-is published as input, so an empty chunk it missed would be published as a
-zero-byte input. It is a separate parameter because it is cheaper than
-`dataSize`, which for lazy bytestrings walks every chunk. An identity codec used
-directly with `driverWithLimitsAndObservations` can pass `const False` for
-emptiness and `const 0` for `dataSize`: there an empty chunk only reaches the
-decoder.
+Pass `BL.null` for lazy bytestrings or `BS.null` for strict bytestrings. The
+adapter uses the predicate to skip empty reads. Its `dataSize` function must
+count encoded bytes and be additive under concatenation for read bounds and
+trailing-input accounting. The predicate must agree with `dataSize`: it holds
+exactly when `dataSize` is 0. A chunk it accepts is dropped before the decoder
+sees it, and a chunk it rejects is published as input, so an empty chunk it
+missed would be published as a zero-byte input. It is a separate parameter
+because it is cheaper than `dataSize`, which for lazy bytestrings walks every
+chunk. An identity codec used directly with `driverWithLimitsAndObservations`
+can pass `const False` for emptiness and `const 0` for `dataSize`: there an
+empty chunk only reaches the decoder.
 
 The emitter takes a `ByteSpan`: an element's start and end offsets, in bytes,
 from the start of the message. A CBOR codec can be built with
