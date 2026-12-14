@@ -44,15 +44,16 @@ import Network.TypedProtocol.Driver (Driver)
 
 import Ouroboros.Network.Channel
 import Ouroboros.Network.Driver.Limits
+import Ouroboros.Network.SizeInBytes (SizeInBytes (..))
 import Ouroboros.Network.Util.ShowProxy
 
 -- | Receive-context bounds checked before element callbacks. Message bounds
 -- also apply to replies without element progress. Zero elements disables it.
 -- Rationale: @docs/progress-driver.md#bounds-and-input-ownership@.
 data ProgressLimits = ProgressLimits
-  { progressMessageBytes :: !Word32
+  { progressMessageBytes :: !SizeInBytes
     -- ^ Maximum consumed message bytes.
-  , progressElementBytes :: !Word32
+  , progressElementBytes :: !SizeInBytes
     -- ^ Maximum encoded bytes per element.
   , progressElements     :: !Word32
     -- ^ Maximum number of element callbacks.
@@ -62,7 +63,7 @@ data ProgressLimits = ProgressLimits
 -- input. Its time is observed after the original channel read, before local
 -- processing.
 data InputObservation = InputObservation
-  { inputBytes      :: !Word32
+  { inputBytes      :: !SizeInBytes
     -- ^ Nonzero number of bytes in this span.
   , inputObservedAt :: !Time
     -- ^ Original monotonic read-return observation.
@@ -82,7 +83,7 @@ data ProgressEvent = ProgressEvent
 -- | Terminal wire boundary of the original message, independent of when its
 -- decoder, tracer or consumer subsequently finishes processing it.
 data MessageReceipt = MessageReceipt
-  { receiptBytes      :: !Word32
+  { receiptBytes      :: !SizeInBytes
     -- ^ Consumed message bytes, excluding trailing input.
   , receiptObservedAt :: !Time
     -- ^ Read observation of the final consumed byte.
@@ -157,15 +158,18 @@ data ByteSpan = ByteSpan {
 -- bound is tighter; then it fails with 'ProgressMessageLimit'. Which of the
 -- two depends only on the bounds, not on how the reply was split into reads.
 -- Decoder failures and the time limit keep their usual exception types.
+--
+-- Offsets are 'Word's, like a 'ByteSpan''s. Sizes are 'SizeInBytes'; a size
+-- that exceeds its bound reports at most 'maxBound'.
 data ProgressFailure
   = InvalidProgressRange !Word !Word
   | ProgressBeyondInput !Word !Word
-  | ProgressMessageLimit !Word !Word
+  | ProgressMessageLimit !SizeInBytes !SizeInBytes
     -- ^ The bytes known to belong to the message when it was stopped, which
     -- depend on how it was split into reads, and the scope's message bound.
-  | ProgressElementLimit !Word !Word
+  | ProgressElementLimit !SizeInBytes !SizeInBytes
   | ProgressCountLimit !Word32
-  | ProgressInputLimit !Word !Word32
+  | ProgressInputLimit !SizeInBytes !SizeInBytes
     -- ^ A physical read longer than the input-chunk bound, and the bound.
   | InvalidProgressTrailing
   | ProgressScopeClosed
@@ -208,10 +212,10 @@ data InputState = InputState
     -- previous reply, then each read. A read starts only while this is at
     -- most 'currentBound', so it stays at most the larger of the retained
     -- input and 'currentBound' plus one chunk. The retained input obeys the
-    -- same bound for the previous reply, so with 'Word32' bounds and chunks
-    -- the count stays under 2^33 and cannot overflow a 64-bit 'Word'. On a
-    -- 32-bit platform 'recvChunk' stops a reply whose read would carry it
-    -- past 'maxBound'.
+    -- same bound for the previous reply, so with 'SizeInBytes' bounds and
+    -- chunks the count stays under 2^33 and cannot overflow a 64-bit 'Word'.
+    -- On a 32-bit platform 'recvChunk' stops a reply whose read would carry
+    -- it past 'maxBound'.
   , cursorOffset  :: !Word
     -- ^ Processed prefix whose span metadata was discarded.
   , cursorTime    :: !(Maybe Time)
@@ -274,7 +278,7 @@ progressDriverWithLimits
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
   -- retained input. It must be additive under concatenation.
   -> ProtocolTimeLimits ps
-  -> Word32
+  -> SizeInBytes
   -- ^ Maximum bytes in one physical input chunk, matching the ingress budget.
   -> (forall (st :: ps). StateToken st -> m (ReceiveScope m))
   -- ^ Acquire the scope for the message this receiver is about to decode.
@@ -363,7 +367,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                 CurrentReceive
                   scope
                   scopeBound
-                  (\n -> toException (ProgressMessageLimit n scopeBound))
+                  (\n -> toException
+                           (ProgressMessageLimit (toSizeInBytes n) scopeLimit))
                   inputVar
             | otherwise =
                 CurrentReceive
@@ -372,9 +377,11 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                   (const (toException (ExceededSizeLimit tok)))
                   inputVar
           where
+            scopeLimit :: SizeInBytes
+            scopeLimit = progressMessageBytes (receiveLimits scope)
+
             scopeBound :: Word
-            scopeBound =
-              fromWord32 (progressMessageBytes (receiveLimits scope))
+            scopeBound = fromSizeInBytes scopeLimit
 
     -- A nonempty chunk the channel returned: check that it fits one physical
     -- read, protect its publication, take its time and publish it, all before
@@ -384,8 +391,8 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
     recvChunk chunk CurrentReceive { currentScope, currentOversize
                                    , currentInput } = do
       let len = byteLength chunk
-      when (len > fromWord32 chunkLimit) $
-        throwIO (ProgressInputLimit len chunkLimit)
+      when (len > fromSizeInBytes chunkLimit) $
+        throwIO (ProgressInputLimit (toSizeInBytes len) chunkLimit)
       -- A read starts only while the count is at most 'currentBound', so on
       -- a 64-bit platform it stays under 2^33. On a 32-bit platform a read
       -- can carry it past 'maxBound', and the reply is then longer than
@@ -483,7 +490,8 @@ codecFromProgressCodec byteLength observerVar codec = Codec
           unless (end <= currentBound) $
             throwSTM (currentOversize end)
           unless (end - start <= elementBound) $
-            throwSTM (ProgressElementLimit (end - start) elementBound)
+            throwSTM (ProgressElementLimit (toSizeInBytes (end - start))
+                                           (progressElementBytes limits))
           unless (elementCount state < progressElements limits) $
             throwSTM (ProgressCountLimit (progressElements limits))
           (at, next) <- either throwSTM pure (advance end state)
@@ -492,7 +500,7 @@ codecFromProgressCodec byteLength observerVar codec = Codec
         receiveProgress currentScope (ProgressEvent index observedAt byteSpan)
       where
         limits = receiveLimits currentScope
-        elementBound = fromWord32 (progressElementBytes limits)
+        elementBound = fromSizeInBytes (progressElementBytes limits)
 
     -- Follow a reply's decoder. When it has taken all the input supplied so
     -- far and needs more, the reply is longer than that input: stop it if
@@ -533,7 +541,7 @@ codecFromProgressCodec byteLength observerVar codec = Codec
       unless (consumed <= currentBound) $
         throwSTM (currentOversize consumed)
       (at, next) <- either throwSTM return (advance consumed state)
-      -- 'currentBound' is at most the scope's 'Word32' bound.
+      -- 'currentBound' is at most the scope's 'SizeInBytes' bound.
       let receipt = MessageReceipt (fromIntegral consumed) at
       writeTVar currentInput next { inputPhase = Decoded receipt }
 
@@ -542,9 +550,13 @@ codecFromProgressCodec byteLength observerVar codec = Codec
       Receiving -> return ()
       _         -> throwSTM ProgressScopeClosed
 
--- | Widen a 'Word32' bound. Lossless: 'Word' has at least 32 bits.
-fromWord32 :: Word32 -> Word
-fromWord32 = fromIntegral
+-- | Widen a size. Lossless: 'Word' has at least 32 bits.
+fromSizeInBytes :: SizeInBytes -> Word
+fromSizeInBytes = fromIntegral . getSizeInBytes
+
+-- | A size for a failure report, capped at 'maxBound'.
+toSizeInBytes :: Word -> SizeInBytes
+toSizeInBytes n = SizeInBytes (fromIntegral (min n (fromSizeInBytes maxBound)))
 
 closedState :: InputState
 closedState = InputState 0 0 Nothing Seq.empty 0 Closed
@@ -570,8 +582,8 @@ advance end state
          -> Either ProgressFailure (Time, Seq InputObservation)
     walk n spans = case Seq.viewl spans of
       EmptyL -> Left InvalidProgressTrailing
-      InputObservation len32 at :< rest ->
-        let len = fromWord32 len32 in
+      InputObservation size at :< rest ->
+        let len = fromSizeInBytes size in
         if n < len
           then Right ( at
                      , InputObservation (fromIntegral (len - n)) at Seq.<| rest

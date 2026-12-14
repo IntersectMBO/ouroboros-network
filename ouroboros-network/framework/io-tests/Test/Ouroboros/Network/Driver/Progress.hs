@@ -44,6 +44,7 @@ import Ouroboros.Network.Driver.Progress.CBOR
 import Ouroboros.Network.Driver.Simple (DecoderFailure)
 import Ouroboros.Network.Mux (MiniProtocolCb (..))
 import Ouroboros.Network.Protocol.Codec.Utils qualified as Utils
+import Ouroboros.Network.SizeInBytes (SizeInBytes (..))
 
 import Network.Mux qualified as Mux
 import Network.Mux.Bearer.Queues (QueueChannel (..), queueChannelAsBearer)
@@ -704,7 +705,7 @@ failsWith expected err = fromException err === Just expected
 
 -- The scope's message bound stopped the reply. How many of its bytes were
 -- known by then depends on how it was split into reads.
-exceedsScopeBound :: Word -> SomeException -> Property
+exceedsScopeBound :: SizeInBytes -> SomeException -> Property
 exceedsScopeBound bound err = counterexample (show err) $ case fromException err of
     Just (ProgressMessageLimit _ limit) -> limit === bound
     _                                   -> property False
@@ -818,12 +819,13 @@ prop_invalidRanges = once $ within timeLimit $ ioProperty $ fmap conjoin . seque
     , checkReceiveFailure (rewritingCodec (const (ByteSpan 3 3)))
         (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 3 3) []
     ] ++
-    -- An endpoint just past the Word32 range needs a wider 'Word'.
+    -- An endpoint just past the Word32 range needs a wider 'Word'. The
+    -- failure reports its size as 'maxBound'.
     [ endpoint
     | maxBound > maxWord32
     , endpoint <- [ checkOversizedEndpoint maxWord32 exceedsSizeLimit
                   , checkOversizedEndpoint maxBound
-                      (failsWith $ ProgressMessageLimit end maxWord32) ] ]
+                      (failsWith $ ProgressMessageLimit maxBound maxBound) ] ]
   where
     end :: Word
     end = maxWord32 + 2
@@ -963,7 +965,7 @@ prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
               atomically $ writeTVar protected True >> modifyTVar startTimes (++ [now])
           , receiveInput = \observation -> do
               atomically (readTVar protected) >>= \active -> unless active (fail "input had no publication protection")
-              note ("input" ++ show (inputBytes observation))
+              note ("input" ++ show (getSizeInBytes (inputBytes observation)))
               atomically $ modifyTVar inputTimes (++ [inputObservedAt observation])
           , receiveProgress = \event -> note ("tx" ++ show (progressIndex event))
           , receiveComplete = \receipt _buffered -> do
