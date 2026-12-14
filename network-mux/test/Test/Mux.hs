@@ -204,6 +204,7 @@ tests =
     , testProperty "slowed: counted per tier"              prop_slowed_by_tier
     , testProperty "slowed: the counters count the slowed bearers of each tier" prop_slowed_counters
     , testProperty "lanes: one lane writes at a time, none after a write that failed" prop_lanes_write_in_turn
+    , testProperty "slowed: a write counts at the tier its batch was granted at" prop_served_write_tier
     , testProperty "slice: a borrower short on both buckets is served as the budget's new rate has its bytes" prop_slice_budget_rate
     , testProperty "queueRank: turns from the threshold" prop_queueRank_turns
     , testProperty "chargeAt: takes without waiting"  prop_chargeAt
@@ -6627,16 +6628,30 @@ prop_served_bounded (ServedHistory grants) =
 -- window.
 servedModel :: [(Word8, Word64, Time, DiffTime, DiffTime)]
             -> (M.Map (Word8, Word64) Bucket.Served, Time)
-servedModel = List.foldl' step (M.empty, Time 0)
+servedModel = List.foldl' servedModelStep (M.empty, Time 0)
+
+-- | 'servedModel' for requests that each report, last, the write of the
+-- bearer's batch before, granted at the same tier: it adds to the standing
+-- the bearer has there, if any, as of its last grant, and the grant follows.
+servedModelWrote :: [(Word8, Word64, Time, DiffTime, DiffTime, DiffTime)]
+                 -> (M.Map (Word8, Word64) Bucket.Served, Time)
+servedModelWrote = List.foldl' step (M.empty, Time 0)
+  where
+    step (m, pruned) (tier, b, t, waited, own, wrote) =
+      servedModelStep (M.adjust (\sv -> sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac wrote }) (tier, b) m, pruned)
+                      (tier, b, t, waited, own)
+
+servedModelStep :: (M.Map (Word8, Word64) Bucket.Served, Time)
+                -> (Word8, Word64, Time, DiffTime, DiffTime)
+                -> (M.Map (Word8, Word64) Bucket.Served, Time)
+servedModelStep (m, pruned) (tier, b, t, waited, own)
+  | t `diffTime` pruned >= w
+  = (record (M.filter (\sv -> t `diffTime` Bucket.svLast sv <= w) m), t)
+  | otherwise
+  = (record m, pruned)
   where
     w = Bucket.servedWindow
-    step (m, pruned) (tier, b, t, waited, own)
-      | t `diffTime` pruned >= w
-      = (record (M.filter (\sv -> t `diffTime` Bucket.svLast sv <= w) m), t)
-      | otherwise
-      = (record m, pruned)
-      where
-        record = M.alter (Just . Bucket.servedStep t waited own) (tier, b)
+    record = M.alter (Just . Bucket.servedStep t waited own) (tier, b)
 
 -- | A grant that neither waited nor reported any own time.
 plain :: (Word8, Word64, Time) -> (Word8, Word64, Time, DiffTime, DiffTime)
@@ -6953,7 +6968,7 @@ prop_slowed_by_tier (Standings m) SlowRun { srRate, srCapacity, srBearers, srAft
         forM sbTakes $ \(gap, bytes, gate, wrote) -> do
           threadDelay gap
           asked <- getMonotonicTime
-          src <- Bucket.awaitGrantWaited Nothing gate wrote h bytes
+          (src, _) <- Bucket.awaitGrantWaited Nothing gate (Bucket.Wrote (Bucket.Rank sbTier) wrote) h bytes
           granted <- getMonotonicTime
           return (asked, granted, gate, wrote, src)
       threadDelay srAfter
@@ -6970,19 +6985,97 @@ prop_slowed_by_tier (Standings m) SlowRun { srRate, srCapacity, srBearers, srAft
       (late, stats') <- withAsync (Bucket.awaitGrant hHead srCapacity) $ \_ -> do
         atomically $ Bucket.bucketSnapshot bucket t0 >>= \(_, _, queued, _) -> check (queued == 1)
         asked <- getMonotonicTime
-        src <- Bucket.awaitGrantWaited Nothing 0 0 hLate 1
+        (src, _) <- Bucket.awaitGrantWaited Nothing 0 Bucket.NoWrite hLate 1
         granted <- getMonotonicTime
         (st, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket granted
         return ((Bucket.bearerId hLate, asked, granted, src), st)
       return ( [ (sbTier b, i, asked, granted, gate, wrote, src)
                | (i, b, g) <- zip3 [0 ..] srBearers gs, (asked, granted, gate, wrote, src) <- g ]
              , Bucket.bsServed stats, late, Bucket.bsServed stats' )
-    history = List.sortOn (\(_, _, t, _, _) -> t)
-                [ (tier, i, granted, granted `diffTime` asked, gate + wrote)
+    history = List.sortOn (\(_, _, t, _, _, _) -> t)
+                [ (tier, i, granted, granted `diffTime` asked, gate, wrote)
                 | (tier, i, asked, granted, gate, wrote, _) <- grants ]
-    standings = fst (servedModel history)
-    standingsLate = fst (servedModel
-                      (history ++ [(1, lateId, lateGranted, lateGranted `diffTime` lateAsked, 0)]))
+    standings = fst (servedModelWrote history)
+    standingsLate = fst (servedModelWrote
+                      (history ++ [(1, lateId, lateGranted, lateGranted `diffTime` lateAsked, 0, 0)]))
+
+-- | One bearer's requests, each at a tier of its own: a pause, the bytes,
+-- the wait at the gate, the tier, and how long the batch then takes to
+-- write.
+data TierRun = TierRun !Double !Int ![(DiffTime, Int, DiffTime, Word8, DiffTime)]
+  deriving Show
+
+instance Arbitrary TierRun where
+    arbitrary = do
+      rate  <- genRate
+      cap   <- genCapacity
+      n     <- choose (1, 12 :: Int)
+      takes <- vectorOf n $
+        (,,,,) <$> frequency [ (3, pure 0), (2, millis 500), (1, millis 120000) ]
+               <*> genBytes cap
+               <*> frequency [ (1, pure 0), (2, millis 200) ]
+               <*> frequency [ (2, pure 1), (2, pure 4), (1, elements [0, 2, 3, 255]) ]
+               <*> frequency [ (1, pure 0), (3, millis 700) ]
+      return (TierRun rate cap takes)
+      where
+        millis m = (\k -> fromIntegral (k :: Int) / 1000) <$> choose (0, m)
+    shrink (TierRun rate cap takes) =
+      [ TierRun rate cap ts | ts <- shrinkList shrinkTake takes, not (null ts) ]
+      where
+        shrinkTake (gap, bytes, gate, tier, wrote) =
+             [ (0, bytes, gate, tier, wrote) | gap /= 0 ]
+          ++ [ (gap, bytes, 0, tier, wrote)  | gate /= 0 ]
+          ++ [ (gap, bytes, gate, 1, wrote)  | tier /= 1 ]
+
+-- | A batch's write is known once it is done, and reported with the
+-- bearer's next request: it counts in the bearer's standing at the tier the
+-- batch was granted at, whatever tier the next request is granted at. The
+-- wait for tokens and the wait at the gate count at the grant's own tier.
+-- The write is no grant: it adds to the standing the bearer has at its
+-- batch's tier, if any, as of its last grant there, so at the request's
+-- own tier it ages with the rest, and at another it leaves the last grant
+-- when it was.
+prop_served_write_tier :: TierRun -> Property
+prop_served_write_tier (TierRun rate cap takes) =
+    checkCoverage $
+    cover 30 (or [ p /= t && w > 0 | ((_, _, _, p, w), (_, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at another tier than its batch's" $
+    cover 20 (or [ p == t && w > 0 | ((_, _, _, p, w), (_, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at its batch's tier" $
+    cover 5  (or [ p /= t && w > 0 && gap > Bucket.servedWindow
+                 | ((_, _, _, p, w), (gap, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at another tier a window after its grant" $
+    cover 5  (or [ p == t && w > 0 && gap > Bucket.servedWindow
+                 | ((_, _, _, p, w), (gap, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at its batch's tier a window after its grant" $
+    cover 20 (or [ waited > 0 | Right (_, _, _, waited, _) <- history ]) "a grant that waited" $
+      served === fst (List.foldl' step (M.empty, Time 0) history)
+  where
+    step acc (Right grant)             = servedModelStep acc grant
+    step (m, pruned) (Left (p, b, pw)) =
+      (M.adjust (\sv -> sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac (pw :: DiffTime) }) (p, b) m, pruned)
+
+    (served, history) = runSimOrThrow $ do
+      bucket <- Bucket.newBucket rate cap Nothing
+      h <- Bucket.registerBearer bucket
+      let go _ [] = return []
+          go wrote ((gap, bytes, gate, tier, w) : rest) = do
+            threadDelay gap
+            atomically $ Bucket.setRank h (Bucket.Rank tier)
+            asked <- getMonotonicTime
+            void $ Bucket.awaitGrantWaited Nothing gate wrote h bytes
+            granted <- getMonotonicTime
+            let waited = granted `diffTime` asked
+                b      = Bucket.bearerId h
+                steps  = case wrote of
+                  Bucket.Wrote (Bucket.Rank p) pw -> [ Left (p, b, pw), Right (tier, b, granted, waited, gate) ]
+                  Bucket.NoWrite                  -> [ Right (tier, b, granted, waited, gate) ]
+            (steps ++) <$> go (Bucket.Wrote (Bucket.Rank tier) w) rest
+      hist <- go Bucket.NoWrite takes
+      end <- getMonotonicTime
+      (stats, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket end
+      return (Bucket.bsServed stats, hist)
+
 -- | A slice and the budget it borrows from, both empty at the start, each
 -- full again after so many milliseconds; and the budget's rate changed
 -- after a part of the time the first of them takes, to one that fills it in
@@ -7091,7 +7184,7 @@ prop_slowed_counters SlowRun { srRate, srCapacity, srBearers, srAfter } =
         forM sbTakes $ \(gap, bytes, gate, wrote) -> do
           threadDelay gap
           asked <- getMonotonicTime
-          void $ Bucket.awaitGrantWaited Nothing gate wrote h bytes
+          void $ Bucket.awaitGrantWaited Nothing gate (Bucket.Wrote (Bucket.Rank sbTier) wrote) h bytes
           granted <- getMonotonicTime
           return (asked, granted, gate, wrote)
       threadDelay srAfter
@@ -7102,8 +7195,8 @@ prop_slowed_counters SlowRun { srRate, srCapacity, srBearers, srAfter } =
                | (i, b, g) <- zip3 [0 ..] srBearers gs, (asked, granted, gate, wrote) <- g ]
              , [ (t, Counters.tcServed c, Counters.tcSlowed c)
                | (t, c) <- Counters.scTiers sc ] )
-    standings = fst (servedModel (List.sortOn (\(_, _, t, _, _) -> t)
-                       [ (tier, i, granted, granted `diffTime` asked, gate + wrote)
+    standings = fst (servedModelWrote (List.sortOn (\(_, _, t, _, _, _) -> t)
+                       [ (tier, i, granted, granted `diffTime` asked, gate, wrote)
                        | (tier, i, asked, granted, gate, wrote) <- grants ]))
     recent    = M.filter (\sv -> now `diffTime` Bucket.svLast sv <= Bucket.servedWindow) standings
     oracle    = [ (tier, length svs, [ (f, length (filter (Bucket.slowedBy f) svs))
@@ -8597,7 +8690,7 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, ot
         cover 10 (otSlice && waited) "slice lane, a batch before the last waited for tokens" $
              counterexample "one write per message" (length writes === length otMsgs)
         .&&. counterexample "no write before the gate opened" (all (>= 0) waits)
-        .&&. counterexample "standing" (Bucket.bsServed st === fst (servedModel (model (zip writes waits))))
+        .&&. counterexample "standing" (Bucket.bsServed st === fst (servedModelWrote (model (zip writes waits))))
         .&&. counterexample "gate waits"
                (Bucket.bsWaitWritable st === fromIntegral (length otMsgs) * otGate)
         .&&. (if otSlice then property True else
@@ -8613,7 +8706,7 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, ot
     -- the bearer is the budget's first and has no rank: unranked, id 0;
     -- a batch reports its token wait, the gate and the write before it,
     -- none before the first, never a token wait as its own
-    model grants = [ (255, 0, tg, tok, otGate + (if k == 0 then 0 else otWrite))
+    model grants = [ (255, 0, tg, tok, otGate, if k == 0 then 0 else otWrite)
                    | (k, (tg, tok)) <- zip [0 :: Int ..] grants ]
 
     run :: IOSim s (Bucket.BucketStats, [Time], [(Time, DiffTime, DiffTime)], [Time])

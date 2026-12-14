@@ -254,7 +254,8 @@ runFloorOwnM ownOf inspect_m withFloor fr@FloorRun { frRate, frCapacity, frPerce
               asked <- getMonotonicTime
               atomically $ modifyTVar pending (Map.insert i asked)
               mask_ $ do
-                src <- uncurry (Bucket.awaitGrantWaited Nothing) (ownOf i) h fbBatch
+                (src, _) <- let (gate, wrote) = ownOf i
+                            in Bucket.awaitGrantWaited Nothing gate (Bucket.Wrote (Bucket.Rank fbTier) wrote) h fbBatch
                 at <- getMonotonicTime
                 atomically $ do
                   modifyTVar grants (Grant i fbTier asked at fbBatch src :)
@@ -1466,7 +1467,7 @@ prop_fast_path_charges_current_rank fc@FastCase { fcBatch, fcOwn, fcPool } =
                  _ -> note now "nothing"
       atomically $ Bucket.setRankSource h rule
       rs <- forM [1 .. grants] $ \_ -> do
-        (_, r) <- Bucket.awaitGrantCharged Nothing 0 0 charge h fcBatch
+        (_, r) <- Bucket.awaitGrantCharged Nothing 0 Bucket.NoWrite charge h fcBatch
         threadDelay 1
         return r
       (,,) <$> (reverse <$> readTVarIO log_) <*> (reverse <$> readTVarIO ranks) <*> pure rs
@@ -1504,7 +1505,7 @@ runShared SharedCase { scRate, scCap, scPool, scBatch, scCredit, scRoots } = run
       async $ do
         threadDelay (0.01 + fromIntegral i / 1000)
         forever $ mask_ $ do
-          (src, _) <- Bucket.awaitGrantCharged Nothing 0 0 charge h scBatch
+          (src, _) <- Bucket.awaitGrantCharged Nothing 0 Bucket.NoWrite charge h scBatch
           atomically $ modifyTVar grants (src :)
     threadDelay end
     -- read before cancelling, so no grant is half recorded
@@ -1594,8 +1595,10 @@ prop_accounting fr =
       -- in grant order: fromListWith (.) applies the earlier step first
       served   = Map.mapMaybe ($ Nothing) $ Map.fromListWith (.)
                    [ ((gTier g, fromIntegral (gBearer g)),
-                      Just . Bucket.servedStep (gAt g) (waitOf g) (uncurry (+) (ownOf (gBearer g))))
+                      Just . Bucket.servedStep (gAt g) (waitOf g) (gateOf g) . fmap (wrote (snd (ownOf (gBearer g)))))
                    | g <- gs ]
+      -- the write a request reports is added to the standing there is
+      wrote w sv = sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac (w :: DiffTime) }
       tiers    = Map.fromListWith (<>)
                    [ (gTier g, Bucket.TierGrants (fromIntegral (gBytes g)) 1) | g <- gs ]
       waits    = map waitOf gs
@@ -1708,7 +1711,7 @@ prop_floor_follows_rate =
                 h <- Bucket.registerBearer budget
                 atomically $ Bucket.setRank h (Bucket.Rank tier)
                 async $ let loop = do
-                              src <- Bucket.awaitGrantWaited Nothing 0 0 h need
+                              (src, _) <- Bucket.awaitGrantWaited Nothing 0 Bucket.NoWrite h need
                               when' (src == FromFloor) $ atomically $ modifyTVar bytes (+ need)
                               loop
                         in loop

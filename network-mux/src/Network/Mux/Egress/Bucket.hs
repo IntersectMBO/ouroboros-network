@@ -50,6 +50,7 @@ module Network.Mux.Egress.Bucket
   , awaitGrant
   , awaitGrantBorrowing
   , awaitGrantWaited
+  , Wrote (..)
   , awaitGrantCharged
   , takeOnCredit
     -- * The floor
@@ -91,6 +92,7 @@ module Network.Mux.Egress.Bucket
   , queueRank
   , chargeAt
   , recordServed
+  , recordWrote
   , servedStep
   , servedWithin
   , servedByTier
@@ -371,14 +373,30 @@ tierRefresh = 7
 -- last prune it also drops the bearers not granted within the window, so the
 -- record stays bounded whether or not anything reads it.
 recordServed :: Word8 -> Word64 -> Time -> DiffTime -> DiffTime -> BucketStats -> BucketStats
-recordServed !tier !b now waited own st
+recordServed tier b now waited own = recordServedWrote tier b now waited own 0
+
+-- | 'recordServed' after 'recordWrote' of @wrote@ at the same tier, in the
+-- one update: the write is added to the standing the bearer still has
+-- there, as of its last grant, before the grant.
+recordServedWrote :: Word8 -> Word64 -> Time -> DiffTime -> DiffTime -> DiffTime
+                  -> BucketStats -> BucketStats
+recordServedWrote !tier !b now waited own wrote st
   | now `diffTime` bsServedPruned st >= servedWindow
   = st { bsServed       = record (servedWithin servedWindow now (bsServed st))
        , bsServedPruned = now }
   | otherwise
   = st { bsServed = record (bsServed st) }
   where
-    record = Map.alter (Just . servedStep now waited own) (tier, b)
+    record = Map.alter (Just . servedStep now waited own . fmap written) (tier, b)
+    written sv = sv { svOwn = svOwn sv + realToFrac wrote }
+
+-- | A write of @own@ by bearer @b@, of a batch granted at @tier@, counted
+-- as the bearer's next batch is granted: added to the bearer's standing at
+-- @tier@, if it still has one, as of its last grant there. It is no grant,
+-- and does not keep the bearer counted as served at @tier@.
+recordWrote :: Word8 -> Word64 -> DiffTime -> BucketStats -> BucketStats
+recordWrote !tier !b own st =
+  st { bsServed = Map.adjust (\sv -> sv { svOwn = svOwn sv + realToFrac own }) (tier, b) (bsServed st) }
 
 -- | The bearers granted within @window@ of @now@.
 servedWithin :: DiffTime -> Time -> Map (Word8, Word64) Served -> Map (Word8, Word64) Served
@@ -690,7 +708,7 @@ data FloorAttempt = FloorGranted !Word8 | FloorNotPick | FloorShortUntil !Time |
 -- | Block until @need@ bytes are granted to this bearer.
 awaitGrant :: forall m. (MonadTimer m, MonadMask m)
            => BucketHandle m -> Int -> m ()
-awaitGrant h need = void (awaitGrantWaited Nothing 0 0 h need)
+awaitGrant h need = void (awaitGrantWaited Nothing 0 NoWrite h need)
 
 -- | As 'awaitGrant', but when the bearer's own bucket is short the batch may
 -- come from @budget@ instead, if nobody is waiting on it and it has the bytes
@@ -699,19 +717,26 @@ awaitGrant h need = void (awaitGrantWaited Nothing 0 0 h need)
 -- against the budget. Returns whether the batch was borrowed.
 awaitGrantBorrowing :: forall m. (MonadTimer m, MonadMask m)
                     => BucketHandle m -> Bucket m -> Int -> m Bool
-awaitGrantBorrowing h budget need = (== FromBorrow) <$> awaitGrantWaited (Just budget) 0 0 h need
+awaitGrantBorrowing h budget need = (== FromBorrow) . fst <$> awaitGrantWaited (Just budget) 0 NoWrite h need
+
+-- | The bearer's previous batch: none, or the rank it was granted at and how
+-- long it took to write.
+data Wrote = NoWrite | Wrote !Rank !DiffTime
+  deriving (Eq, Show)
 
 -- | 'awaitGrant' or, given a budget, 'awaitGrantBorrowing', recording how
 -- long the bearer already waited for the writability gate before asking and
 -- how long its previous batch took to write: with the wait for tokens, the
 -- three make up the bearer's standing in 'bsServed'. The write is known only
--- once it is done, so it rides the next request; what counts is the sum.
+-- once it is done, so it rides the next request, and counts at the tier its
+-- own batch was granted at, whatever tier this request is granted at.
+-- Returns the rank beside the source, for the next request to carry.
 awaitGrantWaited :: forall m. (MonadTimer m, MonadMask m)
                  => Maybe (Bucket m)
                  -> DiffTime   -- ^ waited at the writability gate
-                 -> DiffTime   -- ^ the previous batch's write
-                 -> BucketHandle m -> Int -> m GrantSource
-awaitGrantWaited borrow_m waited wrote h need = fst <$> awaitGrantWith borrow_m waited wrote Nothing h need
+                 -> Wrote      -- ^ the previous batch's write
+                 -> BucketHandle m -> Int -> m (GrantSource, Rank)
+awaitGrantWaited borrow_m waited wrote = awaitGrantWith borrow_m waited wrote Nothing
 
 -- | 'awaitGrantWaited' with a charge run in the transaction that grants:
 -- what the bearer's rank rule spends is spent the instant the bytes are
@@ -725,13 +750,13 @@ awaitGrantWaited borrow_m waited wrote h need = fst <$> awaitGrantWith borrow_m 
 awaitGrantCharged :: forall m. (MonadTimer m, MonadMask m)
                   => Maybe (Bucket m)
                   -> DiffTime   -- ^ waited at the writability gate
-                  -> DiffTime   -- ^ the previous batch's write
+                  -> Wrote      -- ^ the previous batch's write
                   -> (Time -> Rank -> STM m ())
                   -> BucketHandle m -> Int -> m (GrantSource, Rank)
 awaitGrantCharged borrow_m waited wrote charge = awaitGrantWith borrow_m waited wrote (Just charge)
 
 awaitGrantWith :: forall m. (MonadTimer m, MonadMask m)
-               => Maybe (Bucket m) -> DiffTime -> DiffTime -> Maybe (Time -> Rank -> STM m ())
+               => Maybe (Bucket m) -> DiffTime -> Wrote -> Maybe (Time -> Rank -> STM m ())
                -> BucketHandle m -> Int -> m (GrantSource, Rank)
 awaitGrantWith borrow_m waitedWritable wrote charge_m
                BucketHandle { bhBucket = bucket@Bucket { bWaiters, bTickets, bRotation, bStats
@@ -808,7 +833,7 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
       writeTVar (flState fl) (floorGranted c need st)
       wakeFloorPick fl fw'
       modifyTVar bStats
-        ( recordServed (tierOfKey key) bhId now (now `diffTime` asked) ownTime
+        ( served (tierOfKey key) now (now `diffTime` asked)
         . recordGrant (tierOfKey key) FromFloor need
                       waitedWritable (now `diffTime` asked))
 
@@ -838,10 +863,18 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
                     return (FloorGranted (tierOfKey key))
            _ -> return FloorNotPick
 
-    -- the bearer's own time before this request: at the gate, and the
-    -- previous batch's write
-    ownTime :: DiffTime
-    ownTime = waitedWritable + wrote
+    -- a grant at @tier@ in the bearer's standing: the wait for tokens and
+    -- the time at the gate at the grant's tier. The previous batch's write
+    -- counts at the tier that batch was granted at, as of the bearer's last
+    -- grant there, and is no grant itself: at the grant's own tier it ages
+    -- with the rest of the standing
+    served :: Word8 -> Time -> DiffTime -> BucketStats -> BucketStats
+    served tier now waited = case wrote of
+      NoWrite -> recordServed tier bhId now waited waitedWritable
+      Wrote rank w
+        | tierOf rank == tier -> recordServedWrote tier bhId now waited waitedWritable w
+        | otherwise           -> recordServed tier bhId now waited waitedWritable
+                               . recordWrote (tierOf rank) bhId w
 
     -- a bearer of @tier@ joined (+1) or left (-1) the queue at @now@: when
     -- it is credited, account for the busy period and tell the detector
@@ -882,15 +915,15 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
              -- a queued grant asked the rule in this transaction; the fast
              -- path asks it now, so the charge follows the rank the rule
              -- answers at this grant
-             served <- case tier_m of
-                            Just tier -> return tier
-                            Nothing   -> tierOf <$> (readTVar bhRank >>= ($ now))
-             charge now served
+             tier <- case tier_m of
+                          Just tier -> return tier
+                          Nothing   -> tierOf <$> (readTVar bhRank >>= ($ now))
+             charge now tier
              modifyTVar bStats
-               ( recordServed served bhId now (now `diffTime` asked) ownTime
-               . recordGrant served source need waitedWritable (now `diffTime` asked))
-             noteGrant asked now served
-             return (Right (source, served))
+               ( served tier now (now `diffTime` asked)
+               . recordGrant tier source need waitedWritable (now `diffTime` asked))
+             noteGrant asked now tier
+             return (Right (source, tier))
            Left ready -> return (Left ready)
 
     -- what a grant charges, if anything, at the grant's time
