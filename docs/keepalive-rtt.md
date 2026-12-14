@@ -49,9 +49,12 @@ observations. Applications that need raw measurements pair
 `bracketKeepAliveClientWithRtt` with `keepAliveClientWithRtt`, passing the
 registration's opaque `KeepAliveClientContext` to the client.
 
-The producer context contains the shared GSV map, accessible through
-`keepAliveGsvContext`, and a private observation cell. `publishKeepAliveRtt`
-publishes a raw observation only while that registration is active.
+The producer context contains the registered peer, accessible through
+`keepAlivePeer`, the shared GSV map, accessible through `keepAliveGsvContext`,
+and a private observation cell. The client takes its peer from the context, so
+it cannot publish one registration's RTT while updating and tracing another
+peer's GSV. `tryPublishKeepAliveRtt` publishes a raw observation only while
+that registration is active.
 The registry's new `rttRegistry` contains read-only handles and is independent of
 the hot BlockFetch-client set. Warm peers can therefore acquire RTT measurements.
 

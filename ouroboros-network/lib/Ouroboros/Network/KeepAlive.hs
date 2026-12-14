@@ -61,21 +61,24 @@ keepAliveClient tracer inRng controlMessageSTM peer dqCtx keepAliveInterval =
     (const (pure True)) keepAliveInterval
 
 -- | KeepAlive client which publishes the latest successful raw RTT and its
--- completion time through a connection-scoped context. GSV smoothing, tracing
--- and probe cadence retain the behavior of 'keepAliveClient'.
+-- completion time through a connection-scoped context. The peer is the one
+-- the context was registered for. GSV smoothing, tracing and probe cadence
+-- retain the behavior of 'keepAliveClient'.
 -- Rationale: @docs/keepalive-rtt.md#observation@.
 keepAliveClientWithRtt
     :: (MonadTimer m, Ord peer)
     => Tracer m (TraceKeepAliveClient peer)
     -> StdGen
     -> ControlMessageSTM m
-    -> peer
     -> KeepAliveClientContext peer m
     -> KeepAliveInterval
     -> KeepAliveClient m ()
-keepAliveClientWithRtt tracer rng controlMessageSTM peer context =
-  keepAliveClientWithSample tracer rng controlMessageSTM peer
-    (keepAliveGsvContext context) (tryPublishKeepAliveRtt context)
+keepAliveClientWithRtt tracer rng controlMessageSTM context =
+  keepAliveClientWithSample
+    tracer rng controlMessageSTM
+    (keepAlivePeer context)
+    (keepAliveGsvContext context)
+    (tryPublishKeepAliveRtt context)
 
 keepAliveClientWithSample
     :: forall m peer.

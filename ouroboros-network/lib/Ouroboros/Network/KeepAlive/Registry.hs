@@ -12,6 +12,7 @@ module Ouroboros.Network.KeepAlive.Registry
   , lookupKeepAliveRtt
   , readKeepAliveRtt
   , KeepAliveClientContext
+  , keepAlivePeer
   , keepAliveGsvContext
   , tryPublishKeepAliveRtt
   , readPeerGSVs
@@ -58,6 +59,8 @@ newtype KeepAliveRttReader m =
 -- shares that registration's lifetime; the GSV map retains its existing
 -- BlockFetch coordination semantics.
 data KeepAliveClientContext peer m = KeepAliveClientContext {
+       keepAlivePeer       :: !peer,
+       -- ^ The peer this registration was made for.
        keepAliveGsvContext :: !(StrictTVar m (Map peer PeerGSV)),
        -- ^ Existing shared GSV state used by the KeepAlive client.
        keepAliveRttState   :: !(StrictTVar m KeepAliveRttState)
@@ -161,7 +164,7 @@ bracketKeepAliveClientWithRtt
           Map.insert peer defaultGSV m
         stateVar <- newTVar (RttActive Nothing)
         modifyTVar rttRegistry $ Map.insert peer (KeepAliveRttReader stateVar)
-        pure (KeepAliveClientContext dqRegistry stateVar)
+        pure (KeepAliveClientContext peer dqRegistry stateVar)
 
     -- It is possible for the keepAlive client to keep running even without a fetch client, but
     -- a fetch client shouldn't run without a keepAlive client.

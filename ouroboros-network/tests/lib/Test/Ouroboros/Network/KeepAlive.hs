@@ -78,7 +78,7 @@ rawClient :: Tracer (IOSim s) (TraceKeepAliveClient String)
           -> KeepAliveClientContext String (IOSim s)
           -> KeepAliveClient (IOSim s) ()
 rawClient tracer context =
-    keepAliveClientWithRtt tracer (mkStdGen 0) (pure Terminate) "peer" context
+    keepAliveClientWithRtt tracer (mkStdGen 0) (pure Terminate) context
       (KeepAliveInterval 10)
 
 registeredReader :: KeepAliveRegistry String (IOSim s)
@@ -269,7 +269,7 @@ runKeepAliveClient tracer rng controlMessageSTM registry peer channel keepAliveI
                          timeLimitsKeepAlive
                          channel
                          $ keepAliveClientPeer
-                         $ keepAliveClientWithRtt tracer rng controlMessageSTM peer dqCtx keepAliveInterval in
+                         $ keepAliveClientWithRtt tracer rng controlMessageSTM dqCtx keepAliveInterval in
     bracketKeepAliveClientWithRtt registry peer kacApp
 
 runKeepAliveServer

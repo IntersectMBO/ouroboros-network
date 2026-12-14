@@ -588,7 +588,6 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                                     nullTracer
                                     aaKeepAliveStdGen
                                     controlMessageSTM
-                                    remoteAddress
                                     ctxVar
                                     (KeepAliveInterval aaKeepAliveInterval))
             bracketKeepAliveClientWithRtt (nkKeepAliveRegistry nodeKernel)
