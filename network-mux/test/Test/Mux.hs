@@ -204,6 +204,7 @@ tests =
     , testProperty "slowed: counted per tier"              prop_slowed_by_tier
     , testProperty "slowed: the counters count the slowed bearers of each tier" prop_slowed_counters
     , testProperty "lanes: one lane writes at a time, none after a write that failed" prop_lanes_write_in_turn
+    , testProperty "slice: a borrower short on both buckets is served as the budget's new rate has its bytes" prop_slice_budget_rate
     , testProperty "queueRank: turns from the threshold" prop_queueRank_turns
     , testProperty "chargeAt: takes without waiting"  prop_chargeAt
     , testProperty "busy time: never falls across snapshots, the contended time within it" prop_busy_time_monotone
@@ -6982,6 +6983,70 @@ prop_slowed_by_tier (Standings m) SlowRun { srRate, srCapacity, srBearers, srAft
     standings = fst (servedModel history)
     standingsLate = fst (servedModel
                       (history ++ [(1, lateId, lateGranted, lateGranted `diffTime` lateAsked, 0)]))
+-- | A slice and the budget it borrows from, both empty at the start, each
+-- full again after so many milliseconds; and the budget's rate changed
+-- after a part of the time the first of them takes, to one that fills it in
+-- so many milliseconds.
+data SliceRate = SliceRate !Int !Int !Int !Int !Int !Bool
+  deriving Show
+
+instance Arbitrary SliceRate where
+    arbitrary = do
+      cap     <- choose (1000, 100000)
+      sliceMs <- choose (1000, 10000)
+      budMs   <- choose (1000, 20000)
+      pct     <- choose (5, 95)
+      newMs   <- frequency [ (3, choose (10, 1000)), (1, choose (1000, 40000)) ]
+      back    <- frequency [ (2, pure False), (1, pure True) ]
+      return (SliceRate cap sliceMs budMs pct newMs back)
+    shrink _ = []
+
+-- | A slice's request that both its own bucket and the idle budget are
+-- short of waits for whichever has the bytes first. When the budget's rate
+-- changes meanwhile, that is the budget at its new rate, from the change
+-- on: the request is granted then, not when the old rate would have had
+-- the bytes. A budget disabled and put back at its old rate in the one
+-- transaction is full from then, though its rate reads as it did.
+prop_slice_budget_rate :: SliceRate -> Property
+prop_slice_budget_rate (SliceRate cap sliceMs budMs pct newMs back) =
+    checkCoverage $
+    cover 30 (lent < own && lent < old) "the new rate serves it sooner than either wait before" $
+    cover 15 back                       "disabled and put back at the old rate" $
+    cover 10 (lent > own)               "the slice's own bucket serves it first" $
+    counterexample (show (granted, borrowed, expected)) $
+         counterexample "granted before the bytes were there" (granted >= expected - 1e-6)
+    .&&. counterexample "granted late" (granted <= expected + 1e-5)
+    .&&. counterexample "the source" (abs (lent - own) < 1e-4 || borrowed == (lent < own))
+  where
+    secs :: Int -> Double
+    secs n = fromIntegral n / 1000
+    own, old, x, lent, expected :: Double
+    own  = secs sliceMs
+    old  = secs budMs
+    x    = fromIntegral pct / 100 * min own old
+    -- the budget at the change has what its old rate gave it; the rest
+    -- comes at the new one
+    lent | back      = x
+         | otherwise = x + (1 - x / old) * secs newMs
+    expected = min own lent
+
+    (granted, borrowed) = runSimOrThrow $ do
+      budget <- Bucket.newBucket (fromIntegral cap / old) cap Nothing
+      slice  <- Bucket.newBucket (fromIntegral cap / own) cap Nothing
+      h <- Bucket.registerBearer slice
+      t0 <- getMonotonicTime
+      -- the slice's own, charged to the budget: both are empty
+      _ <- Bucket.awaitGrantBorrowing h budget cap
+      withAsync (do threadDelay (realToFrac x)
+                    now <- getMonotonicTime
+                    if back
+                       then atomically $ do
+                              Bucket.setBucketRate budget now 0
+                              Bucket.setBucketRate budget now (fromIntegral cap / old)
+                       else atomically $ Bucket.setBucketRate budget now (fromIntegral cap / secs newMs)) $ \_ -> do
+        b <- Bucket.awaitGrantBorrowing h budget cap
+        t <- getMonotonicTime
+        return (realToFrac (t `diffTime` t0) :: Double, b)
 
 newtype Standings = Standings (M.Map (Word8, Word64) Bucket.Served)
   deriving Show
