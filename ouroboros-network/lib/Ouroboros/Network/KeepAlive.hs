@@ -16,7 +16,6 @@ module Ouroboros.Network.KeepAlive
 import Control.Concurrent.Class.MonadSTM qualified as Lazy
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (assert)
-import Control.Monad (forM_)
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
 import Control.Tracer (Tracer, traceWith)
@@ -89,7 +88,8 @@ keepAliveClientWithSample
     -> peer
     -> StrictTVar m (M.Map peer PeerGSV)
     -> (KeepAliveRtt -> STM m Bool)
-    -- ^ Accept a sample for this registration before updating its GSV.
+    -- ^ Accept a sample for this registration before updating its GSV. Once
+    -- it rejects a sample the client ends.
     -> KeepAliveInterval
     -> KeepAliveClient m ()
 keepAliveClientWithSample tracer inRng controlMessageSTM peer dqCtx acceptSample
@@ -132,11 +132,20 @@ keepAliveClientWithSample tracer inRng controlMessageSTM peer dqCtx acceptSample
       endTime <- getMonotonicTime
       let rtt = diffTime endTime startTime
           sample = fromSample startTime endTime payloadSize
-      gsv <- atomically $ do
+      accepted <- atomically $ do
         active <- acceptSample (KeepAliveRtt rtt endTime)
         if active then Just <$> updateGsv sample else pure Nothing
-      forM_ gsv $ traceWith tracer . AddSample peer rtt
+      case accepted of
+        -- The registration was retired: no later sample can be published,
+        -- so end the client rather than probe again.
+        Nothing  -> pure (SendMsgDone (pure ()))
+        Just gsv -> do
+          traceWith tracer (AddSample peer rtt gsv)
+          next rng
 
+    -- Wait for the next interval, then probe again unless told to terminate.
+    next :: StdGen -> m (KeepAliveClientSt m ())
+    next rng = do
       delayVar <- registerDelay keepAliveInterval
       decision <- atomically (decisionSTM delayVar)
       now <- getMonotonicTime

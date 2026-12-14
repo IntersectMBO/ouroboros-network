@@ -50,6 +50,7 @@ tests = testGroup "KeepAlive"
     , testCase "reader reacquisition preserves the live registration's sample" unit_reacquire
     , testCase "reconnect cannot revive an old reader or producer" unit_reconnect
     , testCase "a retired response is ignored while the peer is unregistered" unit_retiredResponse
+    , testCase "a retired response ends the client without another probe" unit_retiredResponseEnds
     , testCase "cancellation retires readers and clears the registry" unit_cancellation
     , testCase "an outstanding probe does not publish a successful RTT" unit_pendingProbe
     , testCase "legacy client retains GSV behavior without raw publication" unit_legacy
@@ -192,6 +193,35 @@ unit_retiredResponse =
       emitted <- readTVarIO traced
       pure (Map.null estimates, emitted))
     @?= (True, False)
+
+-- A response that outlives its registration must end the client at once, even
+-- when the control message says 'Continue': it neither waits for the next
+-- interval nor sends another probe whose result could never be published.
+unit_retiredResponseEnds :: Assertion
+unit_retiredResponseEnds =
+    runSimOrThrow (do
+      registry <- newKeepAliveRegistry
+      traced <- newTVarIO False
+      let tracer = mkTracer $ \_ -> atomically (writeTVar traced True)
+      (reader, KeepAliveClient start) <-
+        bracketKeepAliveClientWithRtt registry "peer" $ \context -> do
+          reader <- registeredReader registry
+          pure (reader, keepAliveClientWithRtt tracer (mkStdGen 0) (pure Continue)
+                          context (KeepAliveInterval 10))
+      request <- start
+      respond <- case request of
+        SendMsgKeepAlive _ response -> pure response
+        _ -> error "unit_retiredResponseEnds: expected a probe"
+      before <- getMonotonicTime
+      next <- respond
+      after <- getMonotonicTime
+      ended <- case next of
+        SendMsgDone done    -> True <$ done
+        SendMsgKeepAlive {} -> pure False
+      sample <- atomically (readKeepAliveRtt reader)
+      emitted <- readTVarIO traced
+      pure (ended, diffTime after before, sample, emitted))
+    @?= (True, 0, Nothing, False)
 
 unit_cancellation :: Assertion
 unit_cancellation =
