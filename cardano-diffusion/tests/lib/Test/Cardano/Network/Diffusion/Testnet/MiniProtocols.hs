@@ -482,9 +482,9 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                     }
           in do labelThisThread "ChainSyncClient"
                 bracketSyncWithFetchClient (nkFetchClientRegistry nodeKernel)
-                                           (remoteAddress connId) $
-                  bracket (registerClientChains nodeKernel (remoteAddress connId))
-                          (\_ -> unregisterClientChains nodeKernel (remoteAddress connId))
+                                           connId $
+                  bracket (registerClientChains nodeKernel connId)
+                          (\_ -> unregisterClientChains nodeKernel connId)
                           (\chainVar ->
                             runPeerWithLimitsRnd
                               (((prettyShow connId ++) . (" " ++) . show) `contramap` debugTracer)
@@ -521,7 +521,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
     blockFetchInitiator  =
       MiniProtocolCb $
       \  ExpandedInitiatorContext {
-           eicConnectionId   = connId@ConnectionId { remoteAddress },
+           eicConnectionId   = connId,
            eicControlMessage = controlMessageSTM
          }
          channel
@@ -529,7 +529,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
             bracketFetchClient (nkFetchClientRegistry nodeKernel)
                                (nkKeepAliveRegistry nodeKernel)
                                UnversionedProtocol
-                               remoteAddress
+                               connId
                                $ \clientCtx ->
               runPeerWithLimits
                 (((prettyShow connId ++) . (" " ++) . show) `contramap` debugTracer)
@@ -570,10 +570,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
       :: MiniProtocolCb (ExpandedInitiatorContext NtNAddr PeerTrustable m) ByteString m ()
     keepAliveInitiator  =
       MiniProtocolCb $
-      \  ExpandedInitiatorContext {
-           eicConnectionId   = connId@ConnectionId { remoteAddress },
-           eicControlMessage = controlMessageSTM
-         }
+      \  initiatorContext@ExpandedInitiatorContext { eicConnectionId = connId }
          channel
       -> do labelThisThread "KeepAliveClient"
             let kacApp =
@@ -587,12 +584,11 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                                   keepAliveClientWithRtt
                                     nullTracer
                                     aaKeepAliveStdGen
-                                    controlMessageSTM
                                     ctxVar
                                     (KeepAliveInterval aaKeepAliveInterval))
             bracketKeepAliveClientWithRtt (nkKeepAliveRegistry nodeKernel)
-                                   remoteAddress
-                                   kacApp
+                                          initiatorContext
+                                          kacApp
 
     keepAliveResponder
       :: MiniProtocolCb (ResponderContext NtNAddr) ByteString m ()

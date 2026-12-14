@@ -14,7 +14,8 @@ module Ouroboros.Network.KeepAlive.Registry
   , KeepAliveClientContext
   , keepAlivePeer
   , keepAliveGsvContext
-  , tryPublishKeepAliveRtt
+  , keepAliveCntrlMsgSTM
+  , publishKeepAliveRtt
   , readPeerGSVs
   ) where
 
@@ -30,6 +31,8 @@ import Control.Monad.Class.MonadFork
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 
+import Ouroboros.Network.Context (ConnectionId, ExpandedInitiatorContext (..))
+import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 import Ouroboros.Network.DeltaQ
 
 -- | The latest successfully completed KeepAlive exchange, before smoothing or
@@ -45,7 +48,8 @@ data KeepAliveRtt = KeepAliveRtt {
   deriving (Eq, Show)
 
 -- | Internal lifetime state. Retirement is permanent, including for a producer
--- context retained after its bracket has ended.
+-- context retained after its bracket has ended: from then on the context's
+-- 'keepAliveCntrlMsgSTM' returns 'Terminate'.
 data KeepAliveRttState = RttActive !(Maybe KeepAliveRtt) | RttRetired
 
 -- | Read-only handle pinned to one KeepAlive registration. It never follows a
@@ -59,11 +63,16 @@ newtype KeepAliveRttReader m =
 -- shares that registration's lifetime; the GSV map retains its existing
 -- BlockFetch coordination semantics.
 data KeepAliveClientContext peer m = KeepAliveClientContext {
-       keepAlivePeer       :: !peer,
+       keepAlivePeer        :: !peer,
        -- ^ The peer this registration was made for.
-       keepAliveGsvContext :: !(StrictTVar m (Map peer PeerGSV)),
+       keepAliveGsvContext  :: !(StrictTVar m (Map peer PeerGSV)),
        -- ^ Existing shared GSV state used by the KeepAlive client.
-       keepAliveRttState   :: !(StrictTVar m KeepAliveRttState)
+       keepAliveCntrlMsgSTM :: !(ControlMessageSTM m),
+       -- ^ The connection's control message until the registration is
+       -- retired, and 'Terminate' after. The client accepts samples only until
+       -- it returns 'Terminate', so a client which outlives its registration
+       -- publishes nothing and ends.
+       keepAliveRttState    :: !(StrictTVar m KeepAliveRttState)
        -- ^ Private observation/lifetime cell; consumers receive only a reader.
      }
 
@@ -88,19 +97,18 @@ readKeepAliveRtt (KeepAliveRttReader stateVar) = do
     RttActive sample -> sample
     RttRetired       -> Nothing
 
--- | Tell the client whether this registration accepted the sample so it can
--- update the peer's GSV in the same transaction.
-tryPublishKeepAliveRtt :: MonadSTM m
-                       => KeepAliveClientContext peer m
-                       -> KeepAliveRtt
-                       -> STM m Bool
-tryPublishKeepAliveRtt KeepAliveClientContext { keepAliveRttState } sample = do
+-- | Publish a sample. The client calls it only while 'keepAliveCntrlMsgSTM'
+-- does not return 'Terminate', hence never after retirement;
+-- a retired cell stays retired regardless, so its readers stay empty.
+publishKeepAliveRtt :: MonadSTM m
+                    => KeepAliveClientContext peer m
+                    -> KeepAliveRtt
+                    -> STM m ()
+publishKeepAliveRtt KeepAliveClientContext { keepAliveRttState } sample = do
   state <- readTVar keepAliveRttState
   case state of
-    RttActive _ -> do
-      writeTVar keepAliveRttState (RttActive (Just sample))
-      pure True
-    RttRetired -> pure False
+    RttActive _ -> writeTVar keepAliveRttState (RttActive (Just sample))
+    RttRetired  -> pure ()
 
 -- | A registry which keeps `PeerGSV` information based on `keep-alive`
 -- measurements and independent connection-scoped raw RTT readers.
@@ -133,26 +141,61 @@ bracketKeepAliveClient :: forall m a peer.
                        -> peer
                        -> (StrictTVar m (Map peer PeerGSV) -> m a)
                        -> m a
-bracketKeepAliveClient registry peer action =
-  bracketKeepAliveClientWithRtt registry peer (action . keepAliveGsvContext)
+bracketKeepAliveClient registry@KeepAliveRegistry { dqRegistry } peer action =
+  bracketRegistration registry peer (\_ -> action dqRegistry)
 
 -- | Register a fresh raw-observation cell alongside the existing GSV entry.
 -- Retire it when the client exits, before potentially waiting for BlockFetch
--- cleanup. A new registration never inherits observations at the same peer key.
+-- cleanup; retirement also makes the context's 'keepAliveCntrlMsgSTM' return
+-- 'Terminate'. A new registration never inherits observations at the same
+-- peer key.
+--
+-- The peer key and the control message both come from the connection's
+-- 'ExpandedInitiatorContext', so they cannot belong to different connections.
 -- Rationale: @docs/keepalive-rtt.md#connection-lifetime@.
 bracketKeepAliveClientWithRtt
+    :: forall m a addr extraFlags.
+       (MonadSTM m, MonadFork m, MonadMask m, Ord addr)
+    => KeepAliveRegistry (ConnectionId addr) m
+    -> ExpandedInitiatorContext addr extraFlags m
+    -> (KeepAliveClientContext (ConnectionId addr) m -> m a)
+    -> m a
+bracketKeepAliveClientWithRtt
+    registry@KeepAliveRegistry { dqRegistry }
+    ExpandedInitiatorContext { eicConnectionId   = peer
+                             , eicControlMessage = controlMessageSTM }
+    action =
+  bracketRegistration registry peer $ \stateVar ->
+    action KeepAliveClientContext {
+        keepAlivePeer        = peer,
+        keepAliveGsvContext  = dqRegistry,
+        keepAliveCntrlMsgSTM = keepAliveCntrlMsgSTM stateVar,
+        keepAliveRttState    = stateVar
+      }
+  where
+    keepAliveCntrlMsgSTM :: StrictTVar m KeepAliveRttState
+                         -> ControlMessageSTM m
+    keepAliveCntrlMsgSTM stateVar = do
+      state <- readTVar stateVar
+      case state of
+        RttActive _ -> controlMessageSTM
+        RttRetired  -> pure Terminate
+
+-- | Register the peer's GSV entry and RTT cell, and pass the cell to the
+-- action.
+bracketRegistration
     :: forall m a peer.
        (MonadSTM m, MonadFork m, MonadMask m, Ord peer)
     => KeepAliveRegistry peer m
     -> peer
-    -> (KeepAliveClientContext peer m -> m a)
+    -> (StrictTVar m KeepAliveRttState -> m a)
     -> m a
-bracketKeepAliveClientWithRtt
+bracketRegistration
     KeepAliveRegistry { dqRegistry, keepRegistry, dyingRegistry, rttRegistry }
     peer action = bracket register unregister action
   where
     -- the keepAliveClient will register a PeerGSV and the block fetch client will wait on it.
-    register :: m (KeepAliveClientContext peer m)
+    register :: m (StrictTVar m KeepAliveRttState)
     register =
       atomically $ do
         -- Wait for previous keep alive client to cleanup
@@ -164,14 +207,14 @@ bracketKeepAliveClientWithRtt
           Map.insert peer defaultGSV m
         stateVar <- newTVar (RttActive Nothing)
         modifyTVar rttRegistry $ Map.insert peer (KeepAliveRttReader stateVar)
-        pure (KeepAliveClientContext peer dqRegistry stateVar)
+        pure stateVar
 
     -- It is possible for the keepAlive client to keep running even without a fetch client, but
     -- a fetch client shouldn't run without a keepAlive client.
-    unregister :: KeepAliveClientContext peer m -> m ()
-    unregister KeepAliveClientContext { keepAliveRttState } = uninterruptibleMask_ $ do
+    unregister :: StrictTVar m KeepAliveRttState -> m ()
+    unregister stateVar = uninterruptibleMask_ $ do
       fetchclient_m <- atomically $ do
-        writeTVar keepAliveRttState RttRetired
+        writeTVar stateVar RttRetired
         modifyTVar rttRegistry (Map.delete peer)
         fetchclients <- readTVar keepRegistry
         case Map.lookup peer fetchclients of
