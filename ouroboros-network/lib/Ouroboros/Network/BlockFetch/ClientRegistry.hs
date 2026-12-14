@@ -33,8 +33,7 @@ import Control.Tracer (Tracer)
 
 import Ouroboros.Network.BlockFetch.ClientState
 import Ouroboros.Network.Diffusion.Policies (deactivateTimeout)
-import Ouroboros.Network.KeepAlive.Registry as KeepAlive hiding
-           (publishKeepAliveRtt)
+import Ouroboros.Network.KeepAlive.Registry as KeepAlive
 
 
 

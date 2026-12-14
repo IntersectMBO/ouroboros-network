@@ -25,9 +25,9 @@ import System.Random (StdGen, random)
 
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 import Ouroboros.Network.DeltaQ
-import Ouroboros.Network.KeepAlive.Registry (publishKeepAliveRtt)
-import Ouroboros.Network.KeepAlive.Registry as Registry hiding
-           (publishKeepAliveRtt)
+import Ouroboros.Network.KeepAlive.Registry as Registry
+import Ouroboros.Network.KeepAlive.Types (KeepAliveClientContext (..),
+           KeepAliveRttState (..))
 import Ouroboros.Network.Protocol.KeepAlive.Client
 import Ouroboros.Network.Protocol.KeepAlive.Server
 import Ouroboros.Network.Protocol.KeepAlive.Type
@@ -80,6 +80,19 @@ keepAliveClientWithRtt tracer rng context =
     (keepAlivePeer context)
     (keepAliveGsvContext context)
     (publishKeepAliveRtt context)
+
+-- | Publish a sample. The client calls it only while 'keepAliveCntrlMsgSTM'
+-- does not return 'Terminate', hence never after retirement;
+-- a retired cell stays retired regardless, so its readers stay empty.
+publishKeepAliveRtt :: MonadSTM m
+                    => KeepAliveClientContext peer m
+                    -> KeepAliveRtt
+                    -> STM m ()
+publishKeepAliveRtt KeepAliveClientContext { keepAliveRttState } sample = do
+  state <- readTVar keepAliveRttState
+  case state of
+    RttActive _ -> writeTVar keepAliveRttState (RttActive (Just sample))
+    RttRetired  -> pure ()
 
 keepAliveClientWithSample
     :: forall m peer.

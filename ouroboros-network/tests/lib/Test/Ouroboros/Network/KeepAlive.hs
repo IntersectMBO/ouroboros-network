@@ -170,7 +170,7 @@ unit_latestRaw =
         completeProbe 0.1 (rawClient nullTracer context)
         completeProbe 0.3 (rawClient nullTracer context)
         sample <- atomically (readKeepAliveRtt reader)
-        estimates <- atomically (readTVar (keepAliveGsvContext context))
+        estimates <- atomically (readTVar (dqRegistry registry))
         let estimate = gsvRtt (estimates Map.! testPeer)
         pure (sample, estimate > 0.1 && estimate < 0.3))
     @?= (Just (KeepAliveRtt 0.3 (Time 1.4)), True)
@@ -212,7 +212,7 @@ unit_reconnect =
         oldEnded <- oldResponse >>= ended
         old <- atomically (readKeepAliveRtt oldReader)
         current <- atomically (readKeepAliveRtt reader)
-        estimates <- readTVarIO (keepAliveGsvContext context)
+        estimates <- readTVarIO (dqRegistry registry)
         let gsv = estimates Map.! testPeer
         pure (retired, initial, oldEnded, old, current, sampleTime gsv, gsvRtt gsv))
     @?= ( Nothing, Nothing, True, Nothing, Just (KeepAliveRtt 0.2 (Time 1.3))
@@ -265,7 +265,7 @@ unit_terminatedResponse =
         done <- respond >>= ended
         after <- getMonotonicTime
         sample <- atomically (readKeepAliveRtt reader)
-        estimates <- readTVarIO (keepAliveGsvContext clientContext)
+        estimates <- readTVarIO (dqRegistry registry)
         emitted <- readTVarIO traced
         pure ( done, diffTime after before, sample
              , sampleTime (estimates Map.! testPeer), emitted ))
