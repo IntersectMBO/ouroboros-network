@@ -659,6 +659,11 @@ data PeerSelectionState extraState extraFlags extraPeers peeraddr peerconn =
     --
     activePeers                 :: !(Set peeraddr),
 
+    -- | When each active peer was promoted; its keys are exactly
+    -- 'activePeers'.  The egress tiers gate on this tenure.
+    --
+    activeSince                 :: !(Map peeraddr Time),
+
     -- | A counter to manage the exponential backoff strategy for when to
     -- retry querying for more public root peers. It is negative for retry
     -- counts after failure, and positive for retry counts that are
@@ -847,7 +852,9 @@ data PublicPeerSelectionState peeraddr =
     -- binds its outbound connections to its listening address, as an
     -- initiator-and-responder node does; a root that connects from another
     -- address or port is served by the coin like any other peer.
-    localRootAddrs   :: !(Set peeraddr)
+    localRootAddrs   :: !(Set peeraddr),
+    -- | When each hot upstream peer was promoted; the egress tiers gate on it.
+    hotUpstreamSince :: !(Map peeraddr Time)
   }
   deriving (Show, Generic)
 
@@ -859,7 +866,8 @@ emptyPublicPeerSelectionState :: Ord peeraddr
 emptyPublicPeerSelectionState =
   PublicPeerSelectionState {
     availableToShare = mempty,
-    localRootAddrs   = Set.empty
+    localRootAddrs   = Set.empty,
+    hotUpstreamSince = Map.empty
   }
 
 makePublicPeerSelectionStateVar
@@ -874,11 +882,12 @@ makePublicPeerSelectionStateVar = newTVarIO emptyPublicPeerSelectionState
 --
 toPublicState :: PeerSelectionState extraState extraFlags extraPeers peeraddr peerconn
               -> PublicPeerSelectionState peeraddr
-toPublicState PeerSelectionState { knownPeers, localRootPeers } =
+toPublicState PeerSelectionState { knownPeers, localRootPeers, activeSince } =
    PublicPeerSelectionState {
      availableToShare =
        KnownPeers.getPeerSharingResponsePeers knownPeers,
-     localRootAddrs   = LocalRootPeers.keysSet localRootPeers
+     localRootAddrs   = LocalRootPeers.keysSet localRootPeers,
+     hotUpstreamSince = activeSince
    }
 
 -- | Peer selection view.
@@ -1161,6 +1170,7 @@ emptyPeerSelectionState rng es ep =
       knownPeers                  = KnownPeers.empty,
       establishedPeers            = EstablishedPeers.empty,
       activePeers                 = Set.empty,
+      activeSince                 = Map.empty,
       publicRootBackoffs          = 0,
       publicRootRetryTime         = Time 0,
       inProgressPublicRootsReq    = False,
@@ -1386,6 +1396,7 @@ assertPeerSelectionState extraPeersToSet invariantExtraPeers PeerSelectionState{
     -- The activePeers is a subset of the establishedPeers
     -- which is a subset of the known peers
   . assert (Set.isSubsetOf activePeersSet establishedReadySet)
+  . assert (Map.keysSet activeSince == activePeersSet)
   . assert (Set.isSubsetOf establishedPeersSet knownPeersSet)
 
    -- The localRootPeers and publicRootPeers must not overlap.

@@ -58,6 +58,7 @@ tests =
     [ testProperty "arbitrary"    (prop_arbitrary_LocalRootPeers @NoExtraFlags)
     , testProperty "fromToGroups" (prop_fromToGroups @NoExtraFlags)
     , testProperty "fromGroups"   (prop_fromGroups @NoExtraFlags)
+    , testProperty "memberOfGroups is member of fromGroups" (prop_memberOfGroups @NoExtraFlags)
     , testProperty "shrink"       (prop_shrink_LocalRootPeers @NoExtraFlags)
     , testProperty "clampToLimit" (prop_clampToLimit @NoExtraFlags)
     , testProperty "the governor gives the known peers the new flags"
@@ -347,6 +348,19 @@ prop_shrink_LocalRootPeers x =
 prop_fromGroups :: [(HotValency, WarmValency, Map PeerAddr (LocalRootConfig extraFlags))]
                 -> Bool
 prop_fromGroups = LocalRootPeers.invariant . LocalRootPeers.fromGroups
+
+-- | 'memberOfGroups' is 'member' of 'fromGroups', for every peer the groups
+-- name and for a stranger.
+prop_memberOfGroups
+  :: [(HotValency, WarmValency, Map PeerAddr (LocalRootConfig extraFlags))]
+  -> PeerAddr
+  -> Property
+prop_memberOfGroups groups stranger =
+    conjoin [ counterexample (show p)
+                (LocalRootPeers.memberOfGroups p groups === LocalRootPeers.member p lrps)
+            | p <- stranger : concat [ Map.keys g | (_, _, g) <- groups ] ]
+  where
+    lrps = LocalRootPeers.fromGroups groups
 
 prop_fromToGroups
   :: Eq extraFlags
