@@ -51,7 +51,7 @@ import Data.Char (toLower)
 
 import Network.Mux.Counters (Counters, countGateTimeout)
 import Network.Mux.Egress.Bucket (Bucket, BucketHandle, GrantSource (..),
-           awaitGrantCharged, awaitGrantWaited, takeOnCredit)
+           Wrote (..), awaitGrantCharged, awaitGrantWaited, takeOnCredit)
 import Network.Mux.Timeout
 import Network.Mux.Trace (Error (SDUWriteTimeout))
 import Network.Mux.Types
@@ -479,7 +479,7 @@ muxer egressQueue tracer counters laneEgress
     -- unmask can go, the write blocking interruptibly under the mask as the
     -- queue read does. Masked once, outside the loop, a batch pays the one
     -- unmask application.
-    mask $ \unmask -> batch timeout unmask 0
+    mask $ \unmask -> batch timeout unmask NoWrite
   where
     completionHook :: Time -> Batch m -> STM m Bool
     completionHook = \end Batch { batchBytes = len } -> do
@@ -488,12 +488,13 @@ muxer egressQueue tracer counters laneEgress
         _             -> return ()
       isEmptyTBQueue egressQueue
 
-    -- one batch, then the next, carrying how long the batch took to write,
-    -- for the bearer's standing in the budget's counters
-    batch :: TimeoutFn m -> (forall a. m a -> m a) -> DiffTime -> m void
+    -- one batch, then the next, carrying the rank the batch was granted at
+    -- and how long it took to write, for the bearer's standing in the
+    -- budget's counters
+    batch :: TimeoutFn m -> (forall a. m a -> m a) -> Wrote -> m void
     batch timeout unmask !wrote = do
       start <- getMonotonicTime
-      (end, t2, empty) <-
+      (end, (t2, rank_m), empty) <-
         withBatch egressQueue sduSize batchSize completionHook $
           \Batch { batchSDUs = sdus, batchBytes = len, batchProtocols } -> do
 
@@ -503,11 +504,11 @@ muxer egressQueue tracer counters laneEgress
           -- credit once written. A bearer whose peer is not draining never
           -- consumes tokens. Each lane ends at the instant the write may
           -- start.
-          t2 <- case laneEgress of
-             Unscheduled -> getMonotonicTime
+          granted <- case laneEgress of
+             Unscheduled -> (\t -> (t, Nothing)) <$> getMonotonicTime
 
              Credit _    -> gate timeout
-                         >> getMonotonicTime
+                         >> (\t -> (t, Nothing)) <$> getMonotonicTime
 
              Reserved slice budget -> do
                t0 <- getMonotonicTime
@@ -515,8 +516,9 @@ muxer egressQueue tracer counters laneEgress
                t1 <- getMonotonicTime
                -- the slice's own share, charged to the budget on credit in the
                -- same transaction, or the budget's idle capacity
-               void $ awaitGrantWaited (Just budget) (t1 `diffTime` t0) wrote slice len
-               getMonotonicTime
+               (_, rank) <- awaitGrantWaited (Just budget) (t1 `diffTime` t0) wrote slice len
+               t2 <- getMonotonicTime
+               return (t2, Just rank)
 
              Scheduled_ bucketHandle chargeVar -> do
                let chargeNow :: Time -> Rank -> STM m ()
@@ -537,18 +539,18 @@ muxer egressQueue tracer counters laneEgress
                t2 <- getMonotonicTime
                traceWith tracer (TraceEgressGrant len (t1 `diffTime` t0) (t2 `diffTime` t1)
                                                   (source == FromFloor) rank)
-               return t2
+               return (t2, Just rank)
           -- A write that throws, part of the batch sent or none, is not
           -- counted, and the credit lane does not charge it; a grant's
           -- charge, made as the batch was granted, stands: the connection is
           -- gone with it.
           unmask (void (writeMany tracer timeout sdus))
-          return t2
+          return granted
 
       when empty $ do
         let delta = diffTime end start
         threadDelay (egressInterval - delta)
-      batch timeout unmask (end `diffTime` t2)
+      batch timeout unmask (maybe NoWrite (\rank -> Wrote rank (end `diffTime` t2)) rank_m)
 
     -- the writability gate; a timeout there is counted before it kills the mux
     gate :: TimeoutFn m -> m ()

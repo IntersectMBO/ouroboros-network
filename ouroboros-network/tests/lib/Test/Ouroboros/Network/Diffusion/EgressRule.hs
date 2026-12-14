@@ -624,7 +624,7 @@ prop_granted_rank c@GrantCase { gcFreshMax, gcNeed, gcPools, gcInitial, gcFinal,
       bucket <- Bucket.newBucket (fromIntegral gcNeed) gcNeed Nothing
       h <- Bucket.registerBearer bucket
       chargedRank <- newEmptyTMVarIO
-      let grant = Bucket.awaitGrantCharged Nothing 0 0
+      let grant = Bucket.awaitGrantCharged Nothing 0 Bucket.NoWrite
             (\at' rank -> sink at' rank (Map.singleton (MiniProtocolNum 2) gcNeed)
                             >> putTMVar chargedRank (at', rank)) h gcNeed
                     >>= \(_, returned) -> (,) returned <$> getMonotonicTime
