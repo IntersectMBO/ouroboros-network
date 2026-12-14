@@ -143,6 +143,7 @@ data Rotation = Rotation {
 
 data Bucket m = Bucket {
   bRate     :: !(StrictTVar m Double),   -- ^ bytes/s; @<= 0@ disables the bucket
+  bRateSet  :: !(StrictTVar m Word64),   -- ^ how many times the rate was changed
   bCapacity :: !Int,                     -- ^ bytes; a small multiple of the batch size
   bRotation :: !(Maybe Rotation),        -- ^ order within a tier, if rotating
   bFull     :: !(StrictTVar m Time),     -- ^ the instant the bucket is full again
@@ -427,6 +428,7 @@ newBucket :: (MonadSTM m, MonadMonotonicTime m)
 newBucket rate capacity bRotation = do
   now      <- getMonotonicTime
   bRate    <- newTVarIO rate
+  bRateSet <- newTVarIO 0
   bFull    <- newTVarIO now
   bWaiters <- newTVarIO Map.empty
   bTickets <- newTVarIO (Ticket 0)
@@ -435,7 +437,7 @@ newBucket rate capacity bRotation = do
   bBurst   <- newTVarIO emptyBurstState
   bDetector <- newTVarIO emptyDetector
   bFloor   <- newTVarIO Nothing
-  return Bucket { bRate, bCapacity = capacity, bRotation, bFull, bWaiters, bTickets, bBearers,
+  return Bucket { bRate, bRateSet, bCapacity = capacity, bRotation, bFull, bWaiters, bTickets, bBearers,
                   bStats, bBurst, bDetector, bFloor }
 
 -- | The bursts closed since the last call, oldest first, the one in
@@ -487,10 +489,11 @@ floorPending Bucket { bFloor } = do
 -- old rate would have had their bytes, are woken to ask again at the new
 -- one. A slice is a bucket of its own and keeps its rate.
 setBucketRate :: MonadSTM m => Bucket m -> Time -> Double -> STM m ()
-setBucketRate Bucket { bRate, bCapacity, bFull, bWaiters, bFloor } now rate' = do
+setBucketRate Bucket { bRate, bRateSet, bCapacity, bFull, bWaiters, bFloor } now rate' = do
   rate <- readTVar bRate
   full <- readTVar bFull
   writeTVar bRate rate'
+  when (rate' /= rate) $ modifyTVar bRateSet (+ 1)
   writeTVar bFull (atRate rate rate' bCapacity now full)
   readTVar bWaiters >>= wakeHead
   fl_m <- readTVar bFloor
@@ -676,9 +679,9 @@ wakeFloorPick fl fw = do
 
 
 -- | A grant carries the tier it was made at; 'ShortUntil' says whether the
--- budget a slice borrows from had waiters.
+-- budget a slice borrows from had waiters, and its rate.
 data Attempt = Granted !Word8 | Borrowed !Word8 | FromTheFloor !Word8
-             | Displaced | ShortUntil !Time !Bool
+             | Displaced | ShortUntil !Time !Bool !Word64
 
 -- | What a bearer that is not the head of the budget's queue found at the
 -- floor.
@@ -1012,6 +1015,20 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
       Just Bucket { bWaiters = budgetWaiters } -> not . Map.null <$> readTVar budgetWaiters
       Nothing -> return False
 
+    -- how many times the rate of the budget we borrow from was changed,
+    -- as of the reckoning of the instant its bytes are there, and a wait
+    -- for a change since: one that ends at the rate it began at has moved
+    -- the bytes all the same
+    budgetRate :: STM m Word64
+    budgetRate = case borrow_m of
+      Just Bucket { bRateSet = budgetSet } -> readTVar budgetSet
+      Nothing                              -> return 0
+
+    budgetRateNot :: Word64 -> STM m ()
+    budgetRateNot set = case borrow_m of
+      Just Bucket { bRateSet = budgetSet } -> readTVar budgetSet >>= check . (/= set)
+      Nothing -> retry
+
     budgetIdle :: STM m ()
     budgetIdle = case borrow_m of
       Just Bucket { bWaiters = budgetWaiters } -> readTVar budgetWaiters >>= check . Map.null
@@ -1085,33 +1102,36 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
                         floorLeave fkey_m
                         return (if source == FromBorrow then Borrowed tier else Granted tier)
                       Left ready -> case fkey_m of
-                        Nothing -> ShortUntil ready <$> budgetBusy
+                        Nothing -> ShortUntil ready <$> budgetBusy <*> budgetRate
                         -- the budget is short: if we are the floor's pick, the
                         -- floor serves us, or we wait for whichever is first
                         Just (fl, fkey) -> do
                           r <- tryFloor asked now key fl fkey waiters
                           case r of
                                FloorGranted tier     -> return (FromTheFloor tier)
-                               FloorNotPick          -> ShortUntil ready <$> budgetBusy
-                               FloorShortUntil ready' -> ShortUntil (min ready ready') <$> budgetBusy
-                               BecameHead            -> ShortUntil ready <$> budgetBusy
+                               FloorNotPick          -> ShortUntil ready <$> budgetBusy <*> budgetRate
+                               FloorShortUntil ready' -> ShortUntil (min ready ready') <$> budgetBusy <*> budgetRate
+                               BecameHead            -> ShortUntil ready <$> budgetBusy <*> budgetRate
            case r of
                 Granted tier      -> return (FromBucket, Rank tier)
                 Borrowed tier     -> return (FromBorrow, Rank tier)
                 FromTheFloor tier -> return (FromFloor, Rank tier)
                 Displaced         -> loop asked period entry
-                ShortUntil ready busy -> do
+                ShortUntil ready busy rate -> do
                   -- sleep until the bytes are there; wake early if a lower
                   -- key takes the head, or the rate changes, or the floor
                   -- makes us its pick, or the budget we could not borrow from
                   -- while it had waiters has none: its bytes may be there to
-                  -- borrow
+                  -- borrow, or the budget's rate is another: its bytes may be
+                  -- there sooner
                   sleepOr now ready period entry $
                       (readTVar bWaiters >>= check . (/= Just key) . fmap fst . Map.lookupMin)
                     `orElse`
                       (readTVar bhWake >>= check)
                     `orElse`
                       (check busy >> budgetIdle)
+                    `orElse`
+                      budgetRateNot rate
                   atomically $ writeTVar bhWake False
                   loop asked period entry
 
