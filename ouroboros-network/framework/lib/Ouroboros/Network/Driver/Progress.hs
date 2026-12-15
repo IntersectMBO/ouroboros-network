@@ -338,30 +338,37 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
         getMonotonicTime >>= sendReturned msg
 
     -- Acquire and register the scope of the receive that starts, then report
-    -- the retained input with its original read observations.
-    -- The ledger and the protocol limit come first, so nothing that can fail
-    -- or be interrupted lies between the scope's acquisition and its
-    -- registration, which hands its cleanup to 'recvFailed'.
+    -- the retained input with its original read observations. The ledger is
+    -- built in the transaction which registers the scope; it neither blocks
+    -- nor throws, so an acquired scope is always registered and 'recvFailed'
+    -- can abort it.
     recvStarting :: forall (st :: ps).
                     ActiveState st
                  => StrictTVar m (ObserverState m)
                  -> StateToken st
                  -> m ()
     recvStarting observerVar tok = do
-        -- 'decoded' measured the retained input and trimmed its observations
-        -- to it; they can span several reads, and exceed one chunk, when the
-        -- previous decoder read past its message's end.
-        ObserverState { retainedBytes, retainedSpans } <- readTVarIO observerVar
         let !protocolBound = sizeLimitForState sizes tok
-        inputVar <- newTVarIO
-          (InputState retainedBytes 0 Nothing retainedSpans 0 Receiving)
         scope <- getScope tok
-        atomically $ writeTVar observerVar
-          ObserverState { retainedBytes  = 0
-                        , retainedSpans  = Seq.empty
-                        , currentReceive =
-                            Just $! bounded protocolBound scope inputVar
-                        }
+        retainedSpans <- atomically $ do
+          -- 'decoded' measured the retained input and trimmed its observations
+          -- to it; they can span several reads, and exceed one chunk, when the
+          -- previous decoder read past its message's end.
+          ObserverState { retainedBytes, retainedSpans } <- readTVar observerVar
+          inputVar <- newTVar InputState { suppliedBytes = retainedBytes
+                                         , cursorOffset  = 0
+                                         , cursorTime    = Nothing
+                                         , inputSpans    = retainedSpans
+                                         , elementCount  = 0
+                                         , inputPhase    = Receiving
+                                         }
+          writeTVar observerVar
+            ObserverState { retainedBytes  = 0
+                          , retainedSpans  = Seq.empty
+                          , currentReceive =
+                              Just $! bounded protocolBound scope inputVar
+                          }
+          return retainedSpans
         receiveStarted scope
         mapM_ (receiveInput scope) retainedSpans
       where
@@ -416,11 +423,10 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                 -> CurrentReceive m
                 -> m ()
     recvDecoded observerVar CurrentReceive { currentScope, currentInput } = do
-      (receipt, leftover) <- atomically $ do
-        state <- readTVar currentInput
-        case inputPhase state of
-          Decoded receipt -> return (receipt, retained state)
-          _               -> throwSTM ProgressScopeClosed
+      decodedState <- readTVarIO currentInput
+      (receipt, leftover) <- case inputPhase decodedState of
+        Decoded receipt -> return (receipt, retained decodedState)
+        _               -> throwIO ProgressScopeClosed
       receiveComplete currentScope receipt (leftover > 0)
       atomically $ do
         state <- readTVar currentInput
