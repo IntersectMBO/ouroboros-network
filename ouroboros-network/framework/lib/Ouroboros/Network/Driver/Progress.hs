@@ -97,15 +97,9 @@ data MessageReceipt = MessageReceipt
 data ReceiveScope m = ReceiveScope
   { receiveLimits        :: !ProgressLimits
     -- ^ Request-specific encoded-byte and element bounds.
-  , receiveStarted       :: m ()
-    -- ^ Begin this pinned response before reporting retained or newly read
-    -- input.
   , receiveInputStarting :: m ()
     -- ^ Protect publication after nonempty input is available, before taking
     -- its timestamp. Never invoked while the channel read is blocked.
-  , receiveInput         :: InputObservation -> m ()
-    -- ^ Publish a nonempty input span before decoding it; never re-stamp
-    -- trailing input.
   , receiveAwaitInput    :: m ()
     -- ^ Decoding exhausted available input. Settle local validation gates
     -- before waiting.
@@ -338,18 +332,16 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
     recvStarting observerVar tok = do
         let !currentBound = sizeLimitForState cappedSizes tok
         scope <- getScope tok
-        retainedSpans <- atomically $ do
-          state <- readTVar observerVar
-          writeTVar observerVar state {
-              currentReceive = Just CurrentReceive {
-                currentScope    = scope,
-                currentBound,
-                currentOversize = toException (ExceededSizeLimit tok)
+        atomically $
+          modifyTVar observerVar $ \state ->
+            state {
+                currentReceive = Just CurrentReceive {
+                  currentScope    = scope,
+                  currentBound,
+                  currentOversize = toException (ExceededSizeLimit tok)
+                }
               }
-            }
-          return (inputSpans (observerInput state))
-        receiveStarted scope
-        mapM_ (receiveInput scope) retainedSpans
+        receiveInputStarting scope
 
     -- A chunk the channel returned: unless it is empty, check that it fits
     -- one physical read, protect its publication, take its time and publish
@@ -375,7 +367,6 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                           , inputSpans    = inputSpans input |> observation
                           }
                 }
-        receiveInput currentScope observation
       where
         len :: Word
         len = byteLength chunk
