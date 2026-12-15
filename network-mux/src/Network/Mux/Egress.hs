@@ -13,6 +13,18 @@ module Network.Mux.Egress
   , LaneEgress (..)
   , ChargeSink
   , Lanes (..)
+    -- * The write lock
+  , WriteLock
+  , newWriteLock
+  , withWriteLock
+  , LockStatus (..)
+  , LockState (..)
+  , lockFree
+  , lockTake
+  , lockArrive
+  , lockLeave
+  , lockRelease
+  , lockBreak
     -- $egress
     -- $servicingsSemantics
   , EgressQueue
@@ -39,7 +51,7 @@ import Data.Char (toLower)
 
 import Network.Mux.Counters (Counters, countGateTimeout)
 import Network.Mux.Egress.Bucket (Bucket, BucketHandle, GrantSource (..),
-           awaitGrantCharged, awaitGrantWaited, takeOnCredit)
+           Wrote (..), awaitGrantCharged, awaitGrantWaited, takeOnCredit)
 import Network.Mux.Timeout
 import Network.Mux.Trace (Error (SDUWriteTimeout))
 import Network.Mux.Types
@@ -142,6 +154,74 @@ data Lane = Direct | Slice | Scheduled
 
 laneName :: Lane -> String
 laneName = map toLower . show
+
+-- | The lock the lanes of a bearer write through: free, held by the lane
+-- writing, or broken by a write that did not complete.
+data LockStatus = LockFree | LockHeld | LockBroken
+  deriving (Eq, Show)
+
+-- | The lock's status and the lanes waiting for it, the first to arrive
+-- first.
+data LockState k = LockState {
+    lsStatus  :: !LockStatus,
+    lsWaiting :: ![k]
+  }
+  deriving (Eq, Show)
+
+lockFree :: LockState k
+lockFree = LockState LockFree []
+
+-- | Take the lock: only when it is free, and no other lane arrived before.
+lockTake :: Eq k => k -> LockState k -> Maybe (LockState k)
+lockTake _ (LockState LockFree [])                 = Just (LockState LockHeld [])
+lockTake k (LockState LockFree (k' : ks)) | k == k' = Just (LockState LockHeld ks)
+lockTake _ _                                       = Nothing
+
+-- | Join the lanes waiting, behind those already there.
+lockArrive :: Eq k => k -> LockState k -> LockState k
+lockArrive k st@(LockState status ks)
+  | k `elem` ks = st
+  | otherwise   = LockState status (ks ++ [k])
+
+-- | Give up waiting.
+lockLeave :: Eq k => k -> LockState k -> LockState k
+lockLeave k (LockState status ks) = LockState status (filter (/= k) ks)
+
+-- | The write completed: the lock is for the lane waiting longest.
+lockRelease :: LockState k -> LockState k
+lockRelease (LockState _ ks) = LockState LockFree ks
+
+-- | The write did not complete: no lane takes the lock again.
+lockBreak :: LockState k -> LockState k
+lockBreak (LockState _ ks) = LockState LockBroken ks
+
+newtype WriteLock m k = WriteLock (StrictTVar m (LockState k))
+
+newWriteLock :: MonadSTM m => m (WriteLock m k)
+newWriteLock = WriteLock <$> newTVarIO lockFree
+
+-- | Run a write of lane @k@ with the lock held. The lanes take the lock in
+-- the order they came for it, so a lane which wrote and comes again writes
+-- after every lane that waited meanwhile. A write that throws, or is
+-- cancelled, leaves the lock broken: part of an SDU may be on the wire, and
+-- nothing is to follow it. The lanes waiting stay blocked until the mux,
+-- failing with the write, cancels them.
+withWriteLock :: (MonadSTM m, MonadMask m, Eq k) => WriteLock m k -> k -> m a -> m a
+withWriteLock (WriteLock var) k write =
+  mask $ \restore -> do
+    took <- atomically $ stateTVar var $ \st ->
+              case lockTake k st of
+                   Just st' -> (True, st')
+                   Nothing  -> (False, lockArrive k st)
+    -- blocked under the mask, the wait is interruptible, and a transaction
+    -- that commits is not interrupted: the lane has left the queue, or holds
+    -- the lock
+    unless took $
+      atomically (readTVar var >>= maybe retry (writeTVar var) . lockTake k)
+        `onException` atomically (modifyTVar var (lockLeave k))
+    r <- restore write `onException` atomically (modifyTVar var lockBreak)
+    atomically (modifyTVar var lockRelease)
+    return r
 
 -- | What a lane's muxer does before writing a batch.
 data LaneEgress m =
@@ -399,7 +479,7 @@ muxer egressQueue tracer counters laneEgress
     -- unmask can go, the write blocking interruptibly under the mask as the
     -- queue read does. Masked once, outside the loop, a batch pays the one
     -- unmask application.
-    mask $ \unmask -> batch timeout unmask 0
+    mask $ \unmask -> batch timeout unmask NoWrite
   where
     completionHook :: Time -> Batch m -> STM m Bool
     completionHook = \end Batch { batchBytes = len } -> do
@@ -408,12 +488,13 @@ muxer egressQueue tracer counters laneEgress
         _             -> return ()
       isEmptyTBQueue egressQueue
 
-    -- one batch, then the next, carrying how long the batch took to write,
-    -- for the bearer's standing in the budget's counters
-    batch :: TimeoutFn m -> (forall a. m a -> m a) -> DiffTime -> m void
+    -- one batch, then the next, carrying the rank the batch was granted at
+    -- and how long it took to write, for the bearer's standing in the
+    -- budget's counters
+    batch :: TimeoutFn m -> (forall a. m a -> m a) -> Wrote -> m void
     batch timeout unmask !wrote = do
       start <- getMonotonicTime
-      (end, t2, empty) <-
+      (end, (t2, rank_m), empty) <-
         withBatch egressQueue sduSize batchSize completionHook $
           \Batch { batchSDUs = sdus, batchBytes = len, batchProtocols } -> do
 
@@ -423,11 +504,11 @@ muxer egressQueue tracer counters laneEgress
           -- credit once written. A bearer whose peer is not draining never
           -- consumes tokens. Each lane ends at the instant the write may
           -- start.
-          t2 <- case laneEgress of
-             Unscheduled -> getMonotonicTime
+          granted <- case laneEgress of
+             Unscheduled -> (\t -> (t, Nothing)) <$> getMonotonicTime
 
              Credit _    -> gate timeout
-                         >> getMonotonicTime
+                         >> (\t -> (t, Nothing)) <$> getMonotonicTime
 
              Reserved slice budget -> do
                t0 <- getMonotonicTime
@@ -435,8 +516,9 @@ muxer egressQueue tracer counters laneEgress
                t1 <- getMonotonicTime
                -- the slice's own share, charged to the budget on credit in the
                -- same transaction, or the budget's idle capacity
-               void $ awaitGrantWaited (Just budget) (t1 `diffTime` t0) wrote slice len
-               getMonotonicTime
+               (_, rank) <- awaitGrantWaited (Just budget) (t1 `diffTime` t0) wrote slice len
+               t2 <- getMonotonicTime
+               return (t2, Just rank)
 
              Scheduled_ bucketHandle chargeVar -> do
                let chargeNow :: Time -> Rank -> STM m ()
@@ -457,18 +539,18 @@ muxer egressQueue tracer counters laneEgress
                t2 <- getMonotonicTime
                traceWith tracer (TraceEgressGrant len (t1 `diffTime` t0) (t2 `diffTime` t1)
                                                   (source == FromFloor) rank)
-               return t2
+               return (t2, Just rank)
           -- A write that throws, part of the batch sent or none, is not
           -- counted, and the credit lane does not charge it; a grant's
           -- charge, made as the batch was granted, stands: the connection is
           -- gone with it.
           unmask (void (writeMany tracer timeout sdus))
-          return t2
+          return granted
 
       when empty $ do
         let delta = diffTime end start
         threadDelay (egressInterval - delta)
-      batch timeout unmask (end `diffTime` t2)
+      batch timeout unmask (maybe NoWrite (\rank -> Wrote rank (end `diffTime` t2)) rank_m)
 
     -- the writability gate; a timeout there is counted before it kills the mux
     gate :: TimeoutFn m -> m ()

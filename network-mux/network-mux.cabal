@@ -151,6 +151,7 @@ test-suite test
     Test.Mux.IngressMemory
     Test.Mux.ReqResp
     Test.Mux.Timeout
+    Test.Mux.WriteLock
 
   default-language: Haskell2010
   default-extensions: ImportQualifiedPost

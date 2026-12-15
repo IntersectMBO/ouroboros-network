@@ -471,12 +471,11 @@ run Mux { muxMiniProtocols,
 
     -- One egress queue and one muxer per lane in use. Unscheduled: a single
     -- queue and a single muxer. Scheduled: the lanes write through one lock
-    -- so their batches never interleave on the wire, short of a write cut by
-    -- the mux's end: the lock passes on, and what the next lane writes
-    -- follows the torn SDU until the close resets the connection. The lock
-    -- is held for the write only, never while a lane waits for a grant, so a
-    -- direct SDU waits
-    -- for at most one batch of each other lane. Each lane passes the
+    -- so their batches never interleave on the wire. The lock is held for
+    -- the write only, never while a lane waits for a grant, and passes to
+    -- the lanes in the order they came for it, so a direct SDU waits for at
+    -- most one batch of each other lane. A write that does not complete
+    -- breaks the lock: no lane writes after it. Each lane passes the
     -- writability gate on its own, so a lane granted its tokens may find the
     -- socket filled by another lane's batch in between and block in its
     -- write for that batch's worth: the gate's promise holds per lane, to
@@ -491,11 +490,10 @@ run Mux { muxMiniProtocols,
                , [muxerJob "muxer" q Unscheduled bearer] )
 
       Just MuxEgress { meBudget, meBudgetHandle, meSlice, meLaneOf, meCharge } -> do
-        lock <- newTMVarIO ()
-        let locked = bearer { writeMany = \tr timeout sdus ->
-                                bracket_ (atomically (takeTMVar lock))
-                                         (atomically (putTMVar lock ()))
-                                         (writeMany bearer tr timeout sdus) }
+        lock <- newWriteLock
+        let locked lane = bearer { writeMany = \tr timeout sdus ->
+                                     withWriteLock lock lane
+                                       (writeMany bearer tr timeout sdus) }
             -- the lanes in use, each with what its muxer does before a
             -- write: the slice lane only with a slice bucket
             inUse  = [ (Direct,    Credit meBudget)
@@ -511,7 +509,7 @@ run Mux { muxMiniProtocols,
                                 []    -> queueOf Scheduled
         return ( Lanes { laneQueue = queueOf, laneOf = meLaneOf
                        , laneAll = [ (lane, q) | (lane, q, _) <- qs ] }
-               , [ muxerJob ("muxer-" ++ laneName lane) q egress locked
+               , [ muxerJob ("muxer-" ++ laneName lane) q egress (locked lane)
                  | (lane, q, egress) <- qs ] )
 
     newQueue label = do

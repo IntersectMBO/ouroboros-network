@@ -7,7 +7,9 @@ module Test.Ouroboros.Network.Diffusion.PoolRelays (tests) where
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Monad (forM, forM_, when)
 import Control.Monad.Class.MonadAsync
-import Control.Monad.Class.MonadThrow (MonadCatch, bracket_, throwIO)
+import Control.Monad.Class.MonadTest (exploreRaces)
+import Control.Monad.Class.MonadThrow (MonadCatch, bracket_, onException,
+           throwIO)
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
 import Control.Monad.IOSim
@@ -50,6 +52,11 @@ tests =
     , testProperty "a slow name delays no other"  prop_slow_name
     , testProperty "an answer replaces its name's addresses as it comes" prop_answer_replaces
     , testProperty "a setting change ends the wait; a poll nothing answered, or an empty list, is retried" prop_wakes_and_retries
+    , testProperty "ledger peers turned off ends the poll: no lookup after, the index empty" prop_off_ends_poll
+    , testProperty "ledger peers turned off and on in a poll: the next poll at once, no entry without a bucket" prop_off_and_on
+    , testProperty "polls ended one after another keep the names of the last and of the last to run its course" prop_ended_polls_bounded
+    , testProperty "ledger peers turned off as a poll's transactions run, schedules explored: nothing written but empty after" (prop_off_races 100)
+    , testProperty "an answer that repeats its name's addresses leaves the index unwritten" prop_same_answer_no_write
     , testProperty "an IPv4-mapped address keys as the IPv4 address" prop_key_unmaps
     , testProperty "what a poll learns before a lookup throws stays learnt" prop_answers_outlive_a_throw
     , testProperty "the bounds: a pool's first relays, a name's smallest addresses, entries in rounds" prop_caps
@@ -403,6 +410,8 @@ data Harness m = Harness {
     hInFlight   :: StrictTVar m (Int, Int),
     hThrow      :: Set Int -> m (),     -- ^ the names whose lookup throws
     hSetting    :: AfterSlot -> m (),   -- ^ ledger peers on, after the slot
+    hLinger     :: DiffTime -> m (),    -- ^ how long a cancelled name lookup takes to end
+    hUse        :: StrictTVar m UseLedgerPeers,   -- ^ the setting the thread reads
     hAsked      :: StrictTVar m (Set (Either Int Int)),
     -- ^ the lookups made: a service's, Left, and a name's, Right
     hTraces     :: StrictTVar m [TracePoolRelays]
@@ -421,6 +430,7 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
     dnsMapVar  <- newTVarIO Map.empty
     transVar   <- newTVarIO (Set.empty, Set.empty)
     throwVar   <- newTVarIO Set.empty
+    lingerVar  <- newTVarIO 0
     timeouts   <- initScript' (singletonScript (DNSTimeout 10))
     delays     <- initScript' (singletonScript (DNSLookupDelay 0.01))
     allowances <- newPoolAllowances (return testAllowance) (return (Fresh 0)) 0
@@ -452,7 +462,7 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
               if any (`Set.member` srvTransient) (serviceOf d)
                  then return (Left DNS.TimeoutExpired)
                  else dnsLookupSRV mock kind d conf resolver,
-            dnsLookupIPs = \kind d conf resolver -> do
+            dnsLookupIPs = \kind d conf resolver -> (`onException` (readTVarIO lingerVar >>= threadDelay)) $ do
               atomically $ modifyTVar asked (Set.union (Set.fromList (map Right (nameOf d))))
               throwing <- readTVarIO throwVar
               when (any (`Set.member` throwing) (nameOf d)) $ do
@@ -486,7 +496,8 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
     return Harness { hApply = apply, hAllowances = allowances,
                      hThread = () <$ poolRelaysThread args allowances, hInFlight = inFlight,
                      hThrow = atomically . writeTVar throwVar, hAsked = asked, hTraces = traces,
-                     hSetting = atomically . writeTVar useVar . UseLedgerPeers }
+                     hSetting = atomically . writeTVar useVar . UseLedgerPeers,
+                     hLinger = atomically . writeTVar lingerVar, hUse = useVar }
 
 -- | Run the thread through the schedule, settling 3 s after each phase: a
 -- poll a second with a 10 ms DNS delay per lookup, so both a list change and
@@ -655,6 +666,293 @@ prop_answer_replaces =
             counterexample "the old address stayed" (Map.notMember (addr ipA) atB)
        .&&. counterexample "the slow name's address was dropped" (Map.member (addr ipS) atB)
        .&&. counterexample "later" (Map.keysSet later === Set.fromList [addr ipB, addr ipS])
+
+-- | Names on pools of their own, each lookup taking so many seconds, and
+-- the instant ledger peers are turned off, in hundredths of a second.
+data OffDuringPoll = OffDuringPoll [Int] Int
+  deriving Show
+
+-- | The index written, empty or not, and ledger peers turned off.
+data OffEvent = IndexSet Bool | TurnedOff
+  deriving (Show, Eq)
+
+instance Arbitrary OffDuringPoll where
+  arbitrary = do
+    k     <- choose (2, 6)
+    slows <- vectorOf k (choose (1, 10))
+    -- two lookups run at a time: within the poll, as a rule; as an answer
+    -- comes, just after one, or at any instant
+    let most = max 1 (sum slows `div` 2)
+    off   <- frequency [ (2, (* 100) <$> choose (1, most))
+                       , (2, (\s -> s * 100 + 1) <$> choose (1, most))
+                       , (2, choose (1, 100 * most)) ]
+    return (OffDuringPoll slows off)
+  shrink (OffDuringPoll slows off) =
+       [ OffDuringPoll slows' off | slows' <- shrinkList (const []) slows, length slows' >= 2 ]
+    ++ [ OffDuringPoll slows off' | off' <- shrink off, off' >= 1 ]
+
+-- | Ledger peers turned off while a poll's lookups are out ends the poll:
+-- no lookup is made afterwards, and the index is empty from then on and
+-- never written otherwise, whatever lookups were out answering later.
+prop_off_ends_poll :: OffDuringPoll -> Property
+prop_off_ends_poll (OffDuringPoll slows off) =
+  forAll (vectorOf 6 genIPv4) $ \ips ->
+  -- a cancelled lookup ending at once, or taking its time
+  forAll (elements [0, 0.5]) $ \linger ->
+    let nms = [1 .. length slows]
+        phase = Phase { phPools = Just [ (1, Named n 3001 :| []) | n <- nms ],
+                        phDns = Map.fromList (zip [1 .. 6] (map (: []) ips)),
+                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+        slow n = fromIntegral (slows !! (n - 1))
+        simTrace = runSimTrace sim
+        (before, askedAtOff, soonAfter, askedLater, later, out, traces) =
+          either (error . show) id (traceResult False simTrace)
+        writesAfter = drop 1 (dropWhile (/= TurnedOff) (selectTraceEventsDynamic simTrace))
+        sim :: IOSim s (Map SockAddr [Int], Set (Either Int Int), Map SockAddr [Int],
+                        Set (Either Int Int), Map SockAddr [Int], Int, [TracePoolRelays])
+        sim = do
+          Harness { hApply, hAllowances, hThread, hAsked, hInFlight, hTraces, hLinger }
+            <- newHarness wideCaps slow 1000 1000
+          hLinger linger
+          traceTVarIO (paIndex hAllowances) (\_ new -> return (TraceDynamic (IndexSet (Map.null new))))
+          hApply phase
+          withAsync hThread $ \_ -> do
+            threadDelay (fromIntegral off / 100)
+            b  <- readTVarIO (paIndex hAllowances)
+            o  <- fst <$> readTVarIO hInFlight
+            hApply phase { phPools = Nothing }
+            traceM TurnedOff
+            a0 <- readTVarIO hAsked
+            threadDelay 0.001
+            s  <- readTVarIO (paIndex hAllowances)
+            threadDelay 100
+            a1 <- readTVarIO hAsked
+            l  <- readTVarIO (paIndex hAllowances)
+            ts <- readTVarIO hTraces
+            return (b, a0, s, a1, l, o, ts)
+    in checkCoverage
+     . cover 50 (out > 0)                             "a lookup out as ledger peers are turned off"
+     . cover 30 (Set.size askedAtOff < length slows)  "a name not looked up yet"
+     . cover 30 (not (Map.null before))               "an address indexed before"
+     . counterexample (show (before, askedAtOff, soonAfter, askedLater, later)) $
+            counterexample "a lookup made after" (askedLater === askedAtOff)
+       .&&. counterexample "the index written after" (writesAfter === filter (== IndexSet True) writesAfter)
+       .&&. counterexample "the index at once" (soonAfter === Map.empty)
+       .&&. counterexample "the index later" (later === Map.empty)
+       .&&. counterexample "not traced as disabled"
+              (not (null [ () | PoolRelaysDisabled <- traces ]))
+
+-- | Pools of names, of literal addresses, which are indexed with no
+-- lookup, or of the one service whose target is a name, and when ledger
+-- peers are turned off: as the thread starts, or as so many of the poll's
+-- lookups have ended. Either is an instant the poll's own transactions
+-- run, and no timer of the test's stands between them.
+data OffRace = OffRace [NonEmpty Relay] Int
+  deriving Show
+
+instance Arbitrary OffRace where
+  arbitrary = do
+    k     <- choose (1, 3)
+    pools <- vectorOf k $ (:|) <$> relay <*> frequency [ (2, pure []), (1, (: []) <$> relay) ]
+    OffRace pools <$> choose (0, 3)
+    where
+      relay = frequency [ (3, Named <$> choose (1, 3) <*> pure 3001), (2, pure (Service 1))
+                        , (2, Literal <$> genIPv4 <*> pure 3001) ]
+  shrink (OffRace pools off) =
+       [ OffRace pools' off | pools' <- shrinkList (const []) pools, not (null pools') ]
+    ++ [ OffRace pools off' | off' <- shrink off ]
+
+-- | Ledger peers turned off at an instant a poll's own transactions run,
+-- in the orders of them the exploration reaches: once the setting is off
+-- neither the index nor the buckets are written but empty, and the index
+-- is empty in the end.
+prop_off_races :: Int -> OffRace -> Property
+prop_off_races bound (OffRace pools off) =
+  forAll (vectorOf 4 genIPv4) $ \ips ->
+    let phase = Phase { phPools = Just (zip [1 ..] pools),
+                        phDns = Map.fromList (zip [1 .. 4] (map (: []) ips)),
+                        phSrv = Map.singleton 1 [Target (Just 4) 0 1 3001],
+                        phTransient = Set.empty, phSrvTransient = Set.empty }
+        sim :: IOSim s (Map SockAddr [Int])
+        sim = do
+          exploreRaces
+          Harness { hApply, hAllowances, hThread, hUse, hAsked, hInFlight }
+            <- newHarness wideCaps (const 0) 1000 1000
+          traceTVarIO (paIndex hAllowances) (\_ new -> return (TraceDynamic (IndexSet (Map.null new))))
+          traceTVarIO (paBuckets hAllowances) (\_ new -> return (TraceDynamic (IndexSet (IntMap.null new))))
+          traceTVarIO hUse (\_ new -> return (TraceDynamic (if new == DontUseLedgerPeers then TurnedOff else IndexSet True)))
+          hApply phase
+          let turnOff = do
+                atomically $ do
+                  asked     <- readTVar hAsked
+                  (out, _)  <- readTVar hInFlight
+                  check (Set.size asked - out >= off)
+                hApply phase { phPools = Nothing }
+          withAsync turnOff $ \_ -> withAsync hThread $ \_ -> do
+            threadDelay 1
+            readTVarIO (paIndex hAllowances)
+    in exploreSimTrace (\o -> o { explorationScheduleBound = bound }) sim $ \_ trace ->
+         let events = selectTraceEventsDynamic trace
+             later  = drop 1 (dropWhile (/= TurnedOff) events) in
+         tabulate "turned off" [ if TurnedOff `elem` events then "after " ++ show off ++ " lookups" else "never" ] $
+              counterexample "the index or the buckets written after" (later === filter (== IndexSet True) later)
+         .&&. counterexample "the index in the end"
+                (TurnedOff `notElem` events
+                 .||. either (const Map.empty) id (traceResult False trace) === Map.empty)
+
+-- | 'OffDuringPoll', how long after ledger peers are turned on again, and
+-- how long a cancelled lookup takes to end, both in hundredths of a second.
+data OffOn = OffOn OffDuringPoll Int Int
+  deriving Show
+
+instance Arbitrary OffOn where
+  arbitrary = OffOn <$> arbitrary
+                    <*> frequency [ (2, pure 0), (1, pure 1), (2, choose (2, 300)) ]
+                    <*> frequency [ (1, pure 0), (2, choose (1, 300)) ]
+  shrink (OffOn o back linger) =
+       [ OffOn o' back linger | o' <- shrink o ]
+    ++ [ OffOn o back' linger | back' <- shrink back ]
+    ++ [ OffOn o back linger' | linger' <- shrink linger ]
+
+-- | Ledger peers turned off while a poll's lookups are out and on again,
+-- at once or later, the lookups cancelled taking their time to end one
+-- after another: the poll that was running writes nothing more, the
+-- next one starts with the setting and not an interval later, and at no
+-- time does the index hold a position there is no bucket for.
+prop_off_and_on :: OffOn -> Property
+prop_off_and_on (OffOn (OffDuringPoll slows off) back linger) =
+  forAll (vectorOf 6 genIPv4) $ \ips ->
+    let nms = [1 .. length slows]
+        phase = Phase { phPools = Just [ (1, Named n 3001 :| []) | n <- nms ],
+                        phDns = Map.fromList (zip [1 .. 6] (map (: []) ips)),
+                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+        slow n = fromIntegral (slows !! (n - 1))
+        (orphans, out, final, buckets) = runSimOrThrow $ do
+          Harness { hApply, hAllowances, hThread, hInFlight, hLinger }
+            <- newHarness wideCaps slow 1000 1000
+          hLinger (fromIntegral linger / 100)
+          orphanVar <- newTVarIO (0 :: Int)
+          let watch = do
+                n <- atomically $ do
+                  index <- readTVar (paIndex hAllowances)
+                  bs    <- readTVar (paBuckets hAllowances)
+                  return (length [ () | ps <- Map.elems index, i <- ps, IntMap.notMember i bs ])
+                atomically $ modifyTVar orphanVar (+ n)
+                threadDelay 0.01
+                watch
+          hApply phase
+          withAsync hThread $ \_ -> do
+            threadDelay (fromIntegral off / 100)
+            o <- fst <$> readTVarIO hInFlight
+            hApply phase { phPools = Nothing }
+            withAsync watch $ \_ -> do
+              threadDelay (fromIntegral back / 100)
+              hApply phase
+              -- every lookup anew, two at a time, well inside the interval
+              threadDelay (fromIntegral (sum slows) + 2 * fromIntegral linger / 100 + 5)
+              orphaned <- readTVarIO orphanVar
+              f  <- readTVarIO (paIndex hAllowances)
+              bs <- readTVarIO (paBuckets hAllowances)
+              return (orphaned, o, f, IntMap.size bs)
+    in checkCoverage
+     . cover 50 (out > 0)   "a lookup out as ledger peers are turned off"
+     . cover 30 (back == 0) "turned on again at once"
+     . cover 20 (0 < back && back < linger) "turned on again as the lookups are ending"
+     . counterexample (show (orphans, final, buckets)) $
+            counterexample "an entry without a bucket" (orphans === 0)
+       .&&. counterexample "the index" (final === snd (pollPhase wideCaps (Memory Map.empty Map.empty) phase))
+       .&&. counterexample "the buckets" (buckets === length nms)
+
+-- | Polls ended early one after another, each over a list of its own, and
+-- whether a poll ran its course before them.
+data EndedPolls = EndedPolls Int Bool
+  deriving Show
+
+instance Arbitrary EndedPolls where
+  arbitrary = EndedPolls <$> choose (2, 4) <*> arbitrary
+  shrink (EndedPolls n settle) = [ EndedPolls n' settle | n' <- [2 .. n - 1] ] ++ [ EndedPolls n False | settle ]
+
+-- | Polls ended early by a change of the setting, each over a list with a
+-- name of its own that answered and a slow one that did not: what is kept
+-- is the names of the last of them and those known as the last poll to
+-- run its course ended, not every name any of them looked up. The final
+-- list has every name and no lookup answers, so the index is what was
+-- kept.
+prop_ended_polls_bounded :: EndedPolls -> Property
+prop_ended_polls_bounded (EndedPolls n settle) =
+  forAll (vectorOf 6 genIPv4 `suchThat` (\ips -> Set.size (Set.fromList ips) == 6)) $ \ips ->
+    let dns = Map.fromList (zip [1 .. 6] (map (: []) ips))
+        phase relays = Phase { phPools = Just [ (1, relays) ], phDns = dns, phSrv = Map.empty,
+                               phTransient = Set.empty, phSrvTransient = Set.empty }
+        addr i = IP.toSockAddr (IP.IPv4 (ips !! (i - 1)), 0)
+        slow i = if i == 6 then 100 else 1
+        final = runSimOrThrow $ do
+          Harness { hApply, hAllowances, hThread, hSetting } <- newHarness wideCaps slow 1000 1000
+          hApply (if settle then phase (Named 1 3001 :| []) else (phase (Named 1 3001 :| [])) { phPools = Just [] })
+          withAsync hThread $ \_ -> do
+            threadDelay 3
+            forM_ [1 .. n] $ \j -> do
+              hApply (phase (Named (j + 1) 3001 :| [Named 6 3001]))
+              hSetting (After (SlotNo (fromIntegral j)))
+              -- its own name answered, the slow one out
+              threadDelay 3
+            hApply (phase (Named 1 3001 :| [ Named i 3001 | i <- [2 .. 6] ])) { phTransient = Set.fromList [1 .. 6] }
+            hSetting (After (SlotNo 99))
+            threadDelay 150
+            readTVarIO (paIndex hAllowances)
+    in cover 30 settle "a poll ran its course before" $
+       Map.keysSet final === Set.fromList (addr (n + 1) : [ addr 1 | settle ])
+
+-- | What a name answers in the second of two polls: the same address,
+-- another, nothing for a transient failure, or that it does not exist.
+data Again = Same | Moved | Transient | Gone
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | A mark in the simulation's trace, and a write of the index.
+data IndexEvent = SecondPoll | IndexWritten
+  deriving (Eq, Show)
+
+-- | The index is read on every grant, so a poll writes it only where an
+-- answer moves a route: twice as it starts, for the list and for what is
+-- known, and once for every name whose addresses are other than they were.
+-- A name answering as before, or kept as last known through a transient
+-- failure, writes nothing.
+prop_same_answer_no_write :: Property
+prop_same_answer_no_write =
+  forAllShrink (choose (1, 6) >>= \k -> vectorOf k (elements [minBound .. maxBound]))
+               (filter (not . null) . shrinkList (\a -> [ Same | a /= Same ])) $ \agains ->
+  forAll (vectorOf 12 genIPv4) $ \ips ->
+    ips == nub ips ==>
+    let nms  = [1 .. length agains]
+        pools  = Just [ (1, Named n 3001 :| []) | n <- nms ]
+        first  = Phase { phPools = pools, phDns = Map.fromList [ (n, [ips !! (n - 1)]) | n <- nms ],
+                         phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+        second = first { phDns = Map.fromList [ (n, [ips !! (if a == Moved then n + 5 else n - 1)])
+                                              | (n, a) <- zip nms agains, a /= Gone ],
+                         phTransient = Set.fromList [ n | (n, Transient) <- zip nms agains ] }
+        moved  = length (filter (`elem` [Moved, Gone]) agains)
+        sim :: IOSim s (Map SockAddr [Int])
+        sim = do
+          Harness { hApply, hAllowances, hThread } <- newHarness wideCaps (const 0) 1000 1000
+          traceTVarIO (paIndex hAllowances) (\_ _ -> return (TraceDynamic IndexWritten))
+          hApply first
+          withAsync hThread $ \_ -> do
+            threadDelay 500
+            traceM SecondPoll
+            -- the same list and the same setting: polled a period on
+            hApply second
+            threadDelay 1000
+            readTVarIO (paIndex hAllowances)
+        trace  = runSimTrace sim
+        writes = length (filter (== IndexWritten) (drop 1 (dropWhile (/= SecondPoll) (selectTraceEventsDynamic trace))))
+        expected = snd (pollPhase wideCaps (fst (pollPhase wideCaps (Memory Map.empty Map.empty) first)) second)
+    in checkCoverage
+     . cover 10 (moved == 0)                         "no name's addresses moved"
+     . cover 20 (Same `elem` agains && moved > 0)    "a name as before beside one that moved"
+     . cover 20 (Transient `elem` agains)            "a name kept as last known"
+     . counterexample (show (writes, moved)) $
+            counterexample "the index's writes in the second poll" (writes === 2 + moved)
+       .&&. counterexample "the index" (either (const Map.empty) id (traceResult False trace) === expected)
 
 -- | The wait between polls ends when the ledger peers setting changes, so
 -- a phase applied after a toggle is polled at once, not a period later; a

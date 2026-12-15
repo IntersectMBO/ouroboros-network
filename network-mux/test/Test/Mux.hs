@@ -203,9 +203,12 @@ tests =
     , testProperty "slowed: a standing is a decayed ratio" prop_slowdown_laws
     , testProperty "slowed: counted per tier"              prop_slowed_by_tier
     , testProperty "slowed: the counters count the slowed bearers of each tier" prop_slowed_counters
+    , testProperty "lanes: one lane writes at a time, none after a write that failed" prop_lanes_write_in_turn
+    , testProperty "slowed: a write counts at the tier its batch was granted at" prop_served_write_tier
+    , testProperty "slice: a borrower short on both buckets is served as the budget's new rate has its bytes" prop_slice_budget_rate
     , testProperty "queueRank: turns from the threshold" prop_queueRank_turns
     , testProperty "chargeAt: takes without waiting"  prop_chargeAt
-    , testProperty "busy time: never falls across snapshots" prop_busy_time_monotone
+    , testProperty "busy time: never falls across snapshots, the contended time within it" prop_busy_time_monotone
     , testProperty "schedule matches the replay"  prop_bucket_schedule
     , testProperty "the counters hold no thunks"  prop_bucket_stats_no_thunks
     , testProperty "schedule matches the replay, idle floor attached" prop_bucket_schedule_idle_floor
@@ -6625,16 +6628,30 @@ prop_served_bounded (ServedHistory grants) =
 -- window.
 servedModel :: [(Word8, Word64, Time, DiffTime, DiffTime)]
             -> (M.Map (Word8, Word64) Bucket.Served, Time)
-servedModel = List.foldl' step (M.empty, Time 0)
+servedModel = List.foldl' servedModelStep (M.empty, Time 0)
+
+-- | 'servedModel' for requests that each report, last, the write of the
+-- bearer's batch before, granted at the same tier: it adds to the standing
+-- the bearer has there, if any, as of its last grant, and the grant follows.
+servedModelWrote :: [(Word8, Word64, Time, DiffTime, DiffTime, DiffTime)]
+                 -> (M.Map (Word8, Word64) Bucket.Served, Time)
+servedModelWrote = List.foldl' step (M.empty, Time 0)
+  where
+    step (m, pruned) (tier, b, t, waited, own, wrote) =
+      servedModelStep (M.adjust (\sv -> sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac wrote }) (tier, b) m, pruned)
+                      (tier, b, t, waited, own)
+
+servedModelStep :: (M.Map (Word8, Word64) Bucket.Served, Time)
+                -> (Word8, Word64, Time, DiffTime, DiffTime)
+                -> (M.Map (Word8, Word64) Bucket.Served, Time)
+servedModelStep (m, pruned) (tier, b, t, waited, own)
+  | t `diffTime` pruned >= w
+  = (record (M.filter (\sv -> t `diffTime` Bucket.svLast sv <= w) m), t)
+  | otherwise
+  = (record m, pruned)
   where
     w = Bucket.servedWindow
-    step (m, pruned) (tier, b, t, waited, own)
-      | t `diffTime` pruned >= w
-      = (record (M.filter (\sv -> t `diffTime` Bucket.svLast sv <= w) m), t)
-      | otherwise
-      = (record m, pruned)
-      where
-        record = M.alter (Just . Bucket.servedStep t waited own) (tier, b)
+    record = M.alter (Just . Bucket.servedStep t waited own) (tier, b)
 
 -- | A grant that neither waited nor reported any own time.
 plain :: (Word8, Word64, Time) -> (Word8, Word64, Time, DiffTime, DiffTime)
@@ -6951,7 +6968,7 @@ prop_slowed_by_tier (Standings m) SlowRun { srRate, srCapacity, srBearers, srAft
         forM sbTakes $ \(gap, bytes, gate, wrote) -> do
           threadDelay gap
           asked <- getMonotonicTime
-          src <- Bucket.awaitGrantWaited Nothing gate wrote h bytes
+          (src, _) <- Bucket.awaitGrantWaited Nothing gate (Bucket.Wrote (Bucket.Rank sbTier) wrote) h bytes
           granted <- getMonotonicTime
           return (asked, granted, gate, wrote, src)
       threadDelay srAfter
@@ -6968,19 +6985,161 @@ prop_slowed_by_tier (Standings m) SlowRun { srRate, srCapacity, srBearers, srAft
       (late, stats') <- withAsync (Bucket.awaitGrant hHead srCapacity) $ \_ -> do
         atomically $ Bucket.bucketSnapshot bucket t0 >>= \(_, _, queued, _) -> check (queued == 1)
         asked <- getMonotonicTime
-        src <- Bucket.awaitGrantWaited Nothing 0 0 hLate 1
+        (src, _) <- Bucket.awaitGrantWaited Nothing 0 Bucket.NoWrite hLate 1
         granted <- getMonotonicTime
         (st, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket granted
         return ((Bucket.bearerId hLate, asked, granted, src), st)
       return ( [ (sbTier b, i, asked, granted, gate, wrote, src)
                | (i, b, g) <- zip3 [0 ..] srBearers gs, (asked, granted, gate, wrote, src) <- g ]
              , Bucket.bsServed stats, late, Bucket.bsServed stats' )
-    history = List.sortOn (\(_, _, t, _, _) -> t)
-                [ (tier, i, granted, granted `diffTime` asked, gate + wrote)
+    history = List.sortOn (\(_, _, t, _, _, _) -> t)
+                [ (tier, i, granted, granted `diffTime` asked, gate, wrote)
                 | (tier, i, asked, granted, gate, wrote, _) <- grants ]
-    standings = fst (servedModel history)
-    standingsLate = fst (servedModel
-                      (history ++ [(1, lateId, lateGranted, lateGranted `diffTime` lateAsked, 0)]))
+    standings = fst (servedModelWrote history)
+    standingsLate = fst (servedModelWrote
+                      (history ++ [(1, lateId, lateGranted, lateGranted `diffTime` lateAsked, 0, 0)]))
+
+-- | One bearer's requests, each at a tier of its own: a pause, the bytes,
+-- the wait at the gate, the tier, and how long the batch then takes to
+-- write.
+data TierRun = TierRun !Double !Int ![(DiffTime, Int, DiffTime, Word8, DiffTime)]
+  deriving Show
+
+instance Arbitrary TierRun where
+    arbitrary = do
+      rate  <- genRate
+      cap   <- genCapacity
+      n     <- choose (1, 12 :: Int)
+      takes <- vectorOf n $
+        (,,,,) <$> frequency [ (3, pure 0), (2, millis 500), (1, millis 120000) ]
+               <*> genBytes cap
+               <*> frequency [ (1, pure 0), (2, millis 200) ]
+               <*> frequency [ (2, pure 1), (2, pure 4), (1, elements [0, 2, 3, 255]) ]
+               <*> frequency [ (1, pure 0), (3, millis 700) ]
+      return (TierRun rate cap takes)
+      where
+        millis m = (\k -> fromIntegral (k :: Int) / 1000) <$> choose (0, m)
+    shrink (TierRun rate cap takes) =
+      [ TierRun rate cap ts | ts <- shrinkList shrinkTake takes, not (null ts) ]
+      where
+        shrinkTake (gap, bytes, gate, tier, wrote) =
+             [ (0, bytes, gate, tier, wrote) | gap /= 0 ]
+          ++ [ (gap, bytes, 0, tier, wrote)  | gate /= 0 ]
+          ++ [ (gap, bytes, gate, 1, wrote)  | tier /= 1 ]
+
+-- | A batch's write is known once it is done, and reported with the
+-- bearer's next request: it counts in the bearer's standing at the tier the
+-- batch was granted at, whatever tier the next request is granted at. The
+-- wait for tokens and the wait at the gate count at the grant's own tier.
+-- The write is no grant: it adds to the standing the bearer has at its
+-- batch's tier, if any, as of its last grant there, so at the request's
+-- own tier it ages with the rest, and at another it leaves the last grant
+-- when it was.
+prop_served_write_tier :: TierRun -> Property
+prop_served_write_tier (TierRun rate cap takes) =
+    checkCoverage $
+    cover 30 (or [ p /= t && w > 0 | ((_, _, _, p, w), (_, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at another tier than its batch's" $
+    cover 20 (or [ p == t && w > 0 | ((_, _, _, p, w), (_, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at its batch's tier" $
+    cover 5  (or [ p /= t && w > 0 && gap > Bucket.servedWindow
+                 | ((_, _, _, p, w), (gap, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at another tier a window after its grant" $
+    cover 5  (or [ p == t && w > 0 && gap > Bucket.servedWindow
+                 | ((_, _, _, p, w), (gap, _, _, t, _)) <- zip takes (drop 1 takes) ])
+             "a write reported at its batch's tier a window after its grant" $
+    cover 20 (or [ waited > 0 | Right (_, _, _, waited, _) <- history ]) "a grant that waited" $
+      served === fst (List.foldl' step (M.empty, Time 0) history)
+  where
+    step acc (Right grant)             = servedModelStep acc grant
+    step (m, pruned) (Left (p, b, pw)) =
+      (M.adjust (\sv -> sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac (pw :: DiffTime) }) (p, b) m, pruned)
+
+    (served, history) = runSimOrThrow $ do
+      bucket <- Bucket.newBucket rate cap Nothing
+      h <- Bucket.registerBearer bucket
+      let go _ [] = return []
+          go wrote ((gap, bytes, gate, tier, w) : rest) = do
+            threadDelay gap
+            atomically $ Bucket.setRank h (Bucket.Rank tier)
+            asked <- getMonotonicTime
+            void $ Bucket.awaitGrantWaited Nothing gate wrote h bytes
+            granted <- getMonotonicTime
+            let waited = granted `diffTime` asked
+                b      = Bucket.bearerId h
+                steps  = case wrote of
+                  Bucket.Wrote (Bucket.Rank p) pw -> [ Left (p, b, pw), Right (tier, b, granted, waited, gate) ]
+                  Bucket.NoWrite                  -> [ Right (tier, b, granted, waited, gate) ]
+            (steps ++) <$> go (Bucket.Wrote (Bucket.Rank tier) w) rest
+      hist <- go Bucket.NoWrite takes
+      end <- getMonotonicTime
+      (stats, _, _, _) <- atomically $ Bucket.bucketSnapshot bucket end
+      return (Bucket.bsServed stats, hist)
+
+-- | A slice and the budget it borrows from, both empty at the start, each
+-- full again after so many milliseconds; and the budget's rate changed
+-- after a part of the time the first of them takes, to one that fills it in
+-- so many milliseconds.
+data SliceRate = SliceRate !Int !Int !Int !Int !Int !Bool
+  deriving Show
+
+instance Arbitrary SliceRate where
+    arbitrary = do
+      cap     <- choose (1000, 100000)
+      sliceMs <- choose (1000, 10000)
+      budMs   <- choose (1000, 20000)
+      pct     <- choose (5, 95)
+      newMs   <- frequency [ (3, choose (10, 1000)), (1, choose (1000, 40000)) ]
+      back    <- frequency [ (2, pure False), (1, pure True) ]
+      return (SliceRate cap sliceMs budMs pct newMs back)
+    shrink _ = []
+
+-- | A slice's request that both its own bucket and the idle budget are
+-- short of waits for whichever has the bytes first. When the budget's rate
+-- changes meanwhile, that is the budget at its new rate, from the change
+-- on: the request is granted then, not when the old rate would have had
+-- the bytes. A budget disabled and put back at its old rate in the one
+-- transaction is full from then, though its rate reads as it did.
+prop_slice_budget_rate :: SliceRate -> Property
+prop_slice_budget_rate (SliceRate cap sliceMs budMs pct newMs back) =
+    checkCoverage $
+    cover 30 (lent < own && lent < old) "the new rate serves it sooner than either wait before" $
+    cover 15 back                       "disabled and put back at the old rate" $
+    cover 10 (lent > own)               "the slice's own bucket serves it first" $
+    counterexample (show (granted, borrowed, expected)) $
+         counterexample "granted before the bytes were there" (granted >= expected - 1e-6)
+    .&&. counterexample "granted late" (granted <= expected + 1e-5)
+    .&&. counterexample "the source" (abs (lent - own) < 1e-4 || borrowed == (lent < own))
+  where
+    secs :: Int -> Double
+    secs n = fromIntegral n / 1000
+    own, old, x, lent, expected :: Double
+    own  = secs sliceMs
+    old  = secs budMs
+    x    = fromIntegral pct / 100 * min own old
+    -- the budget at the change has what its old rate gave it; the rest
+    -- comes at the new one
+    lent | back      = x
+         | otherwise = x + (1 - x / old) * secs newMs
+    expected = min own lent
+
+    (granted, borrowed) = runSimOrThrow $ do
+      budget <- Bucket.newBucket (fromIntegral cap / old) cap Nothing
+      slice  <- Bucket.newBucket (fromIntegral cap / own) cap Nothing
+      h <- Bucket.registerBearer slice
+      t0 <- getMonotonicTime
+      -- the slice's own, charged to the budget: both are empty
+      _ <- Bucket.awaitGrantBorrowing h budget cap
+      withAsync (do threadDelay (realToFrac x)
+                    now <- getMonotonicTime
+                    if back
+                       then atomically $ do
+                              Bucket.setBucketRate budget now 0
+                              Bucket.setBucketRate budget now (fromIntegral cap / old)
+                       else atomically $ Bucket.setBucketRate budget now (fromIntegral cap / secs newMs)) $ \_ -> do
+        b <- Bucket.awaitGrantBorrowing h budget cap
+        t <- getMonotonicTime
+        return (realToFrac (t `diffTime` t0) :: Double, b)
 
 newtype Standings = Standings (M.Map (Word8, Word64) Bucket.Served)
   deriving Show
@@ -7025,7 +7184,7 @@ prop_slowed_counters SlowRun { srRate, srCapacity, srBearers, srAfter } =
         forM sbTakes $ \(gap, bytes, gate, wrote) -> do
           threadDelay gap
           asked <- getMonotonicTime
-          void $ Bucket.awaitGrantWaited Nothing gate wrote h bytes
+          void $ Bucket.awaitGrantWaited Nothing gate (Bucket.Wrote (Bucket.Rank sbTier) wrote) h bytes
           granted <- getMonotonicTime
           return (asked, granted, gate, wrote)
       threadDelay srAfter
@@ -7036,8 +7195,8 @@ prop_slowed_counters SlowRun { srRate, srCapacity, srBearers, srAfter } =
                | (i, b, g) <- zip3 [0 ..] srBearers gs, (asked, granted, gate, wrote) <- g ]
              , [ (t, Counters.tcServed c, Counters.tcSlowed c)
                | (t, c) <- Counters.scTiers sc ] )
-    standings = fst (servedModel (List.sortOn (\(_, _, t, _, _) -> t)
-                       [ (tier, i, granted, granted `diffTime` asked, gate + wrote)
+    standings = fst (servedModelWrote (List.sortOn (\(_, _, t, _, _, _) -> t)
+                       [ (tier, i, granted, granted `diffTime` asked, gate, wrote)
                        | (tier, i, asked, granted, gate, wrote) <- grants ]))
     recent    = M.filter (\sv -> now `diffTime` Bucket.svLast sv <= Bucket.servedWindow) standings
     oracle    = [ (tier, length svs, [ (f, length (filter (Bucket.slowedBy f) svs))
@@ -7999,10 +8158,12 @@ instance Arbitrary BusyTrace where
   shrink (BusyTrace ops) =
     [ BusyTrace ops' | ops' <- shrinkList (const []) ops, busyWellFormed ops' ]
 
--- | What the counters publish never falls: a period closed by a step whose
--- clock trails a snapshot that counted it further ends at the snapshot's
--- instant. Over the pure core, the busy and contended times of the
--- snapshots, in order, are non-decreasing.
+-- | What the counters publish never falls, and the contended time lies
+-- within the busy time: a step whose clock trails a step or a snapshot
+-- before it is made at that one's instant, so a period neither starts nor
+-- closes before what was counted already. Over the pure core, the busy and
+-- contended times of the snapshots, in order, are non-decreasing, and the
+-- contended time is never the longer.
 prop_busy_time_monotone :: BusyTrace -> Property
 prop_busy_time_monotone (BusyTrace ops) =
     checkCoverage $
@@ -8015,25 +8176,27 @@ prop_busy_time_monotone (BusyTrace ops) =
     counterexample (show snaps) $
          counterexample "busy fell" (nonDecreasing (map fst snaps))
     .&&. counterexample "contended fell" (nonDecreasing (map snd snaps))
+    .&&. counterexample "contended beyond busy" (all (\(b, c) -> c <= b) snaps)
     .&&. counterexample "busy" (map fst snaps === [ v | (v, _, _) <- model 1 ])
     .&&. counterexample "contended" (map snd snaps === [ v | (v, _, _) <- model 2 ])
     .&&. counterexample "bursts over" (overs === fst (lengths ops))
   where
     -- the histogram counts each closed period at the length busy time
-    -- counted it: to its close or the latest snapshot clock, if later
+    -- counted it: every step at its clock or the latest clock before it,
+    -- if later
     lengths :: [BusyOp] -> ([[Word64]], [Bool])
     lengths = walkL (0 :: Int) Nothing (Time 0) []
       where
         walkL _ _ _ _ [] = ([], [])
         walkL q open seen ls (BusyJoin t : rest) =
-          walkL (q + 1) (if q == 0 then Just t else open) seen ls rest
+          walkL (q + 1) (if q == 0 then Just (max t seen) else open) (max t seen) ls rest
         walkL q open seen ls (BusyLeave t : rest)
           | q == 1, Just s <- open
-          = let len = max 0 (max t seen `diffTime` s)
+          = let len = max t seen `diffTime` s
                 raw = max 0 (t `diffTime` s)
-                (hs, ms) = walkL 0 Nothing seen (len : ls) rest
+                (hs, ms) = walkL 0 Nothing (max t seen) (len : ls) rest
             in (hs, or [ len > b && not (raw > b) | b <- Bucket.burstBounds ] : ms)
-          | otherwise = walkL (q - 1) open seen ls rest
+          | otherwise = walkL (q - 1) open (max t seen) ls rest
         walkL q open seen ls (BusySnap t : rest) =
           let (hs, ms) = walkL q open (max t seen) ls rest
           in ([ fromIntegral (length (filter (> b) ls)) | b <- Bucket.burstBounds ] : hs, ms)
@@ -8045,21 +8208,21 @@ prop_busy_time_monotone (BusyTrace ops) =
       let (bu', st') = Bucket.countedTo t (bu, st)
       in Bucket.bsBurstsOver st' : goO q (bu', st) rest
     -- the oracle, per snapshot: the periods with @k@ or more queued, each
-    -- from its opening clock to its closing clock or, if later, the latest
-    -- snapshot clock before the close; an open one to the latest snapshot
-    -- clock. With whether a period was open, and whether a close before it
-    -- was moved to a snapshot's instant.
+    -- from its opening to its closing, either at its own clock or, if
+    -- later, the latest clock of a step or snapshot before it; an open one
+    -- to the latest clock. With whether a period was open, and whether a
+    -- close before it was moved to an earlier step's or snapshot's instant.
     model :: Int -> [(DiffTime, Bool, Bool)]
     model k = walk (0 :: Int) Nothing (Time 0) 0 False ops
       where
         walk _ _ _ _ _ [] = []
         walk q open seen closed cl (BusyJoin t : rest) =
-          walk (q + 1) (if q + 1 == k then Just t else open) seen closed cl rest
+          walk (q + 1) (if q + 1 == k then Just (max t seen) else open) (max t seen) closed cl rest
         walk q open seen closed cl (BusyLeave t : rest)
           | q == k, Just s <- open
-          = walk (q - 1) Nothing seen (closed + max 0 (max t seen `diffTime` s))
+          = walk (q - 1) Nothing (max t seen) (closed + (max t seen `diffTime` s))
                  (cl || t < seen) rest
-          | otherwise = walk (q - 1) open seen closed cl rest
+          | otherwise = walk (q - 1) open (max t seen) closed cl rest
         walk q open seen closed cl (BusySnap t : rest) =
           let seen' = max t seen
           in ( closed + maybe 0 (\s -> max 0 (seen' `diffTime` s)) open
@@ -8190,6 +8353,83 @@ data LaneRun = LaneRun {
     -- ^ what the bearer wrote on scheduled-lane protocols, headers included
   }
   deriving Show
+
+-- | Three mini-protocols, one in each lane, each with messages to send; how
+-- long a write takes, in milliseconds; and the write that fails, if one
+-- does.
+data LaneWrites = LaneWrites ![[Int]] !Int !(Maybe Int)
+  deriving Show
+
+instance Arbitrary LaneWrites where
+    arbitrary = do
+      msgs <- vectorOf 3 (choose (0, 6 :: Int) >>= \n -> vectorOf n (choose (1, 30000)))
+      ms   <- choose (1, 20)
+      bad  <- frequency [ (2, pure Nothing), (1, Just <$> choose (0, 8)) ]
+      return (LaneWrites msgs ms bad)
+    shrink (LaneWrites msgs ms bad) =
+         [ LaneWrites msgs' ms bad | msgs' <- mapM (shrinkList (const [])) msgs, msgs' /= msgs ]
+      ++ [ LaneWrites msgs ms Nothing | isJust bad ]
+
+-- | The lanes of a scheduled bearer write through it one at a time, however
+-- long a write takes: no write starts while another runs. And none starts
+-- after a write that failed, whose SDU may be on the wire in part.
+prop_lanes_write_in_turn :: LaneWrites -> Property
+prop_lanes_write_in_turn (LaneWrites msgs ms bad) =
+    checkCoverage $
+    cover 30 (waited > 0)            "a lane ready to write while another writes" $
+    cover 10 (failedAt /= Nothing)   "a write that failed" $
+    counterexample (show (most, started, failedAt)) $
+         counterexample "two lanes writing at once" (most <= 1)
+    .&&. counterexample "a write after one that failed"
+           (maybe True (\k -> started == k + 1) failedAt)
+  where
+    (most, started, failedAt, waited) = runSimOrThrow $ do
+      budget <- Bucket.newBucket 0 65536 Nothing      -- disabled: no lane waits for tokens
+      slice  <- Bucket.newBucket 0 65536 Nothing
+      w <- atomically $ newTBQueue 10
+      r <- atomically $ newTBQueue 10
+      runningVar <- newTVarIO (0 :: Int, 0 :: Int)    -- writing now, and the most at once
+      startedVar <- newTVarIO (0 :: Int)
+      failedVar  <- newTVarIO Nothing
+      let base = queueChannelAsBearer laneSduSize QueueChannel { writeQueue = w, readQueue = r }
+          bearer = base {
+            Mx.writeMany = \_ _ _ -> do
+              k <- atomically $ do
+                modifyTVar runningVar (\(n, m) -> (n + 1, max m (n + 1)))
+                stateTVar startedVar (\k -> (k, k + 1))
+              threadDelay (fromIntegral ms / 1000)
+              when (bad == Just k) $ do
+                atomically $ writeTVar failedVar (Just k)
+                throwIO (userError "write failed")
+              atomically $ modifyTVar runningVar (\(n, m) -> (n - 1, m))
+              getMonotonicTime }
+          nums = map Mx.MiniProtocolNum [2, 3, 4]
+          info num = MiniProtocolInfo {
+              miniProtocolNum = num, miniProtocolDir = Mx.InitiatorDirectionOnly,
+              miniProtocolLimits = MiniProtocolLimits { maximumIngressQueue = 16000000 },
+              miniProtocolCapability = Nothing,
+              miniProtocolStartMode = Mx.StartEagerly }
+          laneOf num _ = case lookup num (zip nums [Mx.Direct, Mx.Slice, Mx.Scheduled]) of
+                              Just lane -> lane
+                              Nothing   -> Mx.Scheduled
+          policy = Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = Just slice,
+                                     Mx.egressLaneOf = laneOf }
+      mux <- Mx.newWithEgress policy Mx.nullTracers Nothing (map info nums)
+      withAsync (Mx.run mux bearer) $ \muxA -> do
+        awaits <- forM (zip nums msgs) $ \(num, ms') ->
+          Mx.runMiniProtocol mux num Mx.InitiatorDirectionOnly $ \chan -> do
+            forM_ ms' $ \n -> Mx.send chan (BL.replicate (fromIntegral n) 0x78)
+            return ((), Nothing)
+        -- every protocol done, or the mux failed; then the time every write
+        -- left would take
+        forM_ awaits $ \await -> void (atomically await)
+        threadDelay (fromIntegral (ms * (10 + sum (map length msgs))) / 1000)
+        Mx.stop mux
+        _ <- waitCatch muxA
+        (_, m) <- readTVarIO runningVar
+        k      <- readTVarIO startedVar
+        f      <- readTVarIO failedVar
+        return (m, k, f, if k >= 2 && length (filter (not . null) msgs) >= 2 then 1 else 0 :: Int)
 
 -- | The SDU size the lane tests' bearers are built with: the socket
 -- bearer's, not the queue bearer's default.
@@ -8441,7 +8681,7 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, ot
         cover 10 (otSlice && waited) "slice lane, a batch before the last waited for tokens" $
              counterexample "one write per message" (length writes === length otMsgs)
         .&&. counterexample "no write before the gate opened" (all (>= 0) waits)
-        .&&. counterexample "standing" (Bucket.bsServed st === fst (servedModel (model (zip writes waits))))
+        .&&. counterexample "standing" (Bucket.bsServed st === fst (servedModelWrote (model (zip writes waits))))
         .&&. counterexample "gate waits"
                (Bucket.bsWaitWritable st === fromIntegral (length otMsgs) * otGate)
         .&&. (if otSlice then property True else
@@ -8457,7 +8697,7 @@ prop_mux_scheduled_own_time oc@OwnTimeCase { otGate, otWrite, otDebt, otMsgs, ot
     -- the bearer is the budget's first and has no rank: unranked, id 0;
     -- a batch reports its token wait, the gate and the write before it,
     -- none before the first, never a token wait as its own
-    model grants = [ (255, 0, tg, tok, otGate + (if k == 0 then 0 else otWrite))
+    model grants = [ (255, 0, tg, tok, otGate, if k == 0 then 0 else otWrite)
                    | (k, (tg, tok)) <- zip [0 :: Int ..] grants ]
 
     run :: IOSim s (Bucket.BucketStats, [Time], [(Time, DiffTime, DiffTime)], [Time])

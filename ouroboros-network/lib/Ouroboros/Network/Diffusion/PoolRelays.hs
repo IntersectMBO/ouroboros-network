@@ -20,7 +20,7 @@ module Ouroboros.Network.Diffusion.PoolRelays
 
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (SomeAsyncException (..))
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
@@ -271,21 +271,23 @@ poolRelaysThread :: forall extraAPI ntnAddr resolver m.
                  -> PoolAllowances m ntnAddr
                  -> m Void
 poolRelaysThread PoolRelaysArgs { .. } allowances =
-    go (Followed Map.empty Map.empty Nothing) False (Known Map.empty Map.empty)
+    go (Followed Map.empty Map.empty Nothing) False (Known Map.empty Map.empty) (Known Map.empty Map.empty)
   where
     -- @cleared@ is whether the buckets were dropped for disabled ledger
-    -- peers already. All three are forced on entry: left lazy, a failed
-    -- poll's next state would hold its maps until a poll succeeds.
-    go :: Followed -> Bool -> Known -> m Void
-    go !followed !cleared !known = do
+    -- peers already; @settled@ is what was known as the last poll to run
+    -- its course ended, which bounds what a poll ended early keeps. All
+    -- are forced on entry: left lazy, a failed poll's next state would
+    -- hold its maps until a poll succeeds.
+    go :: Followed -> Bool -> Known -> Known -> m Void
+    go !followed !cleared !known !settled = do
       useLedger <- atomically prUseLedger
-      (followed', cleared', known', soon) <-
+      (followed', cleared', known', settled', wait_m) <-
         case useLedger of
              DontUseLedgerPeers -> do
                unless cleared $ do
                  _ <- atomically $ rebuild allowances [] Map.empty
                  traceWith prTracer PoolRelaysDisabled
-               return (followed, True, known, False)
+               return (followed, True, known, settled, Just prPollInterval)
 
              UseLedgerPeers useLedgerAfter -> do
                (ledgerWithOrigin, ledgerPeers, peerSnapshot) <- atomically $
@@ -305,20 +307,58 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
                        }
                    followedNow = Followed peerMap bigPeerMap cachedSlot
                    pools       = Map.elems bigPeerMap
+               -- the poll is the setting's it began with: once a
+               -- transaction of its own has seen the setting be another
+               -- the poll writes nothing more and starts no lookup,
+               -- whatever the setting is afterwards
+               endedVar <- newTVarIO False
+               let live = do
+                     ended <- readTVar endedVar
+                     if ended
+                        then return False
+                        else do
+                          setting <- prUseLedger
+                          if setting == useLedger
+                             then return True
+                             else False <$ writeTVar endedVar True
                -- what is known serves at once; a pool new to the list
                -- starts empty
-               kept <- atomically $ rebuild allowances (map snd pools) (indexOf pools known)
+               kept <- atomically $ do
+                 ok <- live
+                 if ok then rebuild allowances (map snd pools) (indexOf pools known)
+                       else return 0
                knownVar <- newTVarIO known
-               r <- try $ resolvePools pools knownVar
-               (knownNow, soon) <- case r of
-                 Left e | Just (SomeAsyncException _) <- fromException e -> throwIO e
+               -- a change of the setting ends the poll: its lookups are
+               -- cancelled, and have ended, before the setting is read
+               -- again. Ledger peers disabled, the buckets go in the
+               -- transaction that sees it
+               r <- race (atomically $ do
+                            live >>= check . not
+                            setting <- prUseLedger
+                            when (setting == DontUseLedgerPeers) $
+                              void $ rebuild allowances [] Map.empty)
+                         (try $ resolvePools live pools knownVar)
+               (knownNow, settledNow, wait_m) <- case r of
+                 Left () -> do
+                   -- what the poll knew or learned is kept for the names
+                   -- of its list and those known as the last poll to run
+                   -- its course ended: nothing is forgotten for a list
+                   -- whose names the poll did not get to, and polls ended
+                   -- one after another keep no more than two lists' names.
+                   -- The next poll follows at once, whatever the setting
+                   -- is by now
+                   kn <- readTVarIO knownVar
+                   return (retain settled pools kn, settled, Nothing)
+                 Right (Left e)
+                        | Just (SomeAsyncException _) <- fromException e -> throwIO e
                         | otherwise -> do
                             traceWith prTracer (PoolRelaysResolveFailed (show e))
                             -- what the poll learned before the failure is
                             -- kept, as the index already shows it
                             kn <- readTVarIO knownVar
-                            return (prune pools kn, True)
-                 Right (knownNow, Polled { plIndexed, plHeld, plAsked, plAnswered, plCut, plUnplaced }) -> do
+                            let kn' = prune pools kn
+                            return (kn', kn', Just prRetryInterval)
+                 Right (Right (knownNow, Polled { plIndexed, plHeld, plAsked, plAnswered, plCut, plUnplaced })) -> do
                    traceWith prTracer (PoolRelaysPolled (length pools) kept plIndexed plHeld plCut plUnplaced)
                    -- lookups made and none answered: DNS not answering, as
                    -- at boot, whatever literal addresses the list indexed.
@@ -326,24 +366,26 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
                    -- is the ordinary case. An empty list, before the ledger
                    -- or a snapshot names a pool, looks nothing up and is
                    -- polled again soon as well
-                   return (knownNow, null pools || (plAsked > 0 && plAnswered == 0))
-               return (followedNow, False, knownNow, soon)
+                   return ( knownNow, knownNow
+                          , Just (if null pools || (plAsked > 0 && plAnswered == 0)
+                                     then prRetryInterval else prPollInterval) )
+               return (followedNow, False, knownNow, settledNow, wait_m)
 
       -- the wait to the next poll, ended early by a change of the setting:
       -- the timer and the setting read in one transaction; the timer goes
       -- with the wait, however it ends
-      bracket (registerDelayCancellable (if soon then prRetryInterval else prPollInterval))
-              snd $ \(readTimer, _) ->
-        atomically $ (readTimer >>= check . (/= TimeoutPending))
-            `orElse` (prUseLedger >>= check . (/= useLedger))
-      go followed' cleared' known'
+      forM_ wait_m $ \delay ->
+        bracket (registerDelayCancellable delay) snd $ \(readTimer, _) ->
+          atomically $ (readTimer >>= check . (/= TimeoutPending))
+              `orElse` (prUseLedger >>= check . (/= useLedger))
+      go followed' cleared' known' settled'
 
     -- resolve the list's names in two stages, each answer learnt into
     -- @knownVar@ as it comes, publishing after every answer of the second;
     -- what is known afterwards, pruned to the list, and the poll's counts
-    resolvePools :: [(PoolStake, NonEmpty RelayAccessPoint)] -> StrictTVar m Known
+    resolvePools :: STM m Bool -> [(PoolStake, NonEmpty RelayAccessPoint)] -> StrictTVar m Known
                  -> m (Known, Polled)
-    resolvePools pools knownVar = do
+    resolvePools live pools knownVar = do
       heldVar     <- newTVarIO (0 :: Int)
       askedVar    <- newTVarIO (0 :: Int)
       answeredVar <- newTVarIO (0 :: Int)
@@ -351,7 +393,8 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
       let count r = do modifyTVar askedVar (+ 1)
                        when (answered r) $ modifyTVar answeredVar (+ 1)
       withResolver $ \resolver ->
-        lookups [ do r <- dnsLookupSRV acts DNSPoolRelay d conf resolver
+        lookups live
+                [ do r <- dnsLookupSRV acts DNSPoolRelay d conf resolver
                      atomically $ do
                        count r
                        kn <- readTVar knownVar
@@ -372,11 +415,13 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
       contribVar <- newTVarIO contrib0
       atomically $ do
         modifyTVar cutVar (+ cutRelays)
-        reindex allowances (indexFrom contrib0)
+        ok <- live
+        when ok $ reindex allowances (indexFrom contrib0)
       -- the names in the order of the pools they reach, the largest first,
       -- so that under a binding budget theirs are the lookups made first
       withResolver $ \resolver ->
-        lookups [ do rs <- dnsLookupIPs acts DNSPoolRelay d conf resolver
+        lookups live
+                [ do rs <- dnsLookupIPs acts DNSPoolRelay d conf resolver
                      atomically $ do
                        mapM_ (count . snd) rs
                        kn <- readTVar knownVar
@@ -394,19 +439,27 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
                            routes is = concat [ routesOf p (Map.findWithDefault [] p byPool) is | p <- reached ]
                            before = routes (knIPs kn)
                            after  = routes ips
+                           -- the name's addresses as they were: an answer
+                           -- that repeats them, or a failure that keeps
+                           -- them, moves no route, and the index is left
+                           -- alone
+                           same = and [ Map.lookup (d, ty) ips == Map.lookup (d, ty) (knIPs kn)
+                                      | (ty, _) <- rs ]
                        writeTVar knownVar kn { knIPs = ips }
                        modifyTVar heldVar (+ held)
                        modifyTVar cutVar (+ over)
-                       contrib <- readTVar contribVar
-                       let contrib' = addRoutes after (dropRoutes before contrib)
-                       writeTVar contribVar contrib'
-                       -- the entries of what the answer touched, and of
-                       -- what crossed the budget's edge either way: each
-                       -- route dropped or added moves one rank entry at most
-                       let touched = Set.fromList (map fst (before ++ after))
-                       patchIndex allowances
-                         [ (a, entryOf contrib' a)
-                         | a <- Set.toList (touched `Set.union` crossed (length before + length after) contrib contrib') ]
+                       ok <- live
+                       when (ok && not same) $ do
+                         contrib <- readTVar contribVar
+                         let contrib' = addRoutes after (dropRoutes before contrib)
+                         writeTVar contribVar contrib'
+                         -- the entries of what the answer touched, and of
+                         -- what crossed the budget's edge either way: each
+                         -- route dropped or added moves one rank entry at most
+                         let touched = Set.fromList (map fst (before ++ after))
+                         patchIndex allowances
+                           [ (a, entryOf contrib' a)
+                           | a <- Set.toList (touched `Set.union` crossed (length before + length after) contrib contrib') ]
                 | d <- byPosition refs ]
       known   <- prune pools <$> readTVarIO knownVar
       contrib <- readTVarIO contribVar
@@ -450,19 +503,24 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
            Left (IOError e)  -> throwIO e
            Right resolver    -> k resolver
 
-    -- the lookups in turn on 'poolRelaysLookups' workers; one that throws
-    -- ends them all
-    lookups :: [m ()] -> m ()
-    lookups jobs = do
+    -- the lookups in turn on 'poolRelaysLookups' workers, none taken once
+    -- the poll is not @live@, when it goes no further either: it waits
+    -- there to be ended. One that throws ends them all
+    lookups :: STM m Bool -> [m ()] -> m ()
+    lookups live jobs = do
       queue <- newTVarIO jobs
       let worker = do
-            next <- atomically $ stateTVar queue $ \case
-                      []     -> (Nothing, [])
-                      j : js -> (Just j, js)
+            next <- atomically $ do
+              ok <- live
+              if ok then stateTVar queue $ \case
+                           []     -> (Nothing, [])
+                           j : js -> (Just j, js)
+                    else return Nothing
             case next of
                  Nothing -> return ()
                  Just j  -> j >> worker
       replicateConcurrently_ poolRelaysLookups worker
+      atomically $ live >>= check
 
     -- the SRV names to look up: among a pool's first 'prMaxRelays' entries,
     -- the only ones 'relaysOf' expands
@@ -493,6 +551,15 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
     prune pools Known { knTargets, knIPs } =
       let targets = Map.restrictKeys knTargets (srvNamesOf pools)
           names   = namesOf pools targets
+      in Known targets (Map.filterWithKey (\(d, _) _ -> Set.member d names) knIPs)
+
+    -- of what a poll ended early knows, the names its list has and those
+    -- of @settled@
+    retain :: Known -> [(PoolStake, NonEmpty RelayAccessPoint)] -> Known -> Known
+    retain Known { knTargets = settledTargets, knIPs = settledIPs } pools Known { knTargets, knIPs } =
+      let targets = Map.restrictKeys knTargets
+                      (srvNamesOf pools `Set.union` Map.keysSet settledTargets)
+          names   = namesOf pools targets `Set.union` Set.map fst (Map.keysSet settledIPs)
       in Known targets (Map.filterWithKey (\(d, _) _ -> Set.member d names) knIPs)
 
     -- what each name reaches, from the entries

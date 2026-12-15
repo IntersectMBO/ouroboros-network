@@ -33,6 +33,7 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor.Identity (runIdentity)
 import Data.List (sort)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import Options.Applicative
 import Text.Printf (printf)
@@ -510,12 +511,18 @@ serveConn opts shape buckets_m i sock = do
       void $ Mx.runMiniProtocol mux txNum InitiatorDirection
                (txStream (soTxMbps opts * 1e6 / 8 / fromIntegral (soPeers opts)))
 
+    asked <- getMonotonicTime
     res <- timeout horizonDt (atomically await)
     -- the protocol completing means its bytes left the wanton, not that they
     -- were written: the last batch may still be waiting for a grant.  Let the
     -- client close the connection (its mux stops after MsgDone), which ends
-    -- 'Mx.run' here, before stopping.
-    _ <- timeout horizonDt (waitCatch muxA)
+    -- 'Mx.run' here, before stopping.  The connection has the one horizon:
+    -- the wait takes what the protocol left of it.
+    when (isJust res) $ do
+      now <- getMonotonicTime
+      -- nothing left of it: no wait, where a negative timeout would not end
+      let left = horizonDt - (now `diffTime` asked)
+      when (left > 0) $ void $ timeout left (waitCatch muxA)
     Mx.stop mux
     return res
 
@@ -581,7 +588,7 @@ printServerSummary opts results = do
 
 -- | Start barrier: every peer reports ready, then all are released together.
 data Barrier = Barrier {
-  barrierReady :: IO (),
+  barrierReady :: STM IO (),
   barrierWait  :: IO ()
   }
 
@@ -596,7 +603,7 @@ newBarrier n = do
         t <- getMonotonicTime
         atomically $ writeTVar goVar True
         return t
-  return ( Barrier { barrierReady = atomically $ modifyTVar readyVar (+ 1)
+  return ( Barrier { barrierReady = modifyTVar readyVar (+ 1)
                    , barrierWait  = atomically $ readTVar goVar >>= check }
          , release )
 
@@ -625,12 +632,16 @@ client opts = withIOManager $ \ioManager -> do
   printf ("==== mux-bucket-demo client: %d peers (%d stalled), "
           ++ "all requests fired at once ====\n") (coPeers opts) (coStall opts)
   results <- mapM wait peersA
+  tEnd    <- getMonotonicTime
   txBytes <- readTVarIO txVar
   -- the tx stream after the last EB, on an otherwise idle link
   atDone_m <- timeout (realToFrac (coHorizon opts) :: DiffTime) (wait doneA)
   let linger = [ (coLinger opts, txBytes - txAtDone)
                | coLinger opts > 0, Just (_, txAtDone) <- [atDone_m] ]
-  printClientSummary opts t0 results txAtStart txBytes linger
+      -- the tx stream of the run: to the instant every peer was done, the
+      -- bytes counted at that instant
+      (tDone, txAtDone') = fromMaybe (tEnd, txBytes) atDone_m
+  printClientSummary opts t0 results (secs t0 tDone, txAtDone' - txAtStart) linger
 
 connectTo :: IOManager -> Socket.AddrInfo -> IO Socket.Socket
 connectTo ioManager addr = do
@@ -647,8 +658,11 @@ muxPeer opts barrier done txVar sock = do
   let horizon = realToFrac (coHorizon opts) :: DiffTime
   bearer <- getBearer makeSocketBearer 30 sock Nothing
   mux <- Mx.new Mx.nullTracers Nothing clientProtocols
+  readied <- newTVarIO False
   let fetchEb chan = do
-        barrierReady barrier
+        -- counted and marked at once: an end between the two would be
+        -- taken for one after the barrier
+        atomically $ writeTVar readied True >> barrierReady barrier
         barrierWait barrier
         (bytes, trailing) <- runClientBurstBin nullTracer chan
           (SendMsgReqBurst (BSC.replicate 32 'r') (countBytes 0))
@@ -660,11 +674,17 @@ muxPeer opts barrier done txVar sock = do
     _ <- Mx.runMiniProtocol mux txNum ResponderDirection sink
     await <- Mx.runMiniProtocol mux ebNum InitiatorDirection fetchEb
     res <- timeout horizon (atomically await)
-    barrierReady done
+    atomically $ barrierReady done
     _ <- timeout horizon (barrierWait done)
     threadDelay (realToFrac (coLinger opts))
     Mx.stop mux
     return res
+  -- a peer that ends before it is ready would leave the start barrier
+  -- waiting for ever: its end is the run's
+  ready <- readTVarIO readied
+  unless ready $ case r of
+    Just (Left e) -> throwIO e
+    _             -> throwIO (userError "a peer ended before the start barrier")
   case r of
        Just (Right x) -> return $ Just x
        _              -> return Nothing
@@ -686,7 +706,7 @@ muxPeer opts barrier done txVar sock = do
 -- treats a non-consuming protocol as an ingress overrun.
 stalledPeer :: ClientOpts -> Barrier -> Socket.Socket -> IO (Maybe (Time, Int))
 stalledPeer opts barrier sock = do
-  barrierReady barrier
+  atomically $ barrierReady barrier
   barrierWait barrier
   SocketBL.sendAll sock (requestSdu (BSC.replicate 32 'r'))
   let readBps = coStallReadBps opts
@@ -711,9 +731,9 @@ requestSdu req = encodeSDU SDU {
       Bin.putWord32be (fromIntegral (BS.length req))
       Bin.putByteString req
 
-printClientSummary :: ClientOpts -> Time -> [Maybe (Time, Int)] -> Int -> Int -> [(Double, Int)]
+printClientSummary :: ClientOpts -> Time -> [Maybe (Time, Int)] -> (Double, Int) -> [(Double, Int)]
                    -> IO ()
-printClientSummary opts t0 results txAtStart txBytes linger = do
+printClientSummary opts t0 results (txSecs, txDuring) linger = do
   forM_ [0.25, 0.5, 0.75, 0.95 :: Double] $ \q -> do
     let k = ceiling (q * fromIntegral (coPeers opts)) :: Int
     if k <= n
@@ -724,10 +744,10 @@ printClientSummary opts t0 results txAtStart txBytes linger = do
     printf "  aggregate: %.1f MB in %.2f s = %.0f Mb/s\n"
       (fromIntegral bytes / 1e6 :: Double) (last done)
       (fromIntegral bytes * 8 / 1e6 / last done)
-  when (n > 0 && txBytes > 0) $
+  when (txDuring > 0 && txSecs > 0) $
     printf "  tx stream: %.1f MB in %.2f s = %.1f Mb/s\n"
-      (fromIntegral txDuring / 1e6 :: Double) (last done)
-      (fromIntegral txDuring * 8 / 1e6 / last done)
+      (fromIntegral txDuring / 1e6 :: Double) txSecs
+      (fromIntegral txDuring * 8 / 1e6 / txSecs)
   forM_ linger $ \(secs', bytes') ->
     printf "  tx stream on the idle link: %.1f MB in %.1f s = %.1f Mb/s\n"
       (fromIntegral bytes' / 1e6 :: Double) secs' (fromIntegral bytes' * 8 / 1e6 / secs')
@@ -735,4 +755,3 @@ printClientSummary opts t0 results txAtStart txBytes linger = do
     done     = sort [ secs t0 t | Just (t, _) <- results ]
     bytes    = sum [ b | Just (_, b) <- results ]
     n        = length done
-    txDuring = txBytes - txAtStart - sum (map snd linger)
