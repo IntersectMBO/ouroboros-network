@@ -378,25 +378,28 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                 -> ReceiveScope m
                 -> StrictTVar m InputState
                 -> CurrentReceive m
-        bounded protocolBound scope inputVar
-            | scopeBound < protocolBound =
-                CurrentReceive
-                  scope
-                  scopeBound
-                  (\n -> toException
-                           (ProgressMessageLimit (toSizeInBytes n)
-                                                 (toSizeInBytes scopeBound)))
-                  inputVar
+        bounded protocolBound currentScope currentInput
+            | currentBound < protocolBound =
+                CurrentReceive {
+                  currentScope,
+                  currentBound,
+                  currentOversize =
+                    (\n -> toException
+                             (ProgressMessageLimit (toSizeInBytes n)
+                                                   (toSizeInBytes currentBound))),
+                  currentInput
+                }
             | otherwise =
-                CurrentReceive
-                  scope
-                  protocolBound
-                  (const (toException (ExceededSizeLimit tok)))
-                  inputVar
+                CurrentReceive {
+                  currentScope,
+                  currentBound    = protocolBound,
+                  currentOversize = (const (toException (ExceededSizeLimit tok))),
+                  currentInput
+                }
           where
-            scopeBound :: Word
-            scopeBound =
-              min (fromSizeInBytes (progressMessageBytes (receiveLimits scope)))
+            currentBound :: Word
+            currentBound =
+              min (fromSizeInBytes (progressMessageBytes (receiveLimits currentScope)))
                   messageCap
 
     -- A nonempty chunk the channel returned: check that it fits one physical
@@ -485,8 +488,10 @@ codecFromProgressCodec byteLength observerVar codec = Codec
     -- The emitter bound to a receive: check an element against the limits
     -- and the supplied input before handing it to the scope.
     emit :: CurrentReceive m -> ProgressEmitter m
-    emit CurrentReceive { currentScope, currentBound, currentOversize
-                        , currentInput }
+    emit CurrentReceive { currentScope,
+                          currentBound,
+                          currentOversize,
+                          currentInput }
          byteSpan@ByteSpan { spanStart = start, spanEnd = end } = mask_ $ do
         (index, observedAt) <- atomically $ do
           state <- readTVar currentInput
@@ -595,8 +600,9 @@ advance end state
       EmptyL -> Left InvalidProgressTrailing
       InputObservation size at :< rest ->
         let len = fromSizeInBytes size in
-        if n < len
-          then Right ( at
-                     , InputObservation (fromIntegral (len - n)) at Seq.<| rest
-                     )
-          else if n == len then Right (at, rest) else walk (n - len) rest
+        case n `compare` len of
+          LT -> Right ( at
+                      , InputObservation (fromIntegral (len - n)) at Seq.<| rest
+                      )
+          EQ -> Right (at, rest)
+          GT -> walk (n - len) rest
