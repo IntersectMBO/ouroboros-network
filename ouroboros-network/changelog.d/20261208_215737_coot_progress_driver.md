@@ -21,7 +21,8 @@ For top level release notes, leave all the headers commented out.
 - Added `Ouroboros.Network.Driver.Progress`: `progressDriverWithLimits` is a
   `driverWithLimits` which reports each receive's reads, its decoded elements
   with their byte spans, and its message's receipt to a `ReceiveScope`, under
-  per-scope message, element, element-count and input-chunk bounds.
+  the protocol's size limit and per-scope element, element-count and
+  input-chunk bounds.
   `Ouroboros.Network.Driver.Progress.CBOR` builds its `ProgressCodec` from CBOR
   decoders with `mkProgressCodecCborLazyBS`.
 - Added `keepAliveClientWithRtt` and `bracketKeepAliveClientWithRtt` to

@@ -356,7 +356,7 @@ rewritingCodec rewrite = withEmitter $ \emit -> pure (emit . rewrite)
 
 quietScope :: ReceiveScope IO
 quietScope = ReceiveScope
-    { receiveLimits = ProgressLimits 1024 512 8
+    { receiveLimits = ProgressLimits 512 8
     , receiveStarted = pure ()
     , receiveInputStarting = pure ()
     , receiveInput = const $ pure ()
@@ -724,13 +724,6 @@ failedReceive expected accepted outcome = counterexample (show outcome) $ conjoi
 failsWith :: ProgressFailure -> SomeException -> Property
 failsWith expected err = fromException err === Just expected
 
--- The scope's message bound stopped the reply. How many of its bytes were
--- known by then depends on how it was split into reads.
-exceedsScopeBound :: SizeInBytes -> SomeException -> Property
-exceedsScopeBound bound err = counterexample (show err) $ case fromException err of
-    Just (ProgressMessageLimit _ limit) -> limit === bound
-    _                                   -> property False
-
 exceedsSizeLimit :: SomeException -> Property
 exceedsSizeLimit err = counterexample (show err) $ case fromException err of
     Just ExceededSizeLimit {} -> True
@@ -753,32 +746,30 @@ checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
 
 prop_progressLimits :: Property
 prop_progressLimits = once $ within timeLimit $ ioProperty $ conjoin <$> sequence
-    [ checkReceiveFailure batchCodec (ProgressLimits 4 512 8) 1024 4096
-        (failsWith $ ProgressMessageLimit 5 4) []
-    , checkReceiveFailure batchCodec (ProgressLimits 1024 512 8) 6 4096
+    [ -- An element ending beyond the limit is rejected before it is
+      -- published.
+      checkReceiveFailure batchCodec (ProgressLimits 512 8) 4 4096
+        exceedsSizeLimit []
+    , checkReceiveFailure batchCodec (ProgressLimits 512 8) 6 4096
         exceedsSizeLimit [0]
-    , checkReceiveFailure batchCodec (ProgressLimits 1024 1 8) 1024 4096
+    , checkReceiveFailure batchCodec (ProgressLimits 1 8) 1024 4096
         (failsWith $ ProgressElementLimit 2 1) []
-    , checkReceiveFailure batchCodec (ProgressLimits 1024 512 1) 1024 4096
+    , checkReceiveFailure batchCodec (ProgressLimits 512 1) 1024 4096
         (failsWith $ ProgressCountLimit 1) [0]
       -- A zero count admits no element, even from a codec which emits.
-    , checkReceiveFailure batchCodec (ProgressLimits 1024 512 0) 1024 4096
+    , checkReceiveFailure batchCodec (ProgressLimits 512 0) 1024 4096
         (failsWith $ ProgressCountLimit 0) []
-    , checkReceiveFailure batchCodec (ProgressLimits 1024 512 8) 1024 2
+    , checkReceiveFailure batchCodec (ProgressLimits 512 8) 1024 2
         (failsWith $ ProgressInputLimit 11 2) [] ]
 
--- An oversized reply fails with the failure of the tighter of the scope's
--- message bound and the protocol limit, whatever the reads. The protocol
--- limit wins a tie. Both bounds admit the first element and stop the second.
+-- An oversized reply fails with 'ExceededSizeLimit', whatever the reads. Both
+-- limits admit the first element and stop the second.
 prop_oversizedSplits :: Property
 prop_oversizedSplits =
     forAll (listOf (chooseInt (0, 8))) $ \cuts -> within timeLimit $ ioProperty $
       conjoin <$> sequence
-        [ failsAs cuts (ProgressLimits 1024 512 8) 5 exceedsSizeLimit
-        , failsAs cuts (ProgressLimits 6 512 8) 5 exceedsSizeLimit
-        , failsAs cuts (ProgressLimits 5 512 8) 5 exceedsSizeLimit
-        , failsAs cuts (ProgressLimits 5 512 8) 6 (exceedsScopeBound 5)
-        , failsAs cuts (ProgressLimits 5 512 8) 1024 (exceedsScopeBound 5) ]
+        [ failsAs cuts (ProgressLimits 512 8) 5 exceedsSizeLimit
+        , failsAs cuts (ProgressLimits 512 8) 6 exceedsSizeLimit ]
   where
     failsAs cuts limits protocolLimit expected = do
       channel <- fixedInputChannel $
@@ -787,8 +778,8 @@ prop_oversizedSplits =
       pure $ counterexample (show (cuts, limits, protocolLimit)) $
         failedReceive expected [0] outcome
 
--- A partial reply which already exceeds its scope's bound fails as soon as
--- its decoder asks for more input, rather than waiting for it.
+-- A partial reply which already exceeds its size limit fails as soon as its
+-- decoder asks for more input, rather than waiting for it.
 prop_outgrownReply :: Property
 prop_outgrownReply = once $ within timeLimit $ ioProperty $ do
     readCount <- newTVarIO (0 :: Int)
@@ -800,17 +791,17 @@ prop_outgrownReply = once $ within timeLimit $ ioProperty $ do
                 then pure $ Just $ BL.pack [0x82, 0x01, 0x82]
                 else threadDelay 3600 >> pure Nothing
           }
-    -- No time limit: only the scope's bound can end this receive.
-    waiting <- receiveOutcome batchCodec (ProgressLimits 2 512 8) 1024 4096 Nothing stalled
+    -- No time limit: only the size limit can end this receive.
+    waiting <- receiveOutcome batchCodec (ProgressLimits 512 8) 2 4096 Nothing stalled
     reads' <- readTVarIO readCount
     -- One-byte reads within a one-byte chunk bound: the second read
-    -- outgrows the bound before a third could start publication.
+    -- outgrows the limit before a third could start publication.
     oneByte <- fixedInputChannel $ map BL.singleton $ BL.unpack $ encodeReply [24, 25]
-    fragmented' <- receiveOutcome batchCodec (ProgressLimits 1 512 8) 1024 1 (Just 1) oneByte
+    fragmented' <- receiveOutcome batchCodec (ProgressLimits 512 8) 1 1 (Just 1) oneByte
     pure $ conjoin
-      [ failedReceive (failsWith $ ProgressMessageLimit 3 2) [] waiting
+      [ failedReceive exceedsSizeLimit [] waiting
       , reads' === 1
-      , failedReceive (failsWith $ ProgressMessageLimit 2 1) [] fragmented'
+      , failedReceive exceedsSizeLimit [] fragmented'
       , outcomeStarts fragmented' === 2 ]
 
 -- A failing scope provider has undone its own acquisition. Its exception
@@ -832,28 +823,28 @@ prop_scopeFailure = once $ within timeLimit $ ioProperty $ do
 prop_invalidRanges :: Property
 prop_invalidRanges = once $ within timeLimit $ ioProperty $ fmap conjoin . sequence $
     [ checkReceiveFailure (rewritingCodec (const (ByteSpan 3 99)))
-        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
+        (ProgressLimits 512 8) 1024 4096 (failsWith $ ProgressBeyondInput 99 11) []
       -- The second element, 25, starts at byte 5.
     , checkReceiveFailure (rewritingCodec (\byteSpan ->
           if spanStart byteSpan == 5 then ByteSpan 0 1 else byteSpan))
-        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 0 1) [0]
+        (ProgressLimits 512 8) 1024 4096 (failsWith $ InvalidProgressRange 0 1) [0]
     , checkReceiveFailure (rewritingCodec (const (ByteSpan 3 3)))
-        (ProgressLimits 1024 512 8) 1024 4096 (failsWith $ InvalidProgressRange 3 3) []
+        (ProgressLimits 512 8) 1024 4096 (failsWith $ InvalidProgressRange 3 3) []
     ] ++
-    -- An endpoint just past the Word32 range needs a wider 'Word'. The
-    -- failure reports its size as 'maxBound'.
+    -- An endpoint just past the Word32 range needs a wider 'Word'. It
+    -- exceeds the limit even when the protocol's is larger: a receive is
+    -- limited to what 'SizeInBytes' can count.
     [ endpoint
     | maxBound > maxWord32
-    , endpoint <- [ checkOversizedEndpoint maxWord32 exceedsSizeLimit
-                  , checkOversizedEndpoint maxBound
-                      (failsWith $ ProgressMessageLimit maxBound maxBound) ] ]
+    , protocolLimit <- [maxWord32, maxBound]
+    , let endpoint = checkOversizedEndpoint protocolLimit ]
   where
     end :: Word
     end = maxWord32 + 2
 
-    checkOversizedEndpoint protocolLimit expected =
+    checkOversizedEndpoint protocolLimit =
       checkReceiveFailure (rewritingCodec (const (ByteSpan 3 end)))
-        (ProgressLimits maxBound maxBound maxBound) protocolLimit 4096 expected []
+        (ProgressLimits maxBound maxBound) protocolLimit 4096 exceedsSizeLimit []
 
 prop_callbackFailures :: Property
 prop_callbackFailures = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["start", "input-start", "input", "progress", "terminal"] (\phase -> do
@@ -961,7 +952,7 @@ prop_noElementProgress = once $ within timeLimit $ ioProperty $ do
     receipts <- newTVarIO []
     let codec = withEmitter (\_ -> pure (\_ -> pure ()))
         scope = quietScope
-          { receiveLimits = ProgressLimits 1024 0 0
+          { receiveLimits = ProgressLimits 0 0
           , receiveProgress = const $ fail "no-element context received progress"
           , receiveComplete = \receipt _buffered -> atomically $ modifyTVar receipts (++ [receiptBytes receipt]) }
     channel <- fixedInputChannel [encodeReply [1, 2] <> encodeReply [3]]
@@ -1031,7 +1022,7 @@ prop_byteSpanAnnotations = once $
         Utils.WithBytes original decoded = Utils.runWithByteSpan bytes annotated
     in conjoin [original === BL.pack [0x18, 0x01], decoded === bytes]
 
--- The largest scope bound expressed as a native protocol limit.
+-- The largest message a receive can count, as a native 'Word'.
 maxWord32 :: Word
 maxWord32 = fromIntegral (maxBound :: Word32)
 
@@ -1048,7 +1039,7 @@ prop_fixedWidthBounds = once $ within timeLimit $ ioProperty $ conjoin <$> mapM 
       values <- newTVarIO []
       receipts <- newTVarIO []
       let scope = quietScope
-            { receiveLimits = ProgressLimits (maxBound - 1) maxBound maxBound
+            { receiveLimits = ProgressLimits maxBound maxBound
             , receiveProgress = \event -> atomically $ modifyTVar values (++ [progressIndex event])
             , receiveComplete = \receipt _buffered -> atomically $ modifyTVar receipts (++ [receiptBytes receipt]) }
       channel <- fixedInputChannel [encodeReply [24, 25] <> encodeReply [3]]

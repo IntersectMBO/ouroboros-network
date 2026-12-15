@@ -140,48 +140,44 @@ timestamps or fresh transport reads at each decoding step.
 
 ## Bounds and input ownership
 
-Each scope supplies `ProgressLimits`: maximum consumed message bytes, encoded
-element bytes and element count. The tighter of the message bound and the
-existing protocol-state byte limit applies. Before invoking a progress
+Each scope supplies `ProgressLimits`: maximum encoded element bytes and
+element count. A message is bounded by the protocol-state byte limit, which
+the driver enforces as `driverWithLimits` does. Before invoking a progress
 consumer, the adapter checks:
 
 - The range is nonempty and does not overlap an earlier element.
-- Its endpoint is within already supplied input and the message limit.
+- Its endpoint is within already supplied input and the size limit.
 - Its encoded length and index fit the element and count bounds.
 
 These checks apply even when the final physical read also contains the next
 reply. Charging the entire read to the current message would reject legitimate
 coalescing; relying solely on the old driver's final check would publish an
-oversized element too early. Replies without element events still receive a
-checked terminal byte bound. Set the element count to zero for such contexts.
+oversized element too early. Set the element count to zero for contexts
+without element events.
 
-A reply longer than the applicable bound fails as soon as that is known: when
-an element ends beyond it, when the decoder has taken more bytes than the bound
-and still asks for input, or when the decoded message is longer. A partial
-reply which already exceeds the bound therefore fails without waiting for more
-input. The failure is the tighter bound's: `ExceededSizeLimit`, as with
-`driverWithLimits`, when the protocol limit is tighter or equal, and
-`ProgressMessageLimit` when the scope's bound is tighter. The adapter checks
-before the driver's own size checks, so which failure a reply gets depends
-only on the bounds, never on how the reply was split into reads.
+A reply longer than the size limit fails with `ExceededSizeLimit`, as with
+`driverWithLimits`, as soon as that is known: when an element ends beyond it,
+when the decoder has taken more bytes than the limit and still asks for input,
+or when the decoded message is longer. A partial reply which already exceeds
+the limit therefore fails without waiting for more input.
 
 Physical reads have an explicit chunk bound matching the caller's ingress
 capacity. It must be positive and below 1 GiB (`maxChunkBound`); real chunks
-are likely under 1 MiB. Message/element/chunk bounds and the sizes the adapter
-reports use `SizeInBytes`, element counts use `Word32`, and byte offsets, such
-as a `ByteSpan`'s, use `Word`. The protocol limit is a native `Word`, compared
-with the scope's bound before any narrowing. As a reply that outgrows its bound
-fails before the next read, a read adds to at most that bound, so decoder input
-is at most the bound plus one physical chunk. A decoder can read past its
-message's end, so a receive can start with more input than that, left over from
-the previous reply and spanning several reads; it obeys the same bound for that
-reply. Either way it stays at most the message bound plus one chunk. Cumulative
-and cursor arithmetic use `Word`, like `ProtocolSizeLimits`. On a 32-bit
-platform the scope's message bound is capped at `maxBound` less the chunk
-bound, over 3 GiB, so that sum fits in `Word` there too; on 64-bit the cap is
-never the tighter bound. Subtractions follow a check that they cannot
-underflow, and narrowing to `SizeInBytes` occurs after checking the
-corresponding bound; a failure reports a size beyond `maxBound` as `maxBound`.
+are likely under 1 MiB. Element/chunk bounds and the sizes the adapter reports
+use `SizeInBytes`, element counts use `Word32`, and byte offsets, such as a
+`ByteSpan`'s, use `Word`. The protocol limit is a native `Word`. The adapter
+caps it, in the limits it gives the driver, at the largest size `SizeInBytes`
+can count and, on a 32-bit platform, at `maxBound` less the chunk bound, over
+3 GiB. As a reply that outgrows its limit fails before the next read, a read
+adds to at most that limit, so decoder input is at most the limit plus one
+physical chunk. A decoder can read past its message's end, so a receive can
+start with more input than that, left over from the previous reply and
+spanning several reads; it obeys the same limit for that reply. Either way it
+stays at most the size limit plus one chunk, which the cap keeps within
+`Word`. Cumulative and cursor arithmetic use `Word`, like
+`ProtocolSizeLimits`. Subtractions follow a check that they cannot underflow,
+and narrowing to `SizeInBytes` occurs after checking the corresponding bound;
+a failure reports a size beyond `maxBound` as `maxBound`.
 A read longer than the chunk bound fails before any input or progress callback.
 The adapter has no arbitrary-precision counters.
 
@@ -200,10 +196,9 @@ decoding, byte-limit, timeout and tracing loops, over a channel whose reads it
 reports to an observation tracer. It also reports the start, end and failure
 of each receive and the return of each send, synchronously and masked. The
 adapter is such an observer. It acquires each receive's scope at its start and
-binds the decoder's emitter to it. A decorator on the decoder stops a reply
-that outgrows its bound and records the message's endpoint as its terminal
-receipt. The observer keeps the observations of the following reply's bytes
-for the next receive. Consumers must account for their own retained decoded
+binds the decoder's emitter to it. A decorator on the decoder records the
+message's endpoint as its terminal receipt. The observer keeps the
+observations of the following reply's bytes for the next receive. Consumers must account for their own retained decoded
 values and storage handoffs.
 
 ## Receive lifetime

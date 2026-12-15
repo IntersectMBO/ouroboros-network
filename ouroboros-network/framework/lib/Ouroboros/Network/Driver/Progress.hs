@@ -48,13 +48,12 @@ import Ouroboros.Network.Driver.Limits
 import Ouroboros.Network.SizeInBytes (SizeInBytes (..))
 import Ouroboros.Network.Util.ShowProxy
 
--- | Receive-context bounds checked before element callbacks. Message bounds
--- also apply to replies without element progress. Zero elements disables it.
+-- | Receive-context bounds checked before element callbacks. A message is
+-- bounded by the protocol's size limit. Zero elements disables element
+-- progress.
 -- Rationale: @docs/progress-driver.md#bounds-and-input-ownership@.
 data ProgressLimits = ProgressLimits
-  { progressMessageBytes :: !SizeInBytes
-    -- ^ Maximum consumed message bytes.
-  , progressElementBytes :: !SizeInBytes
+  { progressElementBytes :: !SizeInBytes
     -- ^ Maximum encoded bytes per element.
   , progressElements     :: !Word32
     -- ^ Maximum number of element callbacks.
@@ -155,20 +154,14 @@ data ByteSpan = ByteSpan {
 -- | Invalid codec boundaries or exceeded opt-in resource bounds.
 --
 -- A reply longer than the protocol's size limit fails with
--- 'ExceededSizeLimit', as with 'driverWithLimits', unless the scope's message
--- bound is tighter; then it fails with 'ProgressMessageLimit'. Which of the
--- two depends only on the bounds, not on how the reply was split into reads.
--- Decoder failures and the time limit keep their usual exception types.
+-- 'ExceededSizeLimit', as with 'driverWithLimits'. Decoder failures and the
+-- time limit keep their usual exception types.
 --
 -- Offsets are 'Word's, like a 'ByteSpan''s. Sizes are 'SizeInBytes'; a size
 -- that exceeds its bound reports at most 'maxBound'.
 data ProgressFailure
   = InvalidProgressRange !Word !Word
   | ProgressBeyondInput !Word !Word
-  | ProgressMessageLimit !SizeInBytes !SizeInBytes
-    -- ^ The bytes known to belong to the message when it was stopped, which
-    -- depend on how it was split into reads, and the scope's message bound,
-    -- capped on a 32-bit platform at 'maxBound' less the input-chunk bound.
   | ProgressElementLimit !SizeInBytes !SizeInBytes
   | ProgressCountLimit !Word32
   | ProgressInputLimit !SizeInBytes !SizeInBytes
@@ -199,11 +192,10 @@ data ObserverState m = ObserverState
 data CurrentReceive m = CurrentReceive
   { currentScope    :: !(ReceiveScope m)
   , currentBound    :: !Word
-    -- ^ The tighter of the scope's message bound and the protocol's size
-    -- limit.
-  , currentOversize :: Word -> SomeException
-    -- ^ The failure of a message longer than 'currentBound', given the bytes
-    -- known to belong to it.
+    -- ^ The protocol's size limit for the receive's state, capped as the
+    -- driver's is: the driver enforces it.
+  , currentOversize :: SomeException
+    -- ^ The failure of a message longer than 'currentBound'.
   , currentInput    :: !(StrictTVar m InputState)
   }
 
@@ -277,13 +269,13 @@ progressDriverWithLimits
   -- chunk would be published as a zero-byte input.
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
-  -- retained input. It must be additive under concatenation.
+  -- retained input. It must be additive under concatenation. A message is
+  -- also limited to 'maxBound' of 'SizeInBytes', and on a 32-bit platform to
+  -- 'maxBound' less the input-chunk bound, over 3 GiB.
   -> ProtocolTimeLimits ps
   -> SizeInBytes
   -- ^ Maximum bytes in one physical input chunk, matching the ingress budget.
-  -- It must be positive and less than 'maxChunkBound'. On a 32-bit platform
-  -- a message may then be up to 'maxBound' less this bound, over 3 GiB;
-  -- see 'ProgressMessageLimit'.
+  -- It must be positive and less than 'maxChunkBound'.
   -> (forall (st :: ps). StateToken st -> m (ReceiveScope m))
   -- ^ Acquire the scope for the message this receiver is about to decode.
   -- A pipelined client installs its next FIFO request's scope before
@@ -307,17 +299,29 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                timeoutFn
                (codecFromProgressCodec byteLength observerVar codec)
                nullChunk
-               sizes
+               cappedSizes
                times
                channel
   where
     byteLength :: bytes -> Word
     byteLength = dataSize sizes
 
-    -- The largest message bound which leaves room in 'Word' for one more
-    -- chunk. It caps the scope's bound only on a 32-bit platform.
-    messageCap :: Word
-    messageCap = maxBound - fromSizeInBytes chunkLimit
+    -- The protocol's size limits, capped at 'messageCap'. The driver enforces
+    -- them before each read and when the decoder is done, so the input a
+    -- receive is supplied stays at most its limit plus one chunk.
+    cappedSizes :: ProtocolSizeLimits ps bytes
+    cappedSizes = sizes {
+        sizeLimitForState = min messageCap
+                          . sizeLimitForState sizes
+      }
+      where
+        -- The largest message the ledger and its receipts can count: one which
+        -- fits 'SizeInBytes' and leaves room in 'Word' for one more chunk. The
+        -- second bound only bites on a 32-bit platform.
+        messageCap :: Word
+        messageCap = fromSizeInBytes maxBound
+                     `min`
+                     (maxBound - fromSizeInBytes chunkLimit)
 
     -- Run each driver observation's part of the receive in progress, or
     -- observe a send.
@@ -348,64 +352,40 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                  -> StateToken st
                  -> m ()
     recvStarting observerVar tok = do
-        let !protocolBound = sizeLimitForState sizes tok
+        let !currentBound = sizeLimitForState cappedSizes tok
         scope <- getScope tok
         retainedSpans <- atomically $ do
           -- 'decoded' measured the retained input and trimmed its observations
           -- to it; they can span several reads, and exceed one chunk, when the
           -- previous decoder read past its message's end.
           ObserverState { retainedBytes, retainedSpans } <- readTVar observerVar
-          inputVar <- newTVar InputState { suppliedBytes = retainedBytes
-                                         , cursorOffset  = 0
-                                         , cursorTime    = Nothing
-                                         , inputSpans    = retainedSpans
-                                         , elementCount  = 0
-                                         , inputPhase    = Receiving
-                                         }
+          currentInput <- newTVar InputState { suppliedBytes = retainedBytes
+                                             , cursorOffset  = 0
+                                             , cursorTime    = Nothing
+                                             , inputSpans    = retainedSpans
+                                             , elementCount  = 0
+                                             , inputPhase    = Receiving
+                                             }
           writeTVar observerVar
             ObserverState { retainedBytes  = 0
                           , retainedSpans  = Seq.empty
                           , currentReceive =
-                              Just $! bounded protocolBound scope inputVar
+                              Just CurrentReceive {
+                                currentScope    = scope,
+                                currentBound,
+                                currentOversize =
+                                  toException (ExceededSizeLimit tok),
+                                currentInput
+                              }
                           }
           return retainedSpans
         receiveStarted scope
         mapM_ (receiveInput scope) retainedSpans
-      where
-        -- The tighter bound applies, with its own failure: the scope's
-        -- 'ProgressMessageLimit' or the protocol's 'ExceededSizeLimit'.
-        bounded :: Word
-                -> ReceiveScope m
-                -> StrictTVar m InputState
-                -> CurrentReceive m
-        bounded protocolBound currentScope currentInput
-            | currentBound < protocolBound =
-                CurrentReceive {
-                  currentScope,
-                  currentBound,
-                  currentOversize =
-                    (\n -> toException
-                             (ProgressMessageLimit (toSizeInBytes n)
-                                                   (toSizeInBytes currentBound))),
-                  currentInput
-                }
-            | otherwise =
-                CurrentReceive {
-                  currentScope,
-                  currentBound    = protocolBound,
-                  currentOversize = (const (toException (ExceededSizeLimit tok))),
-                  currentInput
-                }
-          where
-            currentBound :: Word
-            currentBound =
-              min (fromSizeInBytes (progressMessageBytes (receiveLimits currentScope)))
-                  messageCap
 
     -- A nonempty chunk the channel returned: check that it fits one physical
     -- read, protect its publication, take its time and publish it, all before
-    -- the decoder sees it. 'watch' stops a reply that outgrows its bound
-    -- before the driver reads again, so a read adds to at most that bound.
+    -- the decoder sees it. The driver stops a reply that outgrows its size
+    -- limit before it reads again, so a read adds to at most that limit.
     recvChunk :: bytes -> CurrentReceive m -> m ()
     recvChunk chunk CurrentReceive { currentScope, currentInput } = do
       let len = byteLength chunk
@@ -499,7 +479,7 @@ codecFromProgressCodec byteLength observerVar codec = Codec
           unless (cursorOffset state <= start && start < end) $
             throwSTM (InvalidProgressRange start end)
           unless (end <= currentBound) $
-            throwSTM (currentOversize end)
+            throwSTM currentOversize
           unless (end - start <= elementBound) $
             throwSTM (ProgressElementLimit (toSizeInBytes (end - start))
                                            (progressElementBytes limits))
@@ -513,47 +493,33 @@ codecFromProgressCodec byteLength observerVar codec = Codec
         limits = receiveLimits currentScope
         elementBound = fromSizeInBytes (progressElementBytes limits)
 
-    -- Follow a reply's decoder. When it has taken all the input supplied so
-    -- far and needs more, the reply is longer than that input: stop it if
-    -- that already exceeds its bound, before the driver checks the protocol
-    -- limit or reads again. When it is done, record where the reply ends.
+    -- Follow a reply's decoder, and when it is done, record where the reply
+    -- ends.
     watch :: CurrentReceive m
           -> DecodeStep bytes failure m a
           -> m (DecodeStep bytes failure m a)
     watch receive step = case step of
-      DecodePartial k -> pure $ DecodePartial $ \bytes -> do
-        step' <- k bytes
-        case step' of
-          DecodePartial {} -> outgrown receive
-          _                -> pure ()
-        watch receive step'
+      DecodePartial k   -> pure $ DecodePartial $ \bytes ->
+                             k bytes >>= watch receive
       DecodeDone _ rest -> decoded receive rest
                         >> pure step
       DecodeFail _      -> pure step
 
-    outgrown :: CurrentReceive m -> m ()
-    outgrown CurrentReceive { currentBound, currentOversize, currentInput } = do
-      supplied <- suppliedBytes <$> readTVarIO currentInput
-      unless (supplied <= currentBound) $
-        throwIO (currentOversize supplied)
-
-    -- Check where the reply ends, before the driver checks the protocol
-    -- limit, and record its receipt. The trailing input's observations stay
-    -- in the ledger.
+    -- Record where the reply ends, and its receipt. The trailing input's
+    -- observations stay in the ledger. The driver then checks the reply's
+    -- size.
     decoded :: CurrentReceive m -> Maybe bytes -> m ()
-    decoded CurrentReceive { currentBound, currentOversize, currentInput }
-            rest = atomically $ do
+    decoded CurrentReceive { currentInput } rest = atomically $ do
       state <- readTVar currentInput
       receiving state
       let remaining = maybe 0 byteLength rest
       unless (remaining <= suppliedBytes state) $
         throwSTM InvalidProgressTrailing
       let consumed = suppliedBytes state - remaining
-      unless (consumed <= currentBound) $
-        throwSTM (currentOversize consumed)
       (at, next) <- either throwSTM return (advance consumed state)
-      -- 'currentBound' is at most the scope's 'SizeInBytes' bound.
-      let receipt = MessageReceipt (fromIntegral consumed) at
+      -- Exact for a reply within 'currentBound', which fits 'SizeInBytes'; the
+      -- driver fails a longer one before its receipt is reported.
+      let receipt = MessageReceipt (toSizeInBytes consumed) at
       writeTVar currentInput next { inputPhase = Decoded receipt }
 
     receiving :: InputState -> STM m ()
