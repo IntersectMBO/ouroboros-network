@@ -192,7 +192,9 @@ Span prefixes are dropped as checked endpoints advance. The last endpoint time
 is retained for a terminal coincident with the final element. The number of
 spans is bounded by the represented nonempty input bytes; empty reads cannot
 grow the ledger. Mux channels never return an empty read: an SDU carries at
-least one byte. Completed scopes clear their temporary state.
+least one byte. The adapter keeps one ledger for the driver: a decoded reply
+leaves in it only the input it left over, from offset 0, which the next
+receive starts from, and a failed receive empties it.
 
 `driverWithLimitsAndObservations` runs `driverWithLimits` unchanged, with its
 decoding, byte-limit, timeout and tracing loops, over a channel whose reads it
@@ -242,7 +244,8 @@ which throws is an unsuccessful receive and also invokes abort cleanup, so
 terminal acceptance and storage ownership must be updated atomically by the
 consumer. An abort callback must perform bounded cleanup; if it throws, that
 exception propagates and cleanup is not invoked again. Both success and failure
-permanently close the receive's ledger.
+end the receive: until the next one starts, an element report fails with
+`ProgressScopeClosed`.
 
 The old fatal message timeout remains distinct from a consumer's soft checkpoint
 deadline. Scope acquisition and start/terminal callbacks must themselves remain
