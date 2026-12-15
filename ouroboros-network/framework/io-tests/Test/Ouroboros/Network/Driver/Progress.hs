@@ -330,7 +330,7 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
               recv raw
           }
     (driver :: Driver BatchProtocol AsClient (Maybe BS.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec BS.null
+      <- progressDriverWithLimits nullTracer timeoutFn codec
            (ProtocolSizeLimits (const 1024) (fromIntegral . BS.length))
            (ProtocolTimeLimits $ const $ Just 2)
            4096 (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
@@ -373,7 +373,7 @@ fixtureDriver :: TimeoutFn IO -> IO (ReceiveScope IO)
               -> (Time -> IO ()) -> Channel IO BL.ByteString
               -> IO (Driver BatchProtocol pr (Maybe BL.ByteString) IO)
 fixtureDriver timeoutFn getScope tracer sent =
-    progressDriverWithLimits tracer timeoutFn batchCodec BL.null
+    progressDriverWithLimits tracer timeoutFn batchCodec
       (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
       (ProtocolTimeLimits $ const $ Just 2) 4096 (const getScope) (const sent)
 
@@ -509,7 +509,7 @@ prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSeria
         codec emit = (batchCodec emit)
           { decode = \tok -> decode (batchCodec emit) tok >>= readAhead }
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec BL.null
+      <- progressDriverWithLimits nullTracer timeoutFn codec
            (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
            (ProtocolTimeLimits $ const $ Just 2)
            (fromIntegral (BL.length firstRead))
@@ -633,7 +633,7 @@ receiveWith :: BatchCodec
             -> IO Batch
 receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec BL.null
+      <- progressDriverWithLimits nullTracer timeoutFn codec
            (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
            (ProtocolTimeLimits $ const fatal)
            (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
@@ -994,8 +994,10 @@ prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
     inputs <- atomically $ readTVar inputTimes
     terminals <- atomically $ readTVar terminalTimes
     starts <- atomically $ readTVar startTimes
+    -- Each empty read publishes nothing and is followed by another await.
     pure $ counterexample (show (observed, inputs, terminals, starts)) $ conjoin
-      [ observed === ["start", "await", "publish", "input4", "await", "publish", "input3", "tx0", "tx1", "done"]
+      [ observed === [ "start", "await", "await", "publish", "input4"
+                     , "await", "await", "publish", "input3", "tx0", "tx1", "done" ]
       , property (length starts == 2 && and (zipWith (<=) starts inputs))
       , property $ case (inputs, terminals) of
           ([first, lastInput], [terminal]) -> first <= lastInput && lastInput == terminal

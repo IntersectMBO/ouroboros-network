@@ -46,6 +46,7 @@ module Ouroboros.Network.Driver.Limits
   ) where
 
 import Data.Bifunctor (first)
+import Data.Foldable (traverse_)
 import Data.Functor.Identity
 import Data.Maybe (fromMaybe)
 import GHC.Stack
@@ -189,8 +190,8 @@ annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runA
 -- Each receive starts with 'RecvStarting' and ends with 'RecvDecoded' or
 -- 'RecvFailed'; 'RecvFailed' also follows a 'RecvDecoded' whose observer
 -- throws.  In between, each wait for input is a 'RecvAwaiting', followed by
--- a 'RecvChunk' for the non-empty chunk the channel returns, and the decoder
--- reports its events as 'RecvCodecEvent's.
+-- a 'RecvChunk' for the chunk the channel returns, and the decoder reports its
+-- events as 'RecvCodecEvent's.  A chunk can be empty.
 --
 -- 'SendReturned' is observed in the sending thread.  In a pipelined peer it
 -- is not ordered with the receive observations, not even with those of the
@@ -209,8 +210,7 @@ data DriverObservation ps ev bytes where
     -- channel.
     RecvAwaiting   :: DriverObservation ps ev bytes
 
-    -- | The channel returned this non-empty chunk, which the decoder has not
-    -- seen yet.
+    -- | The channel returned this chunk, which the decoder has not seen yet.
     RecvChunk      :: bytes -> DriverObservation ps ev bytes
 
     -- | The decoder reported this event.
@@ -248,9 +248,8 @@ data DriverObservation ps ev bytes where
 -- 'RecvFailed', its exception replaces the original one.  An observation
 -- tracer that defers or drops observations loses these guarantees.
 --
--- An empty read carries no input, so the driver reads again without telling
--- the observer.  The channel's 'recv' must block until it has input, as
--- mux's does, rather than keep returning empty input.
+-- An empty chunk is observed, and decoded, like any other: the decoder asks
+-- for more input, and the driver waits again.
 --
 driverWithLimitsAndObservations
   :: forall ps (pr :: PeerRole) ev failure bytes m.
@@ -266,19 +265,12 @@ driverWithLimitsAndObservations
   -> TimeoutFn m
   -> ((ev -> m ()) -> Codec ps failure m bytes)
   -- ^ The codec, given the callback its decoder reports events to.
-  -> (bytes -> Bool)
-  -- ^ Test whether a channel chunk is empty. This runs under masking. The
-  -- driver drops a chunk it accepts and reads again, so it must never accept
-  -- a nonempty chunk. A chunk it rejects reaches the observer as 'RecvChunk'
-  -- and then the decoder. Use @const False@ for an identity codec where every
-  -- chunk is a message.
   -> ProtocolSizeLimits ps bytes
   -> ProtocolTimeLimits ps
   -> Channel m bytes
   -> Driver ps pr (Maybe bytes) m
 driverWithLimitsAndObservations tracer observer timeoutFn
                                 mkCodec
-                                nullChunk
                                 sizes times
                                 channel@Channel{send, recv} =
     Driver { sendMessage   = sendMessageObserved
@@ -296,25 +288,14 @@ driverWithLimitsAndObservations tracer observer timeoutFn
     driver = driverWithLimits tracer timeoutFn codec sizes times
                               channel { recv = recvObservedChunk }
       where
-        -- Observe the wait, then read until the channel returns input.  An
-        -- empty read carries no input: read again.  This loop relies on 'recv'
-        -- blocking until it has input, as mux's 'recv' does: a 'recv' that kept
-        -- returning empty input would make it spin.
+        -- Observe the wait, read the channel, and observe the chunk it
+        -- returns.
         recvObservedChunk :: m (Maybe bytes)
         recvObservedChunk = mask $ \restore -> do
           traceWith observer RecvAwaiting
-          let readNonempty = do
-                chunk <- restore recv
-                case chunk of
-                  Just bytes
-                    | nullChunk bytes ->
-                      readNonempty
-
-                    | otherwise -> do
-                      traceWith observer (RecvChunk bytes)
-                      return chunk
-                  Nothing -> return Nothing
-          readNonempty
+          chunk <- restore recv
+          traverse_ (traceWith observer . RecvChunk) chunk
+          return chunk
 
     sendMessageObserved
       :: forall (st :: ps) (st' :: ps).

@@ -11,8 +11,7 @@ input are generic. There is no Leios import, new mux runner or typed-protocols
 core modification.
 
 The caller supplies a codec given its emitter
-(`ProgressEmitter m -> Codec ps failure m bytes`), an empty-chunk predicate,
-protocol size
+(`ProgressEmitter m -> Codec ps failure m bytes`), protocol size
 and fatal time limits, a physical input-chunk bound, a state-specific receive
 scope acquisition action, a send-completion hook and the ordinary channel.
 The factory allocates its observer's state and returns a driver for the
@@ -21,17 +20,12 @@ goes back to the mux runner unchanged, while the observer keeps the read
 observations of those bytes for the next receive. Build one driver for each
 run of a mini-protocol.
 
-Pass `BL.null` for lazy bytestrings or `BS.null` for strict bytestrings. The
-adapter uses the predicate to skip empty reads. Its `dataSize` function must
-count encoded bytes and be additive under concatenation for read bounds and
-trailing-input accounting. The predicate must agree with `dataSize`: it holds
-exactly when `dataSize` is 0. A chunk it accepts is dropped before the decoder
-sees it, and a chunk it rejects is published as input, so an empty chunk it
-missed would be published as a zero-byte input. It is a separate parameter
-because it is cheaper than `dataSize`, which for lazy bytestrings walks every
-chunk. An identity codec used directly with `driverWithLimitsAndObservations`
-can pass `const False` for emptiness and `const 0` for `dataSize`: there an
-empty chunk only reaches the decoder.
+The size limits' `dataSize` function must count encoded bytes and be additive
+under concatenation for read bounds and trailing-input accounting. The adapter
+measures each read with it and publishes nothing for an empty read, which the
+decoder still gets, as with `driverWithLimits`. An identity codec used
+directly with `driverWithLimitsAndObservations` can pass `const 0` for
+`dataSize`.
 
 The emitter takes a `ByteSpan`: an element's start and end offsets, in bytes,
 from the start of the message. A CBOR codec can be built with
@@ -122,7 +116,8 @@ publication. Empty chunks and EOF never invoke `receiveInputStarting`.
 
 `receiveAwaitInput` runs when available input has been exhausted, before waiting
 for another read. It must release any local publication/validation protection;
-a stalled network read remains subject to the original deadline. The next
+a stalled network read remains subject to the original deadline. It can run
+again with no input in between, after an empty read. The next
 nonempty read starts another bounded publication step. These callbacks must not
 renew deadlines or leave a protection pending while awaiting network input.
 
@@ -191,11 +186,8 @@ Each retained metadata span contains a positive byte count and one timestamp.
 Span prefixes are dropped as checked endpoints advance. The last endpoint time
 is retained for a terminal coincident with the final element. The number of
 spans is bounded by the represented nonempty input bytes; empty reads cannot
-grow the ledger. The driver skips an empty read and
-reads again without yielding, so the channel must block for input rather than
-return empty input repeatedly. Mux channels block until bytes arrive, and the
-socket channel reports an empty read as EOF. Completed scopes clear their
-temporary state.
+grow the ledger. Mux channels never return an empty read: an SDU carries at
+least one byte. Completed scopes clear their temporary state.
 
 `driverWithLimitsAndObservations` runs `driverWithLimits` unchanged, with its
 decoding, byte-limit, timeout and tracing loops, over a channel whose reads it

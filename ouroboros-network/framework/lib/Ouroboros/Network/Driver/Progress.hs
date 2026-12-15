@@ -240,14 +240,6 @@ progressDriverWithLimits
   -> (ProgressEmitter m -> Codec ps failure m bytes)
   -- ^ The codec, given the emitter its decoder reports each complete element
   -- to.
-  -> (bytes -> Bool)
-  -- ^ Test whether a chunk contains zero encoded bytes, e.g.
-  -- @Data.ByteString.Lazy.null@ for lazy bytestrings. It must agree with the
-  -- size limits' 'dataSize': 'True' exactly when 'dataSize' is @0@. The
-  -- driver drops a chunk it accepts before the decoder sees it, and publishes
-  -- a chunk it rejects as input, so unlike for
-  -- 'driverWithLimitsAndObservations', @const False@ is wrong here: an empty
-  -- chunk would be published as a zero-byte input.
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
   -- retained input. It must be additive under concatenation. A message is
@@ -269,7 +261,7 @@ progressDriverWithLimits
   -- pipelined peer, the reply's receive callbacks may run before it.
   -> Channel m bytes
   -> m (Driver ps pr (Maybe bytes) m)
-progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
+progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                          getScope sendReturned channel = do
     unless (0 < chunkLimit && chunkLimit < maxChunkBound) $
       throwIO InvalidProgressChunkBound
@@ -279,7 +271,6 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
                (observer observerVar)
                timeoutFn
                codec
-               nullChunk
                cappedSizes
                times
                channel
@@ -365,23 +356,28 @@ progressDriverWithLimits tracer timeoutFn codec nullChunk sizes times chunkLimit
         receiveStarted scope
         mapM_ (receiveInput scope) retainedSpans
 
-    -- A nonempty chunk the channel returned: check that it fits one physical
-    -- read, protect its publication, take its time and publish it, all before
-    -- the decoder sees it. The driver stops a reply that outgrows its size
+    -- A chunk the channel returned: unless it is empty, check that it fits
+    -- one physical read, protect its publication, take its time and publish
+    -- it, all before the decoder sees it. An empty chunk carries no input, so
+    -- nothing is published. The driver stops a reply that outgrows its size
     -- limit before it reads again, so a read adds to at most that limit.
     recvChunk :: bytes -> CurrentReceive m -> m ()
-    recvChunk chunk CurrentReceive { currentScope, currentInput } = do
-      let len = byteLength chunk
-      unless (len <= fromSizeInBytes chunkLimit) $
-        throwIO (ProgressInputLimit (toSizeInBytes len) chunkLimit)
-      receiveInputStarting currentScope
-      observedAt <- getMonotonicTime
-      let observation = InputObservation (fromIntegral len) observedAt
-      atomically $ modifyTVar currentInput $ \state ->
-        state { suppliedBytes = suppliedBytes state + len
-              , inputSpans    = inputSpans state |> observation
-              }
-      receiveInput currentScope observation
+    recvChunk chunk CurrentReceive { currentScope, currentInput }
+      | len == 0  = return ()
+      | otherwise = do
+        unless (len <= fromSizeInBytes chunkLimit) $
+          throwIO (ProgressInputLimit (toSizeInBytes len) chunkLimit)
+        receiveInputStarting currentScope
+        observedAt <- getMonotonicTime
+        let observation = InputObservation (fromIntegral len) observedAt
+        atomically $ modifyTVar currentInput $ \state ->
+          state { suppliedBytes = suppliedBytes state + len
+                , inputSpans    = inputSpans state |> observation
+                }
+        receiveInput currentScope observation
+      where
+        len :: Word
+        len = byteLength chunk
 
     -- An element the decoder parsed: check it against the limits and the
     -- supplied input before handing it to the scope.
