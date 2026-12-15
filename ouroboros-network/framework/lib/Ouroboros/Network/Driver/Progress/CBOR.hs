@@ -3,7 +3,8 @@
 {-# LANGUAGE RankNTypes          #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Build a 'ProgressCodec' over CBOR.
+-- | Build a progress codec over CBOR: a 'Codec' given the 'ProgressEmitter'
+-- its decoder reports each complete element to.
 --
 -- A cborg decoder runs in 'Control.Monad.ST.ST', so it cannot report an
 -- element while it decodes. A 'ProgressDecoder' therefore decodes a message in
@@ -38,14 +39,15 @@ import Control.Monad (ap, (>=>))
 import Control.Monad.Class.MonadST (MonadST (..))
 import Data.ByteString.Lazy qualified as BL
 
-import Network.TypedProtocol.Codec (DecodeStep (..), SomeMessage)
+import Network.TypedProtocol.Codec (Codec, CodecF (Codec), DecodeStep (..),
+           SomeMessage)
 import Network.TypedProtocol.Codec.CBOR (convertCborDecoderLBS)
 import Network.TypedProtocol.Core
 
-import Ouroboros.Network.Driver.Progress (ByteSpan (..), ProgressCodec (..),
-           ProgressEmitter)
+import Ouroboros.Network.Driver.Progress (ByteSpan (..), ProgressEmitter)
 
--- | Construct a 'ProgressCodec' from a CBOR encoder and a 'ProgressDecoder', as
+-- | Construct a 'Codec' which reports to the given emitter from a CBOR encoder
+-- and a 'ProgressDecoder', as
 -- 'Network.TypedProtocol.Codec.CBOR.mkCodecCborLazyBS' constructs a 'Codec'.
 mkProgressCodecCborLazyBS
   :: forall ps m. MonadST m
@@ -59,13 +61,12 @@ mkProgressCodecCborLazyBS
           => StateToken st
           -> ProgressDecoder m (SomeMessage st))
   -- ^ cbor decoder
-  -> ProgressCodec ps CBOR.DeserialiseFailure m BL.ByteString
-mkProgressCodecCborLazyBS encodeMsg decodeMsg = ProgressCodec
-    { progressEncode = CBOR.toLazyByteString . encodeMsg
-    , progressDecode = \emit tok ->
-        runProgressDecoder (decodeMsg tok) emit 0 Nothing
-          (\msg _ trailing -> pure (DecodeDone msg trailing))
-    }
+  -> ProgressEmitter m
+  -> Codec ps CBOR.DeserialiseFailure m BL.ByteString
+mkProgressCodecCborLazyBS encodeMsg decodeMsg emit =
+    Codec (CBOR.toLazyByteString . encodeMsg)
+          (\tok -> runProgressDecoder (decodeMsg tok) emit 0 Nothing
+                     (\msg _ trailing -> pure (DecodeDone msg trailing)))
 
 -- | A message decoder made of cborg decoding steps, each started on the
 -- trailing bytes the previous one left over: 'liftDecoder' 'Silent' for

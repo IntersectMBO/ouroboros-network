@@ -16,15 +16,17 @@ For top level release notes, leave all the headers commented out.
 
 - Added `driverWithLimitsAndObservations` and `DriverObservation` to
   `Ouroboros.Network.Driver.Limits`: a `driverWithLimits` which also reports
-  the start, input waits, chunks, end and failure of each receive, and the
-  return of each send, to an observation tracer.
+  the start, input waits, chunks, end and failure of each receive, the events
+  its codec's decoder reports, and the return of each send, to an observation
+  tracer. It takes its codec as a function of the callback for those events.
 - Added `Ouroboros.Network.Driver.Progress`: `progressDriverWithLimits` is a
   `driverWithLimits` which reports each receive's reads, its decoded elements
   with their byte spans, and its message's receipt to a `ReceiveScope`, under
   the protocol's size limit and per-scope element, element-count and
   input-chunk bounds.
-  `Ouroboros.Network.Driver.Progress.CBOR` builds its `ProgressCodec` from CBOR
-  decoders with `mkProgressCodecCborLazyBS`.
+  Its codec is a `Codec` given a `ProgressEmitter`;
+  `Ouroboros.Network.Driver.Progress.CBOR` builds one from CBOR decoders with
+  `mkProgressCodecCborLazyBS`.
 - Added `keepAliveClientWithRtt` and `bracketKeepAliveClientWithRtt` to
   `Ouroboros.Network.KeepAlive`: a KeepAlive client which also publishes the
   latest raw RTT of its connection. Consumers read it with

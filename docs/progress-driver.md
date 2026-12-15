@@ -4,12 +4,15 @@
 
 `Ouroboros.Network.Driver.Progress.progressDriverWithLimits` is an opt-in factory
 around `driverWithLimitsAndObservations`, the `driverWithLimits` of
-`Ouroboros.Network.Driver.Limits` with an observation tracer. Existing drivers
+`Ouroboros.Network.Driver.Limits` with an observation tracer, which also
+receives the events its codec's decoder reports. Existing drivers
 and runners keep their behavior. Protocol states, element values and transport
 input are generic. There is no Leios import, new mux runner or typed-protocols
 core modification.
 
-The caller supplies a `ProgressCodec`, an empty-chunk predicate, protocol size
+The caller supplies a codec given its emitter
+(`ProgressEmitter m -> Codec ps failure m bytes`), an empty-chunk predicate,
+protocol size
 and fatal time limits, a physical input-chunk bound, a state-specific receive
 scope acquisition action, a send-completion hook and the ordinary channel.
 The factory allocates its observer's state and returns a driver for the
@@ -41,19 +44,22 @@ message's, and reports it before the next decoding step starts. A codec written
 by hand must do the same.
 
 A pipelined receiver installs its immutable request context in `ReceiverEffect`
-before `ReceiverAwait`. The factory acquires that context once for each receive
-and passes the emitter bound to it to `progressDecode`. The decoder must
-genuinely parse complete elements incrementally and call that emitter with
-their half-open encoded-byte ranges. Monadic CBOR decoding in decoding steps
+before `ReceiverAwait`. The factory acquires that context once for each receive,
+and the elements the decoder reports go to it. The decoder must genuinely parse
+complete elements incrementally and call the emitter with their half-open
+encoded-byte ranges. Monadic CBOR decoding in decoding steps
 already supports this; wrapping an unchanged whole-vector decoder cannot
 manufacture element progress.
 
-A `ProgressCodec` serves both directions. `progressEncode` is an ordinary
-encoder, so sending needs no emitter: the driver writes the encoded message,
-observes its completion and traces it as `driverWithLimits` does.
-`progressDecode` takes the emitter of the message it decodes, next to its state
-token, and each decoder continuation closes over it. An emitter retained past
-its message fails with `ProgressScopeClosed` rather than reaching a later reply.
+The codec is an ordinary `Codec`, built once with the emitter, and serves both
+directions. Its encoder ignores the emitter: the driver writes the encoded
+message, observes its completion and traces it as `driverWithLimits` does.
+`driverWithLimitsAndObservations` builds the codec with a callback which
+reports each event as a `RecvCodecEvent` observation, masked, and the adapter
+publishes an element to the scope of the receive in progress. The emitter
+serves every receive, so a decoder must call it only while it decodes its
+message: an emitter called between receives fails with `ProgressScopeClosed`,
+but one called during a later receive would report to that receive.
 
 The codec still returns the ordinary final typed message. That
 message retains its normal invariants, including any final element vector;
@@ -194,12 +200,14 @@ temporary state.
 `driverWithLimitsAndObservations` runs `driverWithLimits` unchanged, with its
 decoding, byte-limit, timeout and tracing loops, over a channel whose reads it
 reports to an observation tracer. It also reports the start, end and failure
-of each receive and the return of each send, synchronously and masked. The
-adapter is such an observer. It acquires each receive's scope at its start and
-binds the decoder's emitter to it. A decorator on the decoder records the
-message's endpoint as its terminal receipt. The observer keeps the
-observations of the following reply's bytes for the next receive. Consumers must account for their own retained decoded
-values and storage handoffs.
+of each receive, the events its codec's decoder reports, and the return of
+each send, synchronously and masked. The end of a receive carries the input
+the decoder left over. The adapter is such an observer. It acquires each
+receive's scope at its start and publishes the decoder's elements to it. At
+the end of the receive it takes the message's endpoint, the input supplied less
+the input left over, as its terminal receipt, and keeps the observations of the
+input left over for the next receive. Consumers must account for their own
+retained decoded values and storage handoffs.
 
 ## Receive lifetime
 
@@ -237,7 +245,7 @@ which throws is an unsuccessful receive and also invokes abort cleanup, so
 terminal acceptance and storage ownership must be updated atomically by the
 consumer. An abort callback must perform bounded cleanup; if it throws, that
 exception propagates and cleanup is not invoked again. Both success and failure
-permanently close the emitter; retaining it cannot retarget a later response.
+permanently close the receive's ledger.
 
 The old fatal message timeout remains distinct from a consumer's soft checkpoint
 deadline. Scope acquisition and start/terminal callbacks must themselves remain

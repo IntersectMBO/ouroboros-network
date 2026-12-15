@@ -281,7 +281,7 @@ prop_observed_identity = once $ ioProperty $ do
           RecvChunk _ -> modifyIORef' chunks (+ 1)
           _           -> pure ()
         driver = driverWithLimitsAndObservations nullTracer observer timeout
-                   codecReqRespId (const False)
+                   (const codecReqRespId) (const False)
                    (ProtocolSizeLimits (const 0) (const 0)) timeUnLimitsReqResp channel
     (replies, _) <- runPeerWithDriver driver (reqRespClientPeer $ reqRespClientMap [()])
     observed <- readIORef chunks

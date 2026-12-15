@@ -132,10 +132,14 @@ progressStart = spanStart . progressByteSpan
 progressEnd :: ProgressEvent -> Word
 progressEnd = spanEnd . progressByteSpan
 
+-- A codec given the emitter its decoder reports to.
+type BatchCodec =
+    ProgressEmitter IO -> Codec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+
 -- The codec a protocol would use: one codec for both directions, built with
 -- 'mkProgressCodecCborLazyBS'. The envelope is a framing stage, and each
 -- element a stage which reports its span.
-batchCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+batchCodec :: BatchCodec
 batchCodec = mkProgressCodecCborLazyBS encodeBatchMsg decodeBatchMsg
   where
     encodeBatchMsg :: Message BatchProtocol st st'
@@ -173,12 +177,11 @@ batchCodec = mkProgressCodecCborLazyBS encodeBatchMsg decodeBatchMsg
 
 -- 'batchCodec' with its emitter wrapped by the given action, once per
 -- decoded message.
-withEmitter :: (ProgressEmitter IO -> IO (ProgressEmitter IO))
-            -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
-withEmitter wrap = batchCodec
-    { progressDecode = \emit tok -> do
+withEmitter :: (ProgressEmitter IO -> IO (ProgressEmitter IO)) -> BatchCodec
+withEmitter wrap emit = (batchCodec emit)
+    { decode = \tok -> do
         emit' <- wrap emit
-        progressDecode batchCodec emit' tok
+        decode (batchCodec emit') tok
     }
 
 encodeReply :: [Word] -> BL.ByteString
@@ -314,11 +317,11 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
             , receiveComplete = \receipt buffered -> atomically $ modifyTVar receipts (++
                 [(name, receipt, buffered)])
             }
-        codec = ProgressCodec
-          { progressEncode = BL.toStrict . progressEncode batchCodec
-          , progressDecode = \emit tok ->
+        codec emit = Codec
+          { encode = BL.toStrict . encode (batchCodec emit)
+          , decode = \tok ->
               isoDecodeStep BL.toStrict BL.fromStrict
-                <$> progressDecode batchCodec emit tok
+                <$> decode (batchCodec emit) tok
           }
         channel = raw
           { send = \bytes -> atomically $ modifyTVar sends (++ [bytes])
@@ -350,8 +353,7 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
         _ -> property False
 
 -- Rewrite each element's span before it reaches the driver's emitter.
-rewritingCodec :: (ByteSpan -> ByteSpan)
-               -> ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+rewritingCodec :: (ByteSpan -> ByteSpan) -> BatchCodec
 rewritingCodec rewrite = withEmitter $ \emit -> pure (emit . rewrite)
 
 quietScope :: ReceiveScope IO
@@ -504,9 +506,8 @@ prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSeria
     let install name = atomically $ writeTVar installed quietScope
           { receiveInput = \observation ->
               atomically $ modifyTVar inputs (++ [(name, inputBytes observation)]) }
-        codec = batchCodec
-          { progressDecode = \emit tok ->
-              progressDecode batchCodec emit tok >>= readAhead }
+        codec emit = (batchCodec emit)
+          { decode = \tok -> decode (batchCodec emit) tok >>= readAhead }
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
       <- progressDriverWithLimits nullTracer timeoutFn codec BL.null
            (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
@@ -622,12 +623,12 @@ prop_malformedTail = once $ within timeLimit $ ioProperty $ do
       , property $ case result of Left _ -> True; Right _ -> False
       ]
 
-receiveOne :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+receiveOne :: BatchCodec
            -> ReceiveScope IO -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO Batch
 receiveOne codec scope = receiveWith codec (pure scope)
 
 -- Receive one reply with a fresh driver, acquiring its scope with the given action.
-receiveWith :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+receiveWith :: BatchCodec
             -> IO (ReceiveScope IO) -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
             -> IO Batch
 receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
@@ -691,7 +692,7 @@ data Outcome = Outcome
   , outcomeTerminals :: Int
   } deriving Show
 
-receiveOutcome :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+receiveOutcome :: BatchCodec
                -> ProgressLimits -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
                -> IO Outcome
 receiveOutcome codec limits protocolLimit inputLimit fatal channel = do
@@ -733,7 +734,7 @@ exceedsSizeLimit err = counterexample (show err) $ case fromException err of
 -- this message's consumption rather than indiscriminately charging that tail.
 -- The read takes publication protection unless it fails the chunk bound.
 checkReceiveFailure
-    :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+    :: BatchCodec
     -> ProgressLimits -> Word -> Int -> (SomeException -> Property) -> [Word32] -> IO Property
 checkReceiveFailure codec limits protocolLimit inputLimit expected accepted = do
     channel <- fixedInputChannel [wire]
@@ -1138,7 +1139,7 @@ prop_elementSpans = property $ within timeLimit . elementSpans
           let emit byteSpan = do
                 during <- readIORef supplied
                 modifyIORef' reported ((byteSpan, during) :)
-          result <- progressDecode unboundedCodec emit SingBusy >>= feed supplied chunks
+          result <- decode (unboundedCodec emit) SingBusy >>= feed supplied chunks
           spans <- reverse <$> readIORef reported
           pure $ counterexample (show (chunks, spans)) $ conjoin
             [ result === Right (values, True)
@@ -1192,7 +1193,7 @@ prop_elementSpans = property $ within timeLimit . elementSpans
 
 -- A reply codec without the fixture's bound on the batch length. It only
     -- decodes replies.
-    unboundedCodec :: ProgressCodec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+    unboundedCodec :: BatchCodec
     unboundedCodec = mkProgressCodecCborLazyBS (const mempty) decodeReply
       where
         decodeReply :: ActiveState st
