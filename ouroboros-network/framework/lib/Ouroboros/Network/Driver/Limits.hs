@@ -184,75 +184,63 @@ annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runA
 
 
 -- | What 'driverWithLimitsAndObservations' reports to its observation
--- tracer, at fixed points of each receive and send, and the events its
--- codec's decoder reports.
+-- tracer, at fixed points of each receive and send.
 --
 -- Each receive starts with 'RecvStarting' and ends with 'RecvDecoded' or
 -- 'RecvFailed'; 'RecvFailed' also follows a 'RecvDecoded' whose observer
 -- throws.  In between, each wait for input is a 'RecvAwaiting', followed by
--- a 'RecvChunk' for the chunk the channel returns, and the decoder reports its
--- events as 'RecvCodecEvent's.  A chunk can be empty.
+-- a 'RecvChunk' for the chunk the channel returns.  A chunk can be empty.
 --
 -- 'SendReturned' is observed in the sending thread.  In a pipelined peer it
 -- is not ordered with the receive observations, not even with those of the
 -- reply to the same message: the reply can be received before 'send'
 -- returns.
 --
-data DriverObservation ps ev bytes where
+data DriverObservation ps bytes where
     -- | 'recvMessage' starts receiving a message in this state.  The decoder
     -- first gets the input the previous message left over.
-    RecvStarting   :: forall ps (st :: ps) ev bytes.
-                      ActiveState st
-                   => StateToken st
-                   -> DriverObservation ps ev bytes
+    RecvStarting :: forall ps (st :: ps) bytes.
+                    ActiveState st
+                 => StateToken st
+                 -> DriverObservation ps bytes
 
     -- | The decoder needs more input: the driver is about to wait for the
     -- channel.
-    RecvAwaiting   :: DriverObservation ps ev bytes
+    RecvAwaiting :: DriverObservation ps bytes
 
     -- | The channel returned this chunk, which the decoder has not seen yet.
-    RecvChunk      :: bytes -> DriverObservation ps ev bytes
-
-    -- | The decoder reported this event.
-    RecvCodecEvent :: ev -> DriverObservation ps ev bytes
+    RecvChunk    :: bytes -> DriverObservation ps bytes
 
     -- | The message was decoded, passed the size limit and was traced.  The
     -- decoder left this input over, which the next receive's decoder gets
     -- first.
-    RecvDecoded    :: Maybe bytes -> DriverObservation ps ev bytes
+    RecvDecoded  :: Maybe bytes -> DriverObservation ps bytes
 
     -- | The receive failed with this exception, which the driver rethrows.
-    RecvFailed     :: SomeException -> DriverObservation ps ev bytes
+    RecvFailed   :: SomeException -> DriverObservation ps bytes
 
     -- | The channel's 'send' returned for this message.
-    SendReturned   :: AnyMessage ps -> DriverObservation ps ev bytes
+    SendReturned :: AnyMessage ps -> DriverObservation ps bytes
 
 
--- | 'driverWithLimits' which also reports each receive and send, and the
--- events its codec's decoder reports, to an observation tracer: see
--- 'DriverObservation'.
---
--- The codec is built once, with the callback which reports an event as
--- 'RecvCodecEvent'.  The callback serves every receive, so a codec must call
--- it only from the decoder of the message it decodes: an event reported
--- outside that decoder is attributed to whichever receive is in progress, if
--- any.
+-- | 'driverWithLimits' which also reports each receive and send to an
+-- observation tracer: see 'DriverObservation'.
 --
 -- The driver runs the observation tracer synchronously, in its own thread,
--- with asynchronous exceptions masked; a codec event is observed masked too.
--- Only the channel, the codec and the 'TraceSendRecv' tracer run unmasked.
--- The failure handler is in place before 'RecvStarting', and a chunk that was
--- read is always observed.  So each receive that starts ends in 'RecvDecoded'
--- or 'RecvFailed', even when an asynchronous exception interrupts it.  An
--- observer that throws fails the receive or the send; if it throws on
--- 'RecvFailed', its exception replaces the original one.  An observation
--- tracer that defers or drops observations loses these guarantees.
+-- with asynchronous exceptions masked.  Only the channel, the codec and the
+-- 'TraceSendRecv' tracer run unmasked.  The failure handler is in place
+-- before 'RecvStarting', and a chunk that was read is always observed.  So
+-- each receive that starts ends in 'RecvDecoded' or 'RecvFailed', even when an
+-- asynchronous exception interrupts it.  An observer that throws fails the
+-- receive or the send; if it throws on 'RecvFailed', its exception replaces
+-- the original one.  An observation tracer that defers or drops observations
+-- loses these guarantees.
 --
 -- An empty chunk is observed, and decoded, like any other: the decoder asks
 -- for more input, and the driver waits again.
 --
 driverWithLimitsAndObservations
-  :: forall ps (pr :: PeerRole) ev failure bytes m.
+  :: forall ps (pr :: PeerRole) failure bytes m.
      ( MonadEvaluate m
      , MonadMask m
      , ShowProxy ps
@@ -261,16 +249,15 @@ driverWithLimitsAndObservations
      , Show failure
      )
   => Tracer m (TraceSendRecv ps)
-  -> Tracer m (DriverObservation ps ev bytes)
+  -> Tracer m (DriverObservation ps bytes)
   -> TimeoutFn m
-  -> ((ev -> m ()) -> Codec ps failure m bytes)
-  -- ^ The codec, given the callback its decoder reports events to.
+  -> Codec ps failure m bytes
   -> ProtocolSizeLimits ps bytes
   -> ProtocolTimeLimits ps
   -> Channel m bytes
   -> Driver ps pr (Maybe bytes) m
 driverWithLimitsAndObservations tracer observer timeoutFn
-                                mkCodec
+                                codec
                                 sizes times
                                 channel@Channel{send, recv} =
     Driver { sendMessage   = sendMessageObserved
@@ -278,10 +265,6 @@ driverWithLimitsAndObservations tracer observer timeoutFn
            , initialDState = Nothing
            }
   where
-    -- The codec, whose decoder events are observed.
-    codec :: Codec ps failure m bytes
-    codec = mkCodec (mask_ . traceWith observer . RecvCodecEvent)
-
     -- Receive with 'driverWithLimits', over a channel whose reads are
     -- observed.
     driver :: Driver ps pr (Maybe bytes) m
