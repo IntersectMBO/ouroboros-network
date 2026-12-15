@@ -24,7 +24,7 @@ For top level release notes, leave all the headers commented out.
   with their byte spans, and its message's receipt to a `ReceiveScope`, under
   the protocol's size limit and per-scope element, element-count and
   input-chunk bounds.
-  Its codec is a `Codec` given a `ProgressEmitter`;
+  Its codec is a `Codec` given an `ElementReporter`;
   `Ouroboros.Network.Driver.Progress.CBOR` builds one from CBOR decoders with
   `mkProgressCodecCborLazyBS`.
 - Added `keepAliveClientWithRtt` and `bracketKeepAliveClientWithRtt` to

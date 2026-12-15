@@ -91,8 +91,8 @@ tests = testGroup "Progress adapter"
         prop_asyncBoundaries
     , testProperty "the existing fatal timeout aborts a stalled response"
         prop_fatalTimeout
-    , testProperty "a retained emitter cannot revive a completed scope"
-        prop_lateEmitter
+    , testProperty "a retained reporter cannot revive a completed scope"
+        prop_lateReporter
     , testProperty "cancelling a blocked send produces no completion observation"
         prop_cancelledSend
     , testProperty "no-element contexts retain final messages and terminal accounting"
@@ -132,9 +132,10 @@ progressStart = spanStart . progressByteSpan
 progressEnd :: ProgressEvent -> Word
 progressEnd = spanEnd . progressByteSpan
 
--- A codec given the emitter its decoder reports to.
+-- A codec given the reporter its decoder reports to.
 type BatchCodec =
-    ProgressEmitter IO -> Codec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+       ElementReporter IO
+    -> Codec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
 
 -- The codec a protocol would use: one codec for both directions, built with
 -- 'mkProgressCodecCborLazyBS'. The envelope is a framing stage, and each
@@ -175,13 +176,13 @@ batchCodec = mkProgressCodecCborLazyBS encodeBatchMsg decodeBatchMsg
       tok@SingDone -> notActiveState tok
 
 
--- 'batchCodec' with its emitter wrapped by the given action, once per
+-- 'batchCodec' with its reporter wrapped by the given action, once per
 -- decoded message.
-withEmitter :: (ProgressEmitter IO -> IO (ProgressEmitter IO)) -> BatchCodec
-withEmitter wrap emit = (batchCodec emit)
+withReporter :: (ElementReporter IO -> IO (ElementReporter IO)) -> BatchCodec
+withReporter wrap reporter = (batchCodec reporter)
     { decode = \tok -> do
-        emit' <- wrap emit
-        decode (batchCodec emit') tok
+        reporter' <- wrap reporter
+        decode (batchCodec reporter') tok
     }
 
 encodeReply :: [Word] -> BL.ByteString
@@ -228,16 +229,16 @@ prop_fragmented = once $ within timeLimit $ ioProperty $ do
     sawPartial <- newEmptyTMVarIO
     firstElement <- newEmptyTMVarIO
     recvCount <- newTVarIO (0 :: Int)
-    let emitter scope _ pos index = do
+    let record scope _ pos index = do
           atomically $ modifyTVar events (++ [(scope, pos, index)])
           -- Deliberately replace mutable context during an in-flight decode.
-          -- The second element must still use the originally captured emitter.
+          -- The second element must still use the originally captured scope.
           if scope == "A" && index == 0
             then atomically $ do
-              writeTVar installed (emitter "replacement")
+              writeTVar installed (record "replacement")
               void $ tryPutTMVar firstElement ()
             else pure ()
-        install name = atomically $ writeTVar installed (emitter name)
+        install name = atomically $ writeTVar installed (record name)
         channel = Channel
           { send = const $ pure ()
           , recv = do
@@ -317,11 +318,11 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
             , receiveComplete = \receipt buffered -> atomically $ modifyTVar receipts (++
                 [(name, receipt, buffered)])
             }
-        codec emit = Codec
-          { encode = BL.toStrict . encode (batchCodec emit)
+        codec reporter = Codec
+          { encode = BL.toStrict . encode (batchCodec reporter)
           , decode = \tok ->
               isoDecodeStep BL.toStrict BL.fromStrict
-                <$> decode (batchCodec emit) tok
+                <$> decode (batchCodec reporter) tok
           }
         channel = raw
           { send = \bytes -> atomically $ modifyTVar sends (++ [bytes])
@@ -352,9 +353,10 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
           ]
         _ -> property False
 
--- Rewrite each element's span before it reaches the driver's emitter.
+-- Rewrite each element's span before it reaches the driver's reporter.
 rewritingCodec :: (ByteSpan -> ByteSpan) -> BatchCodec
-rewritingCodec rewrite = withEmitter $ \emit -> pure (emit . rewrite)
+rewritingCodec rewrite = withReporter $ \reporter ->
+    pure (UnsafeElementReporter (reportElement reporter . rewrite))
 
 quietScope :: ReceiveScope IO
 quietScope = ReceiveScope
@@ -506,8 +508,8 @@ prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSeria
     let install name = atomically $ writeTVar installed quietScope
           { receiveInput = \observation ->
               atomically $ modifyTVar inputs (++ [(name, inputBytes observation)]) }
-        codec emit = (batchCodec emit)
-          { decode = \tok -> decode (batchCodec emit) tok >>= readAhead }
+        codec reporter = (batchCodec reporter)
+          { decode = \tok -> decode (batchCodec reporter) tok >>= readAhead }
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
       <- progressDriverWithLimits nullTracer timeoutFn codec
            (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
@@ -915,18 +917,18 @@ prop_fatalTimeout = once $ within timeLimit $ ioProperty $ do
           Left err -> case fromException err of Just ExceededTimeLimit{} -> True; _ -> False
           Right _ -> False ]
 
-prop_lateEmitter :: Property
-prop_lateEmitter = once $ within timeLimit $ ioProperty $ do
+prop_lateReporter :: Property
+prop_lateReporter = once $ within timeLimit $ ioProperty $ do
     saved <- newTVarIO Nothing
     values <- newTVarIO []
-    let codec = withEmitter $ \emit -> do
-          atomically $ writeTVar saved (Just emit)
-          pure emit
+    let codec = withReporter $ \reporter -> do
+          atomically $ writeTVar saved (Just reporter)
+          pure reporter
         scope = quietScope { receiveProgress = \event -> atomically $ modifyTVar values (++ [progressIndex event]) }
     channel <- fixedInputChannel [encodeReply [1]]
     _ <- receiveOne codec scope 1024 4096 (Just 1) channel
-    Just emit <- atomically $ readTVar saved
-    result <- try $ emit (ByteSpan 4 5)
+    Just reporter <- atomically $ readTVar saved
+    result <- try $ reportElement reporter (ByteSpan 4 5)
     accepted <- atomically $ readTVar values
     pure $ counterexample (show (result :: Either ProgressFailure (), accepted)) $
       conjoin [result === Left ProgressScopeClosed, accepted === [0]]
@@ -951,7 +953,7 @@ prop_cancelledSend = once $ within timeLimit $ ioProperty $ do
 prop_noElementProgress :: Property
 prop_noElementProgress = once $ within timeLimit $ ioProperty $ do
     receipts <- newTVarIO []
-    let codec = withEmitter (\_ -> pure (\_ -> pure ()))
+    let codec = withReporter (\_ -> pure noElementReporter)
         scope = quietScope
           { receiveLimits = ProgressLimits 0 0
           , receiveProgress = const $ fail "no-element context received progress"
@@ -1138,10 +1140,11 @@ prop_elementSpans = property $ within timeLimit . elementSpans
           -- Bytes supplied before the read being decoded, and including it.
           supplied <- newIORef (0, 0)
           reported <- newIORef []
-          let emit byteSpan = do
+          let reporter = UnsafeElementReporter $ \byteSpan -> do
                 during <- readIORef supplied
                 modifyIORef' reported ((byteSpan, during) :)
-          result <- decode (unboundedCodec emit) SingBusy >>= feed supplied chunks
+          result <- decode (unboundedCodec reporter) SingBusy
+                    >>= feed supplied chunks
           spans <- reverse <$> readIORef reported
           pure $ counterexample (show (chunks, spans)) $ conjoin
             [ result === Right (values, True)

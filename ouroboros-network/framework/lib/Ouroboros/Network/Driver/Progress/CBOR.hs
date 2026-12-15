@@ -3,7 +3,7 @@
 {-# LANGUAGE RankNTypes          #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Build a progress codec over CBOR: a 'Codec' given the 'ProgressEmitter'
+-- | Build a progress codec over CBOR: a 'Codec' given the 'ElementReporter'
 -- its decoder reports each complete element to.
 --
 -- A cborg decoder runs in 'Control.Monad.ST.ST', so it cannot report an
@@ -44,10 +44,11 @@ import Network.TypedProtocol.Codec (Codec, CodecF (Codec), DecodeStep (..),
 import Network.TypedProtocol.Codec.CBOR (convertCborDecoderLBS)
 import Network.TypedProtocol.Core
 
-import Ouroboros.Network.Driver.Progress (ByteSpan (..), ProgressEmitter)
+import Ouroboros.Network.Driver.Progress (ByteSpan (..), ElementReporter,
+           reportElement)
 
--- | Construct a 'Codec' which reports to the given emitter from a CBOR encoder
--- and a 'ProgressDecoder', as
+-- | Construct a 'Codec' which reports to the given 'ElementReporter' from a
+-- CBOR encoder and a 'ProgressDecoder', as
 -- 'Network.TypedProtocol.Codec.CBOR.mkCodecCborLazyBS' constructs a 'Codec'.
 mkProgressCodecCborLazyBS
   :: forall ps m. MonadST m
@@ -61,11 +62,11 @@ mkProgressCodecCborLazyBS
           => StateToken st
           -> ProgressDecoder m (SomeMessage st))
   -- ^ cbor decoder
-  -> ProgressEmitter m
+  -> ElementReporter m
   -> Codec ps CBOR.DeserialiseFailure m BL.ByteString
-mkProgressCodecCborLazyBS encodeMsg decodeMsg emit =
+mkProgressCodecCborLazyBS encodeMsg decodeMsg reporter =
     Codec (CBOR.toLazyByteString . encodeMsg)
-          (\tok -> runProgressDecoder (decodeMsg tok) emit 0 Nothing
+          (\tok -> runProgressDecoder (decodeMsg tok) reporter 0 Nothing
                      (\msg _ trailing -> pure (DecodeDone msg trailing)))
 
 -- | A message decoder made of cborg decoding steps, each started on the
@@ -80,7 +81,7 @@ mkProgressCodecCborLazyBS encodeMsg decodeMsg emit =
 newtype ProgressDecoder m a = ProgressDecoder {
     runProgressDecoder
       :: forall r.
-         ProgressEmitter m
+         ElementReporter m
       -> Word
       -- ^ Offset of the next decoding step's first byte from the message start.
       -> Maybe BL.ByteString
@@ -97,8 +98,8 @@ newtype ProgressDecoder m a = ProgressDecoder {
 
 instance Functor (ProgressDecoder m) where
     fmap f (ProgressDecoder decoder) =
-      ProgressDecoder $ \emit offset trailing k ->
-        decoder emit offset trailing (k . f)
+      ProgressDecoder $ \reporter offset trailing k ->
+        decoder reporter offset trailing (k . f)
 
 instance Applicative (ProgressDecoder m) where
     pure a = ProgressDecoder $ \_ offset trailing k -> k a offset trailing
@@ -106,11 +107,11 @@ instance Applicative (ProgressDecoder m) where
 
 instance Monad (ProgressDecoder m) where
     ProgressDecoder decoder >>= f =
-      ProgressDecoder $ \emit offset trailing k ->
-        decoder emit offset trailing $ \a offset' trailing' ->
+      ProgressDecoder $ \reporter offset trailing k ->
+        decoder reporter offset trailing $ \a offset' trailing' ->
           case f a of
             ProgressDecoder decoder' ->
-              decoder' emit offset' trailing' k
+              decoder' reporter offset' trailing' k
 
 -- | Fail the message at the offset the decoder has reached.
 instance Applicative m => MonadFail (ProgressDecoder m) where
@@ -135,10 +136,10 @@ liftDecoder :: forall m a. MonadST m
             -- reported.
             -> (forall s. CBOR.Decoder s a)
             -> ProgressDecoder m a
-liftDecoder report decoder = ProgressDecoder $ \emit offset trailing k ->
+liftDecoder report decoder = ProgressDecoder $ \reporter offset trailing k ->
         convertCborDecoderLBS (CBOR.decodeWithByteSpan decoder) stToIO
     >>= supplyTrailing trailing
-    >>= continue emit offset k
+    >>= continue reporter offset k
   where
     -- Start a decoding step on the trailing bytes the previous one left over,
     -- if any. A decoding step that finished without input keeps them as its
@@ -158,7 +159,7 @@ liftDecoder report decoder = ProgressDecoder $ \emit offset trailing k ->
     -- the rest of the decoder on the trailing bytes it left over.
     continue
       :: forall r.
-         ProgressEmitter m
+         ElementReporter m
       -> Word
       -- ^ Offset of the decoding step's first byte from the message start.
       -> (a -> Word -> Maybe BL.ByteString
@@ -167,12 +168,14 @@ liftDecoder report decoder = ProgressDecoder $ \emit offset trailing k ->
       -> DecodeStep BL.ByteString CBOR.DeserialiseFailure m
            (a, CBOR.ByteOffset, CBOR.ByteOffset)
       -> m (DecodeStep BL.ByteString CBOR.DeserialiseFailure m r)
-    continue emit offset k (DecodePartial f)    = pure (DecodePartial (f >=> continue emit offset k))
-    continue _    _      _ (DecodeFail failure) = pure (DecodeFail failure)
-    continue emit offset k (DecodeDone (a, start, end) rest) = do
+    continue reporter offset k (DecodePartial f) =
+      pure (DecodePartial (f >=> continue reporter offset k))
+    continue _ _ _ (DecodeFail failure) =
+      pure (DecodeFail failure)
+    continue reporter offset k (DecodeDone (a, start, end) rest) = do
       let byteSpan = ByteSpan (offset + fromIntegral start)
                               (offset + fromIntegral end)
       case report of
-        Emit   -> emit byteSpan
+        Emit   -> reportElement reporter byteSpan
         Silent -> pure ()
       k a (spanEnd byteSpan) rest

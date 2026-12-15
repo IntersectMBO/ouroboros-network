@@ -10,9 +10,9 @@ and runners keep their behavior. Protocol states, element values and transport
 input are generic. There is no Leios import, new mux runner or typed-protocols
 core modification.
 
-The caller supplies a codec given its emitter
-(`ProgressEmitter m -> Codec ps failure m bytes`), protocol size
-and fatal time limits, a physical input-chunk bound, a state-specific receive
+The caller supplies a codec given its element reporter
+(`ElementReporter m -> Codec ps failure m bytes`), protocol size and fatal
+time limits, a physical input-chunk bound, a state-specific receive
 scope acquisition action, a send-completion hook and the ordinary channel.
 The factory allocates its observer's state and returns a driver for the
 existing peer interpreter. Its state is the ordinary trailing input, which
@@ -27,8 +27,8 @@ decoder still gets, as with `driverWithLimits`. An identity codec used
 directly with `driverWithLimitsAndObservations` can pass `const 0` for
 `dataSize`.
 
-The emitter takes a `ByteSpan`: an element's start and end offsets, in bytes,
-from the start of the message. A CBOR codec can be built with
+A decoder reports an element with `reportElement`, as a `ByteSpan`: the
+element's start and end offsets, in bytes, from the start of the message. A CBOR codec can be built with
 `Ouroboros.Network.Driver.Progress.CBOR.mkProgressCodecCborLazyBS`, from an
 encoder and a `ProgressDecoder`: a monadic decoder made of cborg decoding
 steps, with `liftDecoder Silent` for framing and `liftDecoder Emit` for each
@@ -40,20 +40,25 @@ by hand must do the same.
 A pipelined receiver installs its immutable request context in `ReceiverEffect`
 before `ReceiverAwait`. The factory acquires that context once for each receive,
 and the elements the decoder reports go to it. The decoder must genuinely parse
-complete elements incrementally and call the emitter with their half-open
-encoded-byte ranges. Monadic CBOR decoding in decoding steps
+complete elements incrementally and report their half-open encoded-byte
+ranges. Monadic CBOR decoding in decoding steps
 already supports this; wrapping an unchanged whole-vector decoder cannot
 manufacture element progress.
 
-The codec is an ordinary `Codec`, built once with the emitter, and serves both
-directions. Its encoder ignores the emitter: the driver writes the encoded
-message, observes its completion and traces it as `driverWithLimits` does.
-`driverWithLimitsAndObservations` builds the codec with a callback which
+The codec is an ordinary `Codec`, built once with the reporter, and serves
+both directions. Its encoder ignores the reporter: the driver writes the
+encoded message, observes its completion and traces it as `driverWithLimits`
+does. `driverWithLimitsAndObservations` builds the codec with a callback which
 reports each event as a `RecvCodecEvent` observation, masked, and the adapter
-publishes an element to the scope of the receive in progress. The emitter
-serves every receive, so a decoder must call it only while it decodes its
-message: an emitter called between receives fails with `ProgressScopeClosed`,
-but one called during a later receive would report to that receive.
+publishes an element to the scope of the receive in progress. The reporter
+serves every receive, so a decoder must report only while it decodes its
+message: a report between receives fails with `ProgressScopeClosed`, but one
+during a later receive would go to that receive.
+
+`progressDriverWithLimits` makes the reporter, so a progress codec reports to
+the driver and nothing else. Its constructor, `UnsafeElementReporter`, is
+exported only for tests. To run a progress codec elsewhere, such as with an
+ordinary driver, apply it to `noElementReporter`, which drops every element.
 
 The codec still returns the ordinary final typed message. That
 message retains its normal invariants, including any final element vector;

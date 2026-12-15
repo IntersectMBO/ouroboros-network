@@ -21,7 +21,9 @@ module Ouroboros.Network.Driver.Progress
   , ProgressEvent (..)
   , MessageReceipt (..)
   , ReceiveScope (..)
-  , ProgressEmitter
+  , ElementReporter (UnsafeElementReporter)
+  , reportElement
+  , noElementReporter
   , ProgressFailure (..)
   , progressDriverWithLimits
   , maxChunkBound
@@ -119,12 +121,28 @@ data ReceiveScope m = ReceiveScope
     -- elements.
   }
 
--- | Codec-supplied complete-element event. Offsets must reflect actual
+-- | Where a codec's decoder reports each complete element, as the 'ByteSpan'
+-- of its encoding, as soon as it is parsed. Offsets must reflect actual
 -- parsing, increase monotonically and refer only to already supplied input.
--- A decoder reports each complete element to it as soon as it is parsed; the
--- encoder never reports progress.
+-- The encoder never reports.
+--
+-- 'progressDriverWithLimits' makes the reporter for its codec. Run a progress
+-- codec elsewhere with 'noElementReporter'.
 -- Rationale: @docs/progress-driver.md#adapter-and-codec@.
-type ProgressEmitter m = ByteSpan -> m ()
+newtype ElementReporter m =
+    -- | Only for tests, which drive a decoder directly or tamper with the
+    -- spans it reports. A codec must report to the reporter it is given, not
+    -- build its own.
+    UnsafeElementReporter (ByteSpan -> m ())
+
+-- | Report a complete element.
+reportElement :: ElementReporter m -> ByteSpan -> m ()
+reportElement (UnsafeElementReporter report) = report
+
+-- | A reporter which drops every element: it runs a progress codec outside
+-- 'progressDriverWithLimits'.
+noElementReporter :: Applicative m => ElementReporter m
+noElementReporter = UnsafeElementReporter (const (pure ()))
 
 data ByteSpan = ByteSpan {
     spanStart :: {-# UNPACK #-} !Word,
@@ -218,9 +236,9 @@ data InputPhase = Receiving | Closed
 -- returns, the scope provider must undo any partial acquisition on failure.
 -- Once it returns, the driver owns abort cleanup. A provider that only reads
 -- an existing scope has no additional partial acquisition to undo.
--- The codec is built once, with an emitter which reports to the scope of the
--- reply in progress. Its decoder must call the emitter only while it decodes
--- its message, and must actually decode elements incrementally.
+-- The codec is built once, with an element reporter which reports to the
+-- scope of the reply in progress. Its decoder must report only while it
+-- decodes its message, and must actually decode elements incrementally.
 -- Rationale: @docs/progress-driver.md#adapter-and-codec@ and
 -- @docs/progress-driver.md#receive-lifetime@.
 progressDriverWithLimits
@@ -237,9 +255,9 @@ progressDriverWithLimits
      )
   => Tracer m (TraceSendRecv ps)
   -> TimeoutFn m
-  -> (ProgressEmitter m -> Codec ps failure m bytes)
-  -- ^ The codec, given the emitter its decoder reports each complete element
-  -- to.
+  -> (ElementReporter m -> Codec ps failure m bytes)
+  -- ^ The codec, given the reporter its decoder reports each complete
+  -- element to.
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
   -- retained input. It must be additive under concatenation. A message is
@@ -270,7 +288,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                tracer
                (observer observerVar)
                timeoutFn
-               codec
+               (codec . UnsafeElementReporter)
                cappedSizes
                times
                channel
