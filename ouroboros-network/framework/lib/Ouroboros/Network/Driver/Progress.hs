@@ -60,22 +60,27 @@ data MessageReceipt = MessageReceipt
     -- ^ Read observation of the final consumed byte.
   } deriving (Eq, Show)
 
--- | Immutable callbacks captured before decoding one response. Callbacks run
--- synchronously under masking, must be bounded, and must not wait for
--- storage.
+-- | Immutable callbacks captured before decoding one response. Each runs at
+-- one of the driver's observations of the receive, after 'RecvStarting', which
+-- acquires the scope: see 'DriverObservation'. Callbacks run synchronously
+-- under masking, must be bounded, and must not wait for storage.
 -- Rationale: @docs/progress-driver.md#receive-lifetime@.
 data ReceiveScope m = ReceiveScope
-  { receiveInputStarting :: m ()
-    -- ^ Protect publication after nonempty input is available, before taking
-    -- its timestamp. Never invoked while the channel read is blocked.
-  , receiveAwaitInput    :: m ()
-    -- ^ Decoding exhausted available input. Settle local validation gates
-    -- before waiting.
-  , receiveComplete      :: MessageReceipt -> Bool -> m ()
+  { receiveAwaiting :: m ()
+    -- ^ Waiting for data from the network: the decoder used up its input, and
+    -- the driver is about to read the channel, which may block. Drop any
+    -- protection of local decoding, and settle local validation gates, here.
+  , receivedChunk   :: m ()
+    -- ^ Received a nonempty chunk from the network, which fits the
+    -- input-chunk bound. Runs before the driver takes the chunk's read time
+    -- and before the decoder sees it, so protection taken here is in place by
+    -- the read time a receipt reports. Never invoked for an empty chunk, nor
+    -- while the channel read is blocked.
+  , receiveComplete :: MessageReceipt -> Bool -> m ()
     -- ^ Accept the terminal boundary and report nonempty retained input for
     -- the next reply before returning to typed settlement.
-  , receiveAbort         :: SomeException -> m ()
-    -- ^ Clean up once on unsuccessful receive.
+  , receiveFailed   :: SomeException -> m ()
+    -- ^ The receive failed, or was cancelled: clean up, once.
   }
 
 -- | Invalid decoder boundaries or an exceeded input-chunk bound.
@@ -135,8 +140,9 @@ data InputState = InputState
 -- protocol size limits must count encoded bytes. Scope acquisition runs
 -- masked, with the driver's failure handler already installed. Before it
 -- returns, the scope provider must undo any partial acquisition on failure.
--- Once it returns, the driver owns abort cleanup. A provider that only reads
--- an existing scope has no additional partial acquisition to undo.
+-- Once it returns, the driver owns the cleanup, through 'receiveFailed'. A
+-- provider that only reads an existing scope has no additional partial
+-- acquisition to undo.
 -- Rationale: @docs/progress-driver.md#receive-lifetime@.
 progressDriverWithLimits
   :: forall ps (pr :: PeerRole) failure bytes m.
@@ -163,6 +169,10 @@ progressDriverWithLimits
   -- It must be positive and less than 'maxChunkBound'.
   -> (forall (st :: ps). StateToken st -> m (ReceiveScope m))
   -- ^ Acquire the scope for the message this receiver is about to decode.
+  -- It runs at the start of each receive, before the decoder gets any input,
+  -- including the input the previous reply left over, so a consumer which
+  -- protects local decoding takes that protection here: the scope has no
+  -- start callback.
   -- A pipelined client installs its next FIFO request's scope before
   -- @ReceiverAwait@. Capture it once: callbacks must retain that request's
   -- original identity/descriptors while updating shared acquisition state.
@@ -215,21 +225,21 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
       RecvStarting tok ->
         recvStarting observerVar tok
       RecvAwaiting ->
-        withReceive observerVar receiveAwaitInput
+        withReceive observerVar receiveAwaiting
       RecvChunk chunk ->
         withReceive observerVar (recvChunk observerVar chunk)
-      RecvDecoded trailing ->
-        withReceive observerVar (recvDecoded observerVar trailing)
+      RecvComplete trailing ->
+        withReceive observerVar (recvComplete observerVar trailing)
       RecvFailed err ->
         recvFailed observerVar err
       SendReturned msg ->
         getMonotonicTime >>= sendReturned msg
 
-    -- Acquire and register the scope of the receive that starts, then report
-    -- the retained input with its original read observations. The ledger
-    -- already holds that input. The transaction which registers the scope
-    -- neither blocks nor throws, so an acquired scope is always registered and
-    -- 'recvFailed' can abort it.
+    -- Acquire and register the scope of the receive that starts. The ledger
+    -- already holds the input the previous reply left over, with its original
+    -- read observations. The transaction which registers the scope neither
+    -- blocks nor throws, so an acquired scope is always registered and
+    -- 'recvFailed' can report a failure to it.
     recvStarting :: forall (st :: ps).
                     StrictTVar m (ObserverState m)
                  -> StateToken st
@@ -239,13 +249,13 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
         atomically $
           modifyTVar observerVar $ \state ->
             state { currentReceive = Just scope }
-        receiveInputStarting scope
 
     -- A chunk the channel returned: unless it is empty, check that it fits
-    -- one physical read, protect its publication, take its time and publish
-    -- it, all before the decoder sees it. An empty chunk carries no input, so
-    -- nothing is published. The driver stops a reply that outgrows its size
-    -- limit before it reads again, so a read adds to at most that limit.
+    -- one physical read, report it to the scope, then take its time and add
+    -- it to the ledger, all before the decoder sees it. An empty chunk carries
+    -- no input, so nothing is reported. The driver stops a reply that outgrows
+    -- its size limit before it reads again, so a read adds to at most that
+    -- limit.
     recvChunk :: StrictTVar m (ObserverState m)
               -> bytes
               -> ReceiveScope m
@@ -255,7 +265,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
       | otherwise = do
         unless (len <= fromSizeInBytes chunkLimit) $
           throwIO (ProgressInputLimit (toSizeInBytes len) chunkLimit)
-        receiveInputStarting scope
+        receivedChunk scope
         observedAt <- getMonotonicTime
         let observation = InputObservation (fromIntegral len) observedAt
         atomically $ modifyTVar observerVar $ \state ->
@@ -273,12 +283,12 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
     -- over: report its receipt, at the reply's end, then end its receive and
     -- keep the ledger of the trailing input for the next one. The receive
     -- stays registered until its completion callback returns, so that
-    -- 'recvFailed' aborts it if the callback throws.
-    recvDecoded :: StrictTVar m (ObserverState m)
-                -> Maybe bytes
-                -> ReceiveScope m
-                -> m ()
-    recvDecoded observerVar trailing scope = do
+    -- 'recvFailed' reports the failure to it if the callback throws.
+    recvComplete :: StrictTVar m (ObserverState m)
+                 -> Maybe bytes
+                 -> ReceiveScope m
+                 -> m ()
+    recvComplete observerVar trailing scope = do
       input <- observerInput <$> readTVarIO observerVar
       unless (retainedBytes <= suppliedBytes input) $
         throwIO InvalidProgressTrailing
@@ -287,7 +297,10 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
       -- Exact: the driver failed a reply longer than its capped size limit,
       -- which fits 'SizeInBytes'.
       receiveComplete scope
-                      (MessageReceipt (toSizeInBytes consumed) at)
+                      MessageReceipt {
+                        receiptBytes       = toSizeInBytes consumed,
+                        receiptObservedAt = at
+                      }
                       (retainedBytes > 0)
       atomically $ writeTVar observerVar
         ObserverState {
@@ -298,7 +311,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
         retainedBytes :: Word
         retainedBytes = maybe 0 byteLength trailing
 
-    -- End the receive in progress, drop the input it left, and run its abort
+    -- End the receive in progress, drop the input it left, and run its failure
     -- callback, once. Without a receive in progress, the scope's acquisition
     -- failed: its provider undid it, and its failure surfaces unchanged.
     recvFailed :: StrictTVar m (ObserverState m) -> SomeException -> m ()
@@ -309,7 +322,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
           (ObserverState (InputState 0 Seq.empty) Nothing)
         return (currentReceive state)
       forM_ receive $ \scope ->
-        receiveAbort scope err
+        receiveFailed scope err
 
 -- | Run an observation's part in the receive in progress. The driver
 -- reports these only between 'RecvStarting' and the end of the receive,

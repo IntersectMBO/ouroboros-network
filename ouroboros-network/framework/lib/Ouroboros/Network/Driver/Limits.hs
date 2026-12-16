@@ -186,8 +186,8 @@ annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runA
 -- | What 'driverWithLimitsAndObservations' reports to its observation
 -- tracer, at fixed points of each receive and send.
 --
--- Each receive starts with 'RecvStarting' and ends with 'RecvDecoded' or
--- 'RecvFailed'; 'RecvFailed' also follows a 'RecvDecoded' whose observer
+-- Each receive starts with 'RecvStarting' and ends with 'RecvComplete' or
+-- 'RecvFailed'; 'RecvFailed' also follows a 'RecvComplete' whose observer
 -- throws.  In between, each wait for input is a 'RecvAwaiting', followed by
 -- a 'RecvChunk' for the chunk the channel returns.  A chunk can be empty.
 --
@@ -214,7 +214,7 @@ data DriverObservation ps bytes where
     -- | The message was decoded, passed the size limit and was traced.  The
     -- decoder left this input over, which the next receive's decoder gets
     -- first.
-    RecvDecoded  :: Maybe bytes -> DriverObservation ps bytes
+    RecvComplete :: Maybe bytes -> DriverObservation ps bytes
 
     -- | The receive failed with this exception, which the driver rethrows.
     RecvFailed   :: SomeException -> DriverObservation ps bytes
@@ -230,7 +230,7 @@ data DriverObservation ps bytes where
 -- with asynchronous exceptions masked.  Only the channel, the codec and the
 -- 'TraceSendRecv' tracer run unmasked.  The failure handler is in place
 -- before 'RecvStarting', and a chunk that was read is always observed.  So
--- each receive that starts ends in 'RecvDecoded' or 'RecvFailed', even when an
+-- each receive that starts ends in 'RecvComplete' or 'RecvFailed', even when an
 -- asynchronous exception interrupts it.  An observer that throws fails the
 -- receive or the send; if it throws on 'RecvFailed', its exception replaces
 -- the original one.  An observation tracer that defers or drops observations
@@ -304,7 +304,7 @@ driverWithLimitsAndObservations tracer observer timeoutFn
         mask $ \restore -> flip catch failed $ do
           traceWith observer (RecvStarting (stateToken @st))
           result@(_, trailing') <- restore (recvMessage driver proof trailing)
-          traceWith observer (RecvDecoded trailing')
+          traceWith observer (RecvComplete trailing')
           return result
       where
         failed :: SomeException -> m (SomeMessage st, Maybe bytes)

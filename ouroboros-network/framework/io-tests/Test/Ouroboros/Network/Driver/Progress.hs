@@ -70,7 +70,7 @@ tests = testGroup "Progress adapter"
         prop_lookaheadTrailing
     , testProperty "blocked sends are timestamped only after send returns"
         prop_blockedSend
-    , testProperty "a malformed tail aborts the original scope"
+    , testProperty "a malformed tail is reported to the original scope"
         prop_malformedTail
     , testProperty "generated fragmentation and empty chunks preserve messages and receipts"
         prop_fragmentation
@@ -80,7 +80,7 @@ tests = testGroup "Progress adapter"
         prop_oversizedSplits
     , testProperty "a reply that outgrows its size limit fails before the next read"
         prop_outgrownReply
-    , testProperty "a failed scope acquisition surfaces unchanged and aborts nothing"
+    , testProperty "a failed scope acquisition surfaces unchanged and reaches no scope"
         prop_scopeFailure
     , testProperty "callback exceptions abort the receive once"
         prop_callbackFailures
@@ -90,10 +90,10 @@ tests = testGroup "Progress adapter"
         prop_fatalTimeout
     , testProperty "cancelling a blocked send produces no completion observation"
         prop_cancelledSend
-    , testProperty "input and await hooks bracket fragmented decoding"
+    , testProperty "chunk and await hooks bracket fragmented decoding"
         prop_inputBoundaries
-    , testProperty "empty reads and EOF never acquire input-publication protection"
-        prop_emptyPublication
+    , testProperty "empty reads and EOF report no chunk"
+        prop_emptyReads
     , testProperty "shared byte-span annotations slice the element and retain the full input origin"
         prop_byteSpanAnnotations
     , testProperty "the input-chunk bound is positive and below maxChunkBound"
@@ -204,7 +204,7 @@ prop_capturedScope = once $ within timeLimit $ ioProperty $ do
     installed <- newTVarIO quietScope
     let scope name = quietScope
           { -- Install another scope whenever this receive waits for input.
-            receiveAwaitInput = atomically $ writeTVar installed (scope "replacement")
+            receiveAwaiting = atomically $ writeTVar installed (scope "replacement")
           , receiveComplete = \_ _buffered ->
               atomically $ modifyTVar completions (++ [name])
           }
@@ -304,10 +304,10 @@ prop_strictByteInput = once $ within timeLimit $ ioProperty $ withTimeoutSerial 
 
 quietScope :: ReceiveScope IO
 quietScope = ReceiveScope
-    { receiveInputStarting = pure ()
-    , receiveAwaitInput = pure ()
+    { receiveAwaiting = pure ()
+    , receivedChunk = pure ()
     , receiveComplete = \_ _ -> pure ()
-    , receiveAbort = const $ pure ()
+    , receiveFailed = const $ pure ()
     }
 
 fixtureDriver :: TimeoutFn IO -> IO (ReceiveScope IO)
@@ -363,25 +363,33 @@ receiveBytes n channel
 
 prop_trailingReadTimes :: Property
 prop_trailingReadTimes = once $ within timeLimit $ ioProperty $ do
-    installed <- newTVarIO quietScope
+    installed <- newTVarIO ("", quietScope)
     terminals <- newTVarIO []
     readCount <- newTVarIO (0 :: Int)
     buffered <- newTVarIO []
     hooks <- newTVarIO []
     let first = BL.pack [0x82, 0x01, 0x81, 0x18, 0x01]
         second = encodeReply [7, 8]
+        note name hook = modifyTVar hooks (++ [(name, hook)])
         install name = do
           when (name == "B") $ threadDelay 0.02
-          atomically $ writeTVar installed quietScope
-            { receiveInputStarting = atomically $ modifyTVar hooks (++ [(name, "input-starting")])
-            , receiveAwaitInput = atomically $ modifyTVar hooks (++ [(name, "await")])
-            , receiveComplete = \receipt remaining -> do
-                decodedAt <- getMonotonicTime
-                atomically $ do
-                  modifyTVar terminals (++ [(name, receiptObservedAt receipt, decodedAt)])
-                  modifyTVar buffered (++ [(name, remaining)])
-            , receiveAbort = const $ fail "valid mux fixture unexpectedly aborted"
-            }
+          atomically $ writeTVar installed (name, scope name)
+        scope name = quietScope
+          { receiveAwaiting = atomically $ note name "await"
+          , receivedChunk = atomically $ note name "chunk"
+          , receiveComplete = \receipt remaining -> do
+              decodedAt <- getMonotonicTime
+              atomically $ do
+                note name "complete"
+                modifyTVar terminals (++ [(name, receiptObservedAt receipt, decodedAt)])
+                modifyTVar buffered (++ [(name, remaining)])
+          , receiveFailed = const $ fail "valid mux fixture unexpectedly failed"
+          }
+        -- Each receive starts by acquiring the scope installed for it.
+        acquire = atomically $ do
+          (name, current) <- readTVar installed
+          note name "acquired"
+          pure current
         tracer = mkTracer $ \case
           TraceRecvMsg _ -> threadDelay 0.01
           _ -> pure ()
@@ -389,8 +397,7 @@ prop_trailingReadTimes = once $ within timeLimit $ ioProperty $ do
           let counted = channel {recv = do
                 atomically $ modifyTVar readCount (+ 1)
                 recv channel}
-          driver <- fixtureDriver timeoutFn (atomically $ readTVar installed) tracer
-            (const $ pure ()) counted
+          driver <- fixtureDriver timeoutFn acquire tracer (const $ pure ()) counted
           runPipelinedPeerWithDriver driver $ PeerPipelined $ twoRequests install
     replies <- withMuxPair nullTracer id $ \client server -> do
       sr <- Mux.runMiniProtocol
@@ -422,11 +429,12 @@ prop_trailingReadTimes = once $ within timeLimit $ ioProperty $ do
           , remaining === [("A", True), ("B", False)]
           , property (ta <= da && da < db)
           , replies === [Batch [1], Batch [7, 8]]
-            -- A protects its start and its read. B starts from the five bytes
-            -- A left over, observed by A's read: it protects its start and
-            -- decodes them without waiting for input.
-          , called === [ ("A", "input-starting"), ("A", "await"), ("A", "input-starting")
-                       , ("B", "input-starting") ]
+            -- A waits for and reads the input of both replies. B starts once A
+            -- is complete, on the five bytes A left over, observed by A's
+            -- read: it decodes them without waiting or reading.
+          , called === [ ("A", "acquired"), ("A", "await"), ("A", "chunk")
+                       , ("A", "complete")
+                       , ("B", "acquired"), ("B", "complete") ]
           ]
         _ -> property False
 
@@ -451,7 +459,7 @@ prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSeria
           when (n == 1) $ threadDelay 0.001
           recv raw }
         install name = atomically $ writeTVar installed quietScope
-          { receiveAwaitInput = do
+          { receiveAwaiting = do
               now <- getMonotonicTime
               atomically $ modifyTVar awaits (++ [(name, now)])
           , receiveComplete = \receipt _buffered ->
@@ -546,14 +554,14 @@ prop_blockedSend = once $ within timeLimit $ ioProperty $ do
 prop_malformedTail :: Property
 prop_malformedTail = once $ within timeLimit $ ioProperty $ do
     terminals <- newTVarIO []
-    aborted <- newTVarIO []
+    failed <- newTVarIO []
     installed <- newTVarIO quietScope
     input <- newTVarIO $ Just $ BL.pack [0x82, 0x01, 0x82, 0x01, 0xff]
     let scope name = quietScope
           { -- Install another scope once the reply's input arrives.
-            receiveInputStarting = atomically $ writeTVar installed (scope "replacement")
+            receivedChunk = atomically $ writeTVar installed (scope "replacement")
           , receiveComplete = \_ _buffered -> atomically $ modifyTVar terminals (++ [name])
-          , receiveAbort = \_ -> atomically $ modifyTVar aborted (++ [name])
+          , receiveFailed = \_ -> atomically $ modifyTVar failed (++ [name])
           }
         channel = Channel
           { send = const $ pure ()
@@ -568,10 +576,10 @@ prop_malformedTail = once $ within timeLimit $ ioProperty $ do
       void $ runPipelinedPeerWithDriver driver $ PeerPipelined $
         twoRequests $ \name -> atomically $ writeTVar installed (scope name)
     t <- atomically $ readTVar terminals
-    a <- atomically $ readTVar aborted
-    pure $ counterexample (show (result :: Either DecoderFailure (), t, a)) $ conjoin
+    f <- atomically $ readTVar failed
+    pure $ counterexample (show (result :: Either DecoderFailure (), t, f)) $ conjoin
       [ t === []
-      , a === ["A"]
+      , f === ["A"]
       , property $ case result of Left _ -> True; Right _ -> False
       ]
 
@@ -644,28 +652,29 @@ prop_fragmentation = property $ \(Cuts cuts) -> within timeLimit $ ioProperty $ 
 -- ran.
 data Outcome = Outcome
   { outcomeResult    :: Either SomeException Batch
-  , outcomeStarts    :: Int -- ^ 'receiveInputStarting'
-  , outcomeAborts    :: Int
-  , outcomeTerminals :: Int
+  , outcomeChunks    :: Int -- ^ 'receivedChunk'
+  , outcomeFailures  :: Int -- ^ 'receiveFailed'
+  , outcomeTerminals :: Int -- ^ 'receiveComplete'
   } deriving Show
 
 receiveOutcome :: Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO Outcome
 receiveOutcome protocolLimit inputLimit fatal channel = do
-    starts <- newTVarIO (0 :: Int)
-    aborted <- newTVarIO (0 :: Int)
+    chunks <- newTVarIO (0 :: Int)
+    failed <- newTVarIO (0 :: Int)
     completed <- newTVarIO (0 :: Int)
     let scope = quietScope
-          { receiveInputStarting = atomically $ modifyTVar starts (+ 1)
-          , receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1)
+          { receivedChunk = atomically $ modifyTVar chunks (+ 1)
+          , receiveFailed = \_ -> atomically $ modifyTVar failed (+ 1)
           , receiveComplete = \_ _buffered -> atomically $ modifyTVar completed (+ 1) }
     result <- try $ receiveOne scope protocolLimit inputLimit fatal channel
-    Outcome result <$> readTVarIO starts <*> readTVarIO aborted <*> readTVarIO completed
+    Outcome result <$> readTVarIO chunks <*> readTVarIO failed <*> readTVarIO completed
 
--- The receive failed as expected, aborted once and never completed.
+-- The receive failed as expected, reported its failure to its scope once, and
+-- never completed.
 failedReceive :: (SomeException -> Property) -> Outcome -> Property
 failedReceive expected outcome = counterexample (show outcome) $ conjoin
     [ either expected (const $ property False) (outcomeResult outcome)
-    , outcomeAborts outcome === 1
+    , outcomeFailures outcome === 1
     , outcomeTerminals outcome === 0 ]
 
 failsWith :: ProgressFailure -> SomeException -> Property
@@ -678,15 +687,14 @@ exceedsSizeLimit err = counterexample (show err) $ case fromException err of
 
 -- One physical read also contains the following reply. Limits must apply to
 -- this message's consumption rather than indiscriminately charging that tail.
--- The receive's start takes publication protection, and so does the read
--- unless it fails the chunk bound.
+-- The read is reported to the scope unless it fails the chunk bound.
 checkReceiveFailure :: Word -> Int -> (SomeException -> Property) -> IO Property
 checkReceiveFailure protocolLimit inputLimit expected = do
     channel <- fixedInputChannel [wire]
     outcome <- receiveOutcome protocolLimit inputLimit (Just 1) channel
     pure $ conjoin
       [ failedReceive expected outcome
-      , outcomeStarts outcome === if BL.length wire > fromIntegral inputLimit then 1 else 2 ]
+      , outcomeChunks outcome === if BL.length wire > fromIntegral inputLimit then 0 else 1 ]
   where
     wire = encodeReply [24, 25] <> encodeReply [3]
 
@@ -725,18 +733,17 @@ prop_outgrownReply = once $ within timeLimit $ ioProperty $ do
     waiting <- receiveOutcome 2 4096 Nothing stalled
     reads' <- readTVarIO readCount
     -- One-byte reads within a one-byte chunk bound: the second read
-    -- outgrows the limit before a third could start publication.
+    -- outgrows the limit, so no third read starts.
     oneByte <- fixedInputChannel $ map BL.singleton $ BL.unpack $ encodeReply [24, 25]
     fragmented' <- receiveOutcome 1 1 (Just 1) oneByte
     pure $ conjoin
       [ failedReceive exceedsSizeLimit waiting
       , reads' === 1
       , failedReceive exceedsSizeLimit fragmented'
-        -- The receive's start and both reads.
-      , outcomeStarts fragmented' === 3 ]
+      , outcomeChunks fragmented' === 2 ]
 
 -- A failing scope provider has undone its own acquisition. Its exception
--- surfaces unchanged, before any read, and no scope is aborted.
+-- surfaces unchanged, before any read, and is reported to no scope.
 prop_scopeFailure :: Property
 prop_scopeFailure = once $ within timeLimit $ ioProperty $ do
     readCount <- newTVarIO (0 :: Int)
@@ -752,64 +759,55 @@ prop_scopeFailure = once $ within timeLimit $ ioProperty $ do
     pure $ conjoin [ fmap (const ()) result === Left failure, reads' === 0 ]
 
 prop_callbackFailures :: Property
-prop_callbackFailures = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["start", "input-start", "terminal"] (\phase -> do
-    aborted <- newTVarIO (0 :: Int)
-    starts <- newTVarIO (0 :: Int)
+prop_callbackFailures = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["await", "chunk", "terminal"] (\phase -> do
+    failed <- newTVarIO (0 :: Int)
     let reject at = when (phase == at) (throwIO $ userError "consumer rejected input")
-        -- The first input start is the receive's, the second the read's.
-        startPhase = do
-          n <- atomically $ stateTVar starts (\c -> (c, c + 1))
-          pure $ if n == 0 then "start" else "input-start"
         scope = quietScope
-          { receiveInputStarting = startPhase >>= reject
+          { receiveAwaiting = reject "await"
+          , receivedChunk = reject "chunk"
           , receiveComplete = \_ _ -> reject "terminal"
-          , receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1) }
+          , receiveFailed = \_ -> atomically $ modifyTVar failed (+ 1) }
     channel <- fixedInputChannel [encodeReply [1, 2]]
     result <- try $ receiveOne scope 1024 4096 (Just 1) channel
-    aborts <- atomically $ readTVar aborted
-    pure $ counterexample (show (phase, result :: Either SomeException Batch, aborts)) $ conjoin
-      [ aborts === 1
+    failures <- atomically $ readTVar failed
+    pure $ counterexample (show (phase, result :: Either SomeException Batch, failures)) $ conjoin
+      [ failures === 1
       , property $ case result of Left _ -> True; Right _ -> False ])
 
 prop_asyncBoundaries :: Property
-prop_asyncBoundaries = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["start", "input-start", "await", "terminal"] (\phase -> do
+prop_asyncBoundaries = once $ within timeLimit $ ioProperty $ conjoin <$> forM ["await", "chunk", "terminal"] (\phase -> do
     entered <- newEmptyTMVarIO
     blocked <- newEmptyTMVarIO
-    aborted <- newTVarIO (0 :: Int)
+    failed <- newTVarIO (0 :: Int)
     completed <- newTVarIO (0 :: Int)
-    starts <- newTVarIO (0 :: Int)
     let pause at = when (phase == at) $ do
           atomically $ putTMVar entered ()
           atomically $ readTMVar blocked
-        -- The first input start is the receive's, the second the read's.
-        startPhase = do
-          n <- atomically $ stateTVar starts (\c -> (c, c + 1))
-          pure $ if n == 0 then "start" else "input-start"
         scope = quietScope
-          { receiveInputStarting = startPhase >>= pause
-          , receiveAwaitInput = pause "await"
+          { receiveAwaiting = pause "await"
+          , receivedChunk = pause "chunk"
           , receiveComplete = \_ _buffered -> pause "terminal" >> atomically (modifyTVar completed (+ 1))
-          , receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1) }
+          , receiveFailed = \_ -> atomically $ modifyTVar failed (+ 1) }
     channel <- fixedInputChannel [encodeReply [1, 2]]
     withAsync (receiveOne scope 1024 4096 (Just 1) channel) $ \receiver -> do
       atomically $ readTMVar entered
       cancel receiver
-    aborts <- atomically $ readTVar aborted
+    failures <- atomically $ readTVar failed
     terminals <- atomically $ readTVar completed
-    pure $ counterexample (show (phase, aborts, terminals)) $ conjoin
-      [ aborts === 1, terminals === 0 ])
+    pure $ counterexample (show (phase, failures, terminals)) $ conjoin
+      [ failures === 1, terminals === 0 ])
 
 prop_fatalTimeout :: Property
 prop_fatalTimeout = once $ within timeLimit $ ioProperty $ do
-    aborted <- newTVarIO (0 :: Int)
+    failed <- newTVarIO (0 :: Int)
     blocked <- newEmptyTMVarIO
-    let scope = quietScope { receiveAbort = \_ -> atomically $ modifyTVar aborted (+ 1) }
+    let scope = quietScope { receiveFailed = \_ -> atomically $ modifyTVar failed (+ 1) }
         channel = Channel { send = const $ pure ()
                           , recv = atomically $ readTMVar blocked }
     result <- try $ receiveOne scope 1024 4096 (Just 0.02) channel
-    aborts <- atomically $ readTVar aborted
-    pure $ counterexample (show (result :: Either SomeException Batch, aborts)) $ conjoin
-      [ aborts === 1, property $ case result of
+    failures <- atomically $ readTVar failed
+    pure $ counterexample (show (result :: Either SomeException Batch, failures)) $ conjoin
+      [ failures === 1, property $ case result of
           Left err -> case fromException err of Just ExceededTimeLimit{} -> True; _ -> False
           Right _ -> False ]
 
@@ -834,17 +832,23 @@ prop_inputBoundaries :: Property
 prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
     events <- newTVarIO []
     terminalTimes <- newTVarIO []
-    startTimes <- newTVarIO []
+    chunkTimes <- newTVarIO []
     protected <- newTVarIO False
     let note event = atomically $ modifyTVar events (++ [event])
+        -- A consumer protects local decoding from the scope's acquisition: the
+        -- decoder may start on input the previous reply left over.
+        acquire = do
+          note "acquire"
+          atomically $ writeTVar protected True
+          pure scope
         scope = quietScope
-          { receiveAwaitInput = note "await" >> atomically (writeTVar protected False)
-          , receiveInputStarting = do
-              note "publish"
+          { receiveAwaiting = note "await" >> atomically (writeTVar protected False)
+          , receivedChunk = do
+              note "chunk"
               now <- getMonotonicTime
-              atomically $ writeTVar protected True >> modifyTVar startTimes (++ [now])
+              atomically $ writeTVar protected True >> modifyTVar chunkTimes (++ [now])
           , receiveComplete = \receipt _buffered -> do
-              -- Decoding runs under the protection its input start took.
+              -- Decoding runs under the protection its chunk took.
               active <- atomically $ readTVar protected
               unless active $ fail "completion had no publication protection"
               note "done"
@@ -857,37 +861,36 @@ prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
           active <- atomically $ readTVar protected
           when active (fail "blocking read retained publication protection")
           recv raw }
-    _ <- receiveOne scope 1024 4096 (Just 1) channel
+    _ <- receiveWith acquire 1024 4096 (Just 1) channel
     observed <- atomically $ readTVar events
     terminals <- atomically $ readTVar terminalTimes
-    starts <- atomically $ readTVar startTimes
-    -- The receive's start takes protection too. Each empty read publishes
-    -- nothing and is followed by another await.
-    pure $ counterexample (show (observed, terminals, starts)) $ conjoin
-      [ observed === [ "publish", "await", "await", "publish"
-                     , "await", "await", "publish", "done" ]
+    chunks <- atomically $ readTVar chunkTimes
+    -- Each empty read reports no chunk and is followed by another await.
+    pure $ counterexample (show (observed, terminals, chunks)) $ conjoin
+      [ observed === [ "acquire", "await", "await", "chunk"
+                     , "await", "await", "chunk", "done" ]
         -- The last read takes protection before its timestamp, which is the
         -- reply's receipt.
-      , property $ case (starts, terminals) of
-          ([_, _, lastRead], [(receipt, completedAt)]) ->
+      , property $ case (chunks, terminals) of
+          ([_, lastRead], [(receipt, completedAt)]) ->
             lastRead <= receipt && receipt <= completedAt
           _ -> False ]
 
-prop_emptyPublication :: Property
-prop_emptyPublication = once $ within timeLimit $ ioProperty $ do
+prop_emptyReads :: Property
+prop_emptyReads = once $ within timeLimit $ ioProperty $ do
     hooks <- newTVarIO []
     let note hook = atomically $ modifyTVar hooks (++ [hook])
         scope = quietScope
-          { receiveInputStarting = note "input-starting"
-          , receiveAwaitInput = note "await"
-          , receiveAbort = \_ -> note "abort" }
+          { receiveAwaiting = note "await"
+          , receivedChunk = note "chunk"
+          , receiveFailed = \_ -> note "failed" }
     channel <- fixedInputChannel [BL.empty, BL.empty]
     result <- try $ receiveOne scope 1024 4096 (Just 1) channel
     called <- atomically $ readTVar hooks
-    -- Only the receive's start takes protection. An await precedes each read,
-    -- the two empty ones and the EOF, which fails the receive.
+    -- No read is reported as a chunk. An await precedes each read, the two
+    -- empty ones and the EOF, which fails the receive.
     pure $ counterexample (show (result :: Either SomeException Batch, called)) $ conjoin
-      [ called === ["input-starting", "await", "await", "await", "abort"]
+      [ called === ["await", "await", "await", "failed"]
       , property $ case result of Left _ -> True; Right _ -> False ]
 
 prop_byteSpanAnnotations :: Property
