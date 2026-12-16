@@ -41,9 +41,9 @@ import Ouroboros.Network.Driver.Limits
 import Ouroboros.Network.SizeInBytes (SizeInBytes (..))
 import Ouroboros.Network.Util.ShowProxy
 
--- | An input span supplied to this response, including retained trailing
--- input. Its time is observed after the original channel read, before local
--- processing.
+-- | An input span supplied to this response, including the previous reply's
+-- trailing input. Its time is observed after the original channel read,
+-- before local processing.
 data InputObservation = InputObservation
   { inputBytes      :: !SizeInBytes
     -- ^ Nonzero number of bytes in this span.
@@ -77,7 +77,7 @@ data ReceiveScope m = ReceiveScope
     -- the read time a receipt reports. Never invoked for an empty chunk, nor
     -- while the channel read is blocked.
   , receiveComplete :: MessageReceipt -> Bool -> m ()
-    -- ^ Accept the terminal boundary and report nonempty retained input for
+    -- ^ Accept the terminal boundary and report nonempty trailing input for
     -- the next reply before returning to typed settlement.
   , receiveFailed   :: SomeException -> m ()
     -- ^ The receive failed, or was cancelled: clean up, once.
@@ -117,11 +117,11 @@ data ObserverState m = ObserverState
 -- | The input supplied to a decoder, with the read observations of its bytes.
 data InputState = InputState
   { suppliedBytes :: !Word
-    -- ^ Total bytes supplied to this decoder: the input retained from the
-    -- previous reply, then each read. A read starts only while this is at
-    -- most the receive's size limit, which the driver caps at 'maxBound' less
-    -- the chunk bound, so it stays at most the larger of the retained input
-    -- and that limit plus one chunk, and cannot overflow 'Word'. The retained
+    -- ^ Total bytes supplied to this decoder: the previous reply's trailing
+    -- input, then each read. A read starts only while this is at most the
+    -- receive's size limit, which the driver caps at 'maxBound' less the
+    -- chunk bound, so it stays at most the larger of the trailing input and
+    -- that limit plus one chunk, and cannot overflow 'Word'. The trailing
     -- input obeys the same bound for the previous reply.
   , inputSpans    :: !(Seq InputObservation)
     -- ^ Observations of those bytes, in order.
@@ -160,7 +160,7 @@ progressDriverWithLimits
   -> Codec ps failure m bytes
   -> ProtocolSizeLimits ps bytes
   -- ^ Size limits whose 'dataSize' counts encoded bytes, including in
-  -- retained input. It must be additive under concatenation. A message is
+  -- trailing input. It must be additive under concatenation. A message is
   -- also limited to 'maxBound' of 'SizeInBytes', and on a 32-bit platform to
   -- 'maxBound' less the input-chunk bound, over 3 GiB.
   -> ProtocolTimeLimits ps
@@ -290,26 +290,28 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                  -> m ()
     recvComplete observerVar trailing scope = do
       input <- observerInput <$> readTVarIO observerVar
-      unless (retainedBytes <= suppliedBytes input) $
+      -- we count all received bytes in suppliedBytes, including the
+      -- trailingBytes.
+      unless (trailingBytes <= suppliedBytes input) $
         throwIO InvalidProgressTrailing
-      let consumed = suppliedBytes input - retainedBytes
-      (at, retainedSpans) <- either throwIO return (consumeInput consumed input)
+      let consumed = suppliedBytes input - trailingBytes
+      (at, trailingSpans) <- either throwIO return (consumeInput consumed input)
       -- Exact: the driver failed a reply longer than its capped size limit,
       -- which fits 'SizeInBytes'.
       receiveComplete scope
                       MessageReceipt {
-                        receiptBytes       = toSizeInBytes consumed,
+                        receiptBytes      = toSizeInBytes consumed,
                         receiptObservedAt = at
                       }
-                      (retainedBytes > 0)
+                      (trailingBytes > 0)
       atomically $ writeTVar observerVar
         ObserverState {
-          observerInput  = InputState retainedBytes retainedSpans,
+          observerInput  = InputState trailingBytes trailingSpans,
           currentReceive = Nothing
         }
       where
-        retainedBytes :: Word
-        retainedBytes = maybe 0 byteLength trailing
+        trailingBytes :: Word
+        trailingBytes = maybe 0 byteLength trailing
 
     -- End the receive in progress, drop the input it left, and run its failure
     -- callback, once. Without a receive in progress, the scope's acquisition
