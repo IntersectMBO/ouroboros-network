@@ -188,8 +188,9 @@ annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runA
 --
 -- Each receive starts with 'RecvStarting' and ends with 'RecvComplete' or
 -- 'RecvFailed'; 'RecvFailed' also follows a 'RecvComplete' whose observer
--- throws.  In between, each wait for input is a 'RecvAwaiting', followed by
--- a 'RecvChunk' for the chunk the channel returns.  A chunk can be empty.
+-- throws or is interrupted.  In between, each wait for input is a
+-- 'RecvAwaiting', followed by a 'RecvChunk' for the chunk the channel
+-- returns.  A chunk can be empty.
 --
 -- 'SendReturned' is observed in the sending thread.  In a pipelined peer it
 -- is not ordered with the receive observations, not even with those of the
@@ -227,14 +228,16 @@ data DriverObservation ps bytes where
 -- observation tracer: see 'DriverObservation'.
 --
 -- The driver runs the observation tracer synchronously, in its own thread,
--- with asynchronous exceptions masked.  Only the channel, the codec and the
--- 'TraceSendRecv' tracer run unmasked.  The failure handler is in place
--- before 'RecvStarting', and a chunk that was read is always observed.  So
--- each receive that starts ends in 'RecvComplete' or 'RecvFailed', even when an
--- asynchronous exception interrupts it.  An observer that throws fails the
--- receive or the send; if it throws on 'RecvFailed', its exception replaces
--- the original one.  An observation tracer that defers or drops observations
--- loses these guarantees.
+-- without masking asynchronous exceptions.  The failure handler is in place
+-- before 'RecvStarting', so each receive that starts ends in 'RecvComplete'
+-- or 'RecvFailed'.  An asynchronous exception can interrupt any observation,
+-- or come between a read or a send and its observation; a receive it
+-- interrupts ends in 'RecvFailed'.  In a node such an exception closes the
+-- whole connection: the mux stops when any of its mini-protocol threads
+-- fails.  An observer that throws fails the receive or the send; if it
+-- throws on 'RecvFailed', its exception replaces the original one.  An
+-- observation tracer that defers or drops observations loses these
+-- guarantees.
 --
 -- An empty chunk is observed, and decoded, like any other: the decoder asks
 -- for more input, and the driver waits again.
@@ -242,9 +245,9 @@ data DriverObservation ps bytes where
 driverWithLimitsAndObservations
   :: forall ps (pr :: PeerRole) failure bytes m.
      ( MonadEvaluate m
-     , MonadMask m
      , ShowProxy ps
      , forall (st' :: ps) tok. tok ~ StateToken st' => Show tok
+     , MonadCatch m
      , NFData failure
      , Show failure
      )
@@ -274,9 +277,9 @@ driverWithLimitsAndObservations tracer observer timeoutFn
         -- Observe the wait, read the channel, and observe the chunk it
         -- returns.
         recvObservedChunk :: m (Maybe bytes)
-        recvObservedChunk = mask $ \restore -> do
+        recvObservedChunk = do
           traceWith observer RecvAwaiting
-          chunk <- restore recv
+          chunk <- recv
           traverse_ (traceWith observer . RecvChunk) chunk
           return chunk
 
@@ -288,10 +291,10 @@ driverWithLimitsAndObservations tracer observer timeoutFn
       -> Message ps st st'
       -> m ()
     sendMessageObserved !_ msg = do
-      mask $ \restore -> do
-        restore (send (encode codec msg))
-        traceWith observer (SendReturned (AnyMessage msg))
-      traceWith tracer (TraceSendMsg (AnyMessage msg))
+      send (encode codec msg)
+      let msg' = AnyMessage msg
+      traceWith observer (SendReturned msg')
+      traceWith tracer (TraceSendMsg msg')
 
     recvMessageObserved
       :: forall (st :: ps).
@@ -301,9 +304,9 @@ driverWithLimitsAndObservations tracer observer timeoutFn
       -> Maybe bytes
       -> m (SomeMessage st, Maybe bytes)
     recvMessageObserved proof trailing =
-        mask $ \restore -> flip catch failed $ do
+        handle failed $ do
           traceWith observer (RecvStarting (stateToken @st))
-          result@(_, trailing') <- restore (recvMessage driver proof trailing)
+          result@(_, trailing') <- recvMessage driver proof trailing
           traceWith observer (RecvComplete trailing')
           return result
       where

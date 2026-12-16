@@ -62,8 +62,8 @@ data MessageReceipt = MessageReceipt
 
 -- | Immutable callbacks captured before decoding one response. Each runs at
 -- one of the driver's observations of the receive, after 'RecvStarting', which
--- acquires the scope: see 'DriverObservation'. Callbacks run synchronously
--- under masking, must be bounded, and must not wait for storage.
+-- acquires the scope: see 'DriverObservation'. Callbacks run synchronously and
+-- unmasked, must be bounded, and must not wait for storage.
 -- Rationale: @docs/progress-driver.md#receive-lifetime@.
 data ReceiveScope m = ReceiveScope
   { receiveAwaiting :: m ()
@@ -132,17 +132,24 @@ data ObserverState m = ObserverState
 -- the read observations of the input one reply leaves over for the next.
 --
 -- Physical reads must fit the positive input-chunk bound. The ordinary
--- protocol size limits must count encoded bytes. Scope acquisition runs
--- masked, with the driver's failure handler already installed. Before it
--- returns, the scope provider must undo any partial acquisition on failure.
--- Once it returns, the driver owns the cleanup, through 'receiveFailed'. A
+-- protocol size limits must count encoded bytes. Scope acquisition runs with
+-- the driver's failure handler already installed. Before it returns, the
+-- scope provider must undo any partial acquisition on failure. Once the
+-- driver registers the scope, it owns the cleanup, through 'receiveFailed'. A
 -- provider that only reads an existing scope has no additional partial
 -- acquisition to undo.
+--
+-- Nothing is masked. An asynchronous exception can interrupt the acquisition
+-- or a callback, come between the acquisition and the registration, so that
+-- no callback reaches the scope, or make 'receiveFailed' follow an
+-- interrupted 'receiveComplete'. In a node it closes the whole connection, so
+-- release what scopes hold with the connection, as after any other failure of
+-- the mini-protocol.
 -- Rationale: @docs/progress-driver.md#receive-lifetime@.
 progressDriverWithLimits
   :: forall ps (pr :: PeerRole) failure bytes m.
-     ( MonadEvaluate m
-     , MonadMask m
+     ( MonadCatch m
+     , MonadEvaluate m
      , MonadMonotonicTime m
      , MonadSTM m
      , ShowProxy ps
@@ -233,8 +240,8 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
     -- Acquire and register the scope of the receive that starts. The state
     -- already holds the input the previous reply left over, with its original
     -- read observations. The transaction which registers the scope neither
-    -- blocks nor throws, so an acquired scope is always registered and
-    -- 'recvFailed' can report a failure to it.
+    -- blocks nor throws, so only an asynchronous exception can come between
+    -- the acquisition and the registration.
     recvStarting :: forall (st :: ps).
                     StrictTVar m (ObserverState m)
                  -> StateToken st
@@ -312,8 +319,9 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
         trailingBytes = maybe 0 byteLength trailing
 
     -- End the receive in progress, drop the input it left, and run its failure
-    -- callback, once. Without a receive in progress, the scope's acquisition
-    -- failed: its provider undid it, and its failure surfaces unchanged.
+    -- callback, once. Without a receive in progress, no scope was registered:
+    -- its acquisition failed, and its provider undid it, or an asynchronous
+    -- exception came first. The failure surfaces unchanged.
     recvFailed :: StrictTVar m (ObserverState m) -> SomeException -> m ()
     recvFailed observerVar err = do
       receive <- atomically $ do
