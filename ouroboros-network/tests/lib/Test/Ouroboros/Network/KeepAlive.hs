@@ -27,8 +27,7 @@ import System.Random (StdGen, mkStdGen)
 
 import Ouroboros.Network.BlockFetch
 import Ouroboros.Network.Channel
-import Ouroboros.Network.Context (ConnectionId (..),
-           ExpandedInitiatorContext (..), IsBigLedgerPeer (..))
+import Ouroboros.Network.Context (ConnectionId (..))
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 import Ouroboros.Network.DeltaQ
 import Ouroboros.Network.Driver.Limits
@@ -50,9 +49,8 @@ tests = testGroup "KeepAlive"
     , testCase "raw RTT and completion time publish before slow tracing" unit_publication
     , testCase "latest raw RTT remains independent of GSV smoothing" unit_latestRaw
     , testCase "reader reacquisition preserves the live registration's sample" unit_reacquire
-    , testCase "reconnect cannot revive an old reader or producer" unit_reconnect
-    , testCase "a retired response publishes nothing and ends the client" unit_retiredResponse
-    , testCase "a response after Terminate publishes nothing and ends the client" unit_terminatedResponse
+    , testCase "reconnect cannot revive an old reader" unit_reconnect
+    , testCase "a response after Terminate ends the client at once" unit_terminatedResponse
     , testCase "cancellation retires readers and clears the registry" unit_cancellation
     , testCase "an outstanding probe does not publish a successful RTT" unit_pendingProbe
     , testCase "legacy client retains GSV behavior without raw publication" unit_legacy
@@ -67,24 +65,13 @@ tests = testGroup "KeepAlive"
 testPeer :: ConnectionId String
 testPeer = ConnectionId "local" "peer"
 
-initiatorContext :: ConnectionId addr
-                 -> ControlMessageSTM m
-                 -> ExpandedInitiatorContext addr () m
-initiatorContext connId controlMessageSTM = ExpandedInitiatorContext {
-    eicConnectionId    = connId,
-    eicControlMessage  = controlMessageSTM,
-    eicIsBigLedgerPeer = IsNotBigLedgerPeer,
-    eicExtraFlags      = ()
-  }
-
 -- | Register 'testPeer' on a connection whose control message says 'Continue'.
 withRegistration
     :: KeepAliveRegistry (ConnectionId String) (IOSim s)
     -> (KeepAliveClientContext (ConnectionId String) (IOSim s) -> IOSim s a)
     -> IOSim s a
 withRegistration registry =
-    bracketKeepAliveClientWithRtt registry
-      (initiatorContext testPeer (pure Continue))
+    bracketKeepAliveClientWithRtt registry testPeer (pure Continue)
 
 -- | Send a probe; the returned action delivers its response and returns the
 -- client's next step.
@@ -192,84 +179,47 @@ unit_reacquire =
         , Just (KeepAliveRtt 0.2 (Time 0.3))
         , Just (KeepAliveRtt 0.2 (Time 0.3)) )
 
--- An old client's late response ends it, and does not touch the new
--- registration's RTT or GSV under the same peer key.
+-- An old reader stays empty after a reconnect under the same peer key, while
+-- the new registration publishes its own samples.
 unit_reconnect :: Assertion
 unit_reconnect =
     runSimOrThrow (do
       registry <- newKeepAliveRegistry
-      (oldReader, oldResponse) <- withRegistration registry $ \context -> do
+      oldReader <- withRegistration registry $ \context -> do
         reader <- registeredReader registry
         completeProbe 0.1 (rawClient nullTracer context)
-        respond <- startProbe (rawClient nullTracer context)
-        pure (reader, respond)
+        pure reader
       retired <- atomically (readKeepAliveRtt oldReader)
       threadDelay 1
       withRegistration registry $ \context -> do
         reader <- registeredReader registry
         initial <- atomically (readKeepAliveRtt reader)
         completeProbe 0.2 (rawClient nullTracer context)
-        oldEnded <- oldResponse >>= ended
         old <- atomically (readKeepAliveRtt oldReader)
         current <- atomically (readKeepAliveRtt reader)
-        estimates <- readTVarIO (dqRegistry registry)
-        let gsv = estimates Map.! testPeer
-        pure (retired, initial, oldEnded, old, current, sampleTime gsv, gsvRtt gsv))
-    @?= ( Nothing, Nothing, True, Nothing, Just (KeepAliveRtt 0.2 (Time 1.3))
-        , Time 1.1, 0.2 )
-
--- A response which outlives its registration publishes nothing, leaves the
--- GSV and the trace alone, and ends the client without waiting for the next
--- interval, although the connection's control message still says 'Continue'.
-unit_retiredResponse :: Assertion
-unit_retiredResponse =
-    runSimOrThrow (do
-      registry <- newKeepAliveRegistry
-      traced <- newTVarIO False
-      let tracer = mkTracer $ \_ -> atomically (writeTVar traced True)
-      (reader, respond) <- withRegistration registry $ \context -> do
-        reader <- registeredReader registry
-        respond <- startProbe $
-          keepAliveClientWithRtt tracer (mkStdGen 0) context (KeepAliveInterval 10)
-        pure (reader, respond)
-      before <- getMonotonicTime
-      done <- respond >>= ended
-      after <- getMonotonicTime
-      sample <- atomically (readKeepAliveRtt reader)
-      estimates <- readTVarIO (dqRegistry registry)
-      emitted <- readTVarIO traced
-      pure (done, diffTime after before, sample, Map.null estimates, emitted))
-    @?= (True, 0, Nothing, True, False)
+        pure (retired, initial, old, current))
+    @?= (Nothing, Nothing, Nothing, Just (KeepAliveRtt 0.2 (Time 1.3)))
 
 -- A response which arrives after the connection's control message says
--- 'Terminate' publishes nothing, leaves the GSV and the trace alone, and ends
--- the client without waiting for the next interval.
+-- 'Terminate' ends the client without waiting for the next interval.
 unit_terminatedResponse :: Assertion
 unit_terminatedResponse =
     runSimOrThrow (do
       registry <- newKeepAliveRegistry
       controlMessageVar <- newTVarIO Continue
-      traced <- newTVarIO False
-      let tracer = mkTracer $ \_ -> atomically (writeTVar traced True)
-          context = initiatorContext testPeer (readTVar controlMessageVar)
-      bracketKeepAliveClientWithRtt registry context $ \clientContext -> do
-        reader <- registeredReader registry
-        -- start after 'Time 0', the default GSV's sample time
-        threadDelay 1
+      bracketKeepAliveClientWithRtt registry testPeer
+                                    (readTVar controlMessageVar)
+                                  $ \clientContext -> do
         respond <- startProbe $
-          keepAliveClientWithRtt tracer (mkStdGen 0) clientContext
+          keepAliveClientWithRtt nullTracer (mkStdGen 0) clientContext
             (KeepAliveInterval 10)
         threadDelay 0.1
         atomically (writeTVar controlMessageVar Terminate)
         before <- getMonotonicTime
         done <- respond >>= ended
         after <- getMonotonicTime
-        sample <- atomically (readKeepAliveRtt reader)
-        estimates <- readTVarIO (dqRegistry registry)
-        emitted <- readTVarIO traced
-        pure ( done, diffTime after before, sample
-             , sampleTime (estimates Map.! testPeer), emitted ))
-    @?= (True, 0, Nothing, Time 0, False)
+        pure (done, diffTime after before))
+    @?= (True, 0)
 
 unit_cancellation :: Assertion
 unit_cancellation =
@@ -348,7 +298,7 @@ runKeepAliveClient tracer rng controlMessageSTM registry peer channel keepAliveI
                            channel
                            $ keepAliveClientPeer
                            $ keepAliveClientWithRtt tracer rng context keepAliveInterval in
-    bracketKeepAliveClientWithRtt registry (initiatorContext peer controlMessageSTM) kacApp
+    bracketKeepAliveClientWithRtt registry peer controlMessageSTM kacApp
 
 runKeepAliveServer
     :: forall m.

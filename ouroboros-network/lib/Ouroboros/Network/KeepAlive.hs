@@ -61,10 +61,8 @@ keepAliveClient tracer inRng controlMessageSTM peer dqCtx keepAliveInterval =
 
 -- | KeepAlive client which publishes the latest successful raw RTT and its
 -- completion time through a connection-scoped context. It takes its peer and
--- its control message from the context: the control message is the
--- connection's until the registration is retired, and 'Terminate' after.
--- GSV smoothing, tracing and probe cadence retain the behavior of
--- 'keepAliveClient'.
+-- its control message from the context. GSV smoothing, tracing and probe
+-- cadence retain the behavior of 'keepAliveClient'.
 -- Rationale: @docs/keepalive-rtt.md#observation@.
 keepAliveClientWithRtt
     :: (MonadTimer m, Ord peer)
@@ -81,9 +79,7 @@ keepAliveClientWithRtt tracer rng context =
     (keepAliveGsvContext context)
     (publishKeepAliveRtt context)
 
--- | Publish a sample. The client calls it only while 'keepAliveCntrlMsgSTM'
--- does not return 'Terminate', hence never after retirement;
--- a retired cell stays retired regardless, so its readers stay empty.
+-- | Publish a sample. A retired cell stays retired, so its readers stay empty.
 publishKeepAliveRtt :: MonadSTM m
                     => KeepAliveClientContext peer m
                     -> KeepAliveRtt
@@ -141,34 +137,25 @@ keepAliveClientWithSample tracer inRng controlMessageSTM peer dqCtx publish
         writeTVar dqCtx m'
         return $ fromJust gsv'
 
-    -- A sample counts only until the control message says 'Terminate'.
     go :: StdGen -> Time -> m (KeepAliveClientSt m ())
     go rng startTime = do
       endTime <- getMonotonicTime
       let rtt = diffTime endTime startTime
           sample = fromSample startTime endTime payloadSize
-      res <- atomically $ do
-        controlMessage <- controlMessageSTM
-        case controlMessage of
-          Terminate -> pure Nothing
-          _         -> do
-            publish (KeepAliveRtt rtt endTime)
-            Just <$> updateGsv sample
-      case res of
-        Nothing  ->
-          pure (SendMsgDone (pure ()))
-        Just gsv -> do
-          traceWith tracer $ AddSample peer rtt gsv
-          delayVar <- registerDelay keepAliveInterval
-          decision <- atomically (decisionSTM delayVar)
-          now <- getMonotonicTime
-          case decision of
-            -- 'decisionSTM' above cannot return 'Quiesce'
-            Quiesce   -> error "keepAliveClient: impossible happened"
-            Continue  ->
-                let (cookie, rng') = random rng in
-                pure (SendMsgKeepAlive (Cookie cookie) $ go rng' now)
-            Terminate -> pure (SendMsgDone (pure ()))
+      gsv <- atomically $ do
+        publish (KeepAliveRtt rtt endTime)
+        updateGsv sample
+      traceWith tracer $ AddSample peer rtt gsv
+      delayVar <- registerDelay keepAliveInterval
+      decision <- atomically (decisionSTM delayVar)
+      now <- getMonotonicTime
+      case decision of
+        -- 'decisionSTM' above cannot return 'Quiesce'
+        Quiesce   -> error "keepAliveClient: impossible happened"
+        Continue  ->
+            let (cookie, rng') = random rng in
+            pure (SendMsgKeepAlive (Cookie cookie) $ go rng' now)
+        Terminate -> pure (SendMsgDone (pure ()))
 
 
 keepAliveServer

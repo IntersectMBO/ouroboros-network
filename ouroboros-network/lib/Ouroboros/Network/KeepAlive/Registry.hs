@@ -26,8 +26,8 @@ import Control.Monad.Class.MonadAsync
 import Control.Monad.Class.MonadFork
 import Control.Monad.Class.MonadThrow
 
-import Ouroboros.Network.Context (ConnectionId, ExpandedInitiatorContext (..))
-import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
+import Ouroboros.Network.Context (ConnectionId)
+import Ouroboros.Network.ControlMessage (ControlMessageSTM)
 import Ouroboros.Network.DeltaQ
 import Ouroboros.Network.KeepAlive.Types
 
@@ -88,40 +88,31 @@ bracketKeepAliveClient registry@KeepAliveRegistry { dqRegistry } peer action =
 
 -- | Register a fresh raw-observation cell alongside the existing GSV entry.
 -- Retire it when the client exits, before potentially waiting for BlockFetch
--- cleanup; retirement also makes the context's 'keepAliveCntrlMsgSTM' return
--- 'Terminate'. A new registration never inherits observations at the same
--- peer key.
+-- cleanup. A new registration never inherits observations at the same peer
+-- key.
 --
--- The peer key and the control message both come from the connection's
--- 'ExpandedInitiatorContext', so they cannot belong to different connections.
+-- Pass the 'ConnectionId' and the control message of the same connection.
 -- Rationale: @docs/keepalive-rtt.md#connection-lifetime@.
 bracketKeepAliveClientWithRtt
-    :: forall m a addr extraFlags.
+    :: forall m a addr.
        (MonadSTM m, MonadFork m, MonadMask m, Ord addr)
     => KeepAliveRegistry (ConnectionId addr) m
-    -> ExpandedInitiatorContext addr extraFlags m
+    -> ConnectionId addr
+    -> ControlMessageSTM m
     -> (KeepAliveClientContext (ConnectionId addr) m -> m a)
     -> m a
 bracketKeepAliveClientWithRtt
     registry@KeepAliveRegistry { dqRegistry }
-    ExpandedInitiatorContext { eicConnectionId   = peer
-                             , eicControlMessage = controlMessageSTM }
+    connId
+    controlMessageSTM
     action =
-  bracketRegistration registry peer $ \stateVar ->
+  bracketRegistration registry connId $ \stateVar ->
     action KeepAliveClientContext {
-        keepAlivePeer        = peer,
+        keepAlivePeer        = connId,
         keepAliveGsvContext  = dqRegistry,
-        keepAliveCntrlMsgSTM = keepAliveCntrlMsgSTM stateVar,
+        keepAliveCntrlMsgSTM = controlMessageSTM,
         keepAliveRttState    = stateVar
       }
-  where
-    keepAliveCntrlMsgSTM :: StrictTVar m KeepAliveRttState
-                         -> ControlMessageSTM m
-    keepAliveCntrlMsgSTM stateVar = do
-      state <- readTVar stateVar
-      case state of
-        RttActive _ -> controlMessageSTM
-        RttRetired  -> pure Terminate
 
 -- | Register the peer's GSV entry and RTT cell, and pass the cell to the
 -- action.

@@ -570,7 +570,10 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
       :: MiniProtocolCb (ExpandedInitiatorContext NtNAddr PeerTrustable m) ByteString m ()
     keepAliveInitiator  =
       MiniProtocolCb $
-      \  initiatorContext@ExpandedInitiatorContext { eicConnectionId = connId }
+      \  ExpandedInitiatorContext {
+           eicConnectionId   = connId,
+           eicControlMessage = controlMessageSTM
+         }
          channel
       -> do labelThisThread "KeepAliveClient"
             let kacApp =
@@ -587,7 +590,8 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                                     ctxVar
                                     (KeepAliveInterval aaKeepAliveInterval))
             bracketKeepAliveClientWithRtt (nkKeepAliveRegistry nodeKernel)
-                                          initiatorContext
+                                          connId
+                                          controlMessageSTM
                                           kacApp
 
     keepAliveResponder

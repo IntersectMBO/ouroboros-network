@@ -35,18 +35,9 @@ return `Nothing`. A replacement registration at the same key gets a fresh cell.
 
 The control message alone decides how long the client runs, and the
 registration follows the client: cleanup runs only once the client has ended.
-The client accepts a sample only while its control message is not `Terminate`,
-checked in the transaction that publishes the raw RTT and updates the GSV. Once
-it says `Terminate`, a response publishes nothing, leaves the GSV alone, emits
-no `AddSample` trace, and the client ends without waiting for the next probe
-interval.
-
-The client's control message, `keepAliveCntrlMsgSTM`, is the connection's until
-the registration is retired, and `Terminate` after. Run the client inside its
-bracket, where retirement cannot precede the client's end. A client which
-outlives its bracket, such as a response continuation kept beyond it, then
-publishes nothing and ends on its next response, rather than updating the GSV
-of a later registration at the same key.
+Once the control message says `Terminate`, the client ends without waiting for
+the next probe interval. Run the client inside its bracket, where retirement
+cannot precede the client's end.
 
 Scope follows the KeepAlive registration associated with the connection. A fetch
 restart alone does not remove its sample. Restarting KeepAlive itself creates
@@ -57,17 +48,14 @@ transport remains live.
 
 The existing `keepAliveClient` and `bracketKeepAliveClient` signatures remain
 available. The old client keeps producing GSV estimates without publishing raw
-observations; like the new one, it accepts samples only until its control
-message says `Terminate`. Applications that need raw measurements pair
+observations. Applications that need raw measurements pair
 `bracketKeepAliveClientWithRtt` with `keepAliveClientWithRtt`: the bracket takes
-the connection's `ExpandedInitiatorContext` and passes the registration's
-opaque `KeepAliveClientContext` to the client.
+the connection's `ConnectionId` and control message, and passes the
+registration's opaque `KeepAliveClientContext` to the client.
 
-The bracket takes the peer key, `eicConnectionId`, and the control message,
-`eicControlMessage`, from that one record, so both belong to the same
-connection; registries used with it are therefore keyed by `ConnectionId`. The
-producer context contains the registered peer (`keepAlivePeer`), the shared GSV
-map (`keepAliveGsvContext`), the control message (`keepAliveCntrlMsgSTM`) and a
+Registries used with the bracket are keyed by `ConnectionId`. The producer
+context contains the registered peer (`keepAlivePeer`), the shared GSV map
+(`keepAliveGsvContext`), the control message (`keepAliveCntrlMsgSTM`) and a
 private observation cell. The client takes all of them from the context, so it
 cannot publish one registration's RTT while updating and tracing another
 peer's GSV. `publishKeepAliveRtt` never changes a retired cell, so retired
@@ -76,7 +64,7 @@ The registry's new `rttRegistry` contains read-only handles and is independent o
 the hot BlockFetch-client set. Warm peers can therefore acquire RTT measurements.
 
 KeepAlive tests cover publication timing, absence, raw versus smoothed data,
-reader reacquisition, reconnect, responses after retirement and after
-`Terminate`, cancellation, unanswered probes and legacy behavior. The existing
-BlockFetch lifecycle check includes the new registry in its final leak
-assertion. Consumers own their own freshness policy and deadline calculations.
+reader reacquisition, reconnect, a response after `Terminate`, cancellation,
+unanswered probes and legacy behavior. The existing BlockFetch lifecycle check
+includes the new registry in its final leak assertion. Consumers own their own
+freshness policy and deadline calculations.

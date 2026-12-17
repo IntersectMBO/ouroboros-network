@@ -27,10 +27,7 @@ For top level release notes, leave all the headers commented out.
   `Ouroboros.Network.KeepAlive`: a KeepAlive client which also publishes the
   latest raw RTT of its connection. Consumers read it with
   `lookupKeepAliveRtt` and `readKeepAliveRtt`. The bracket takes the
-  connection's `ExpandedInitiatorContext`, and the client ends once its
-  registration is retired.
-- `keepAliveClient` no longer updates or traces the GSV for a response which
-  arrives after its control message returned `Terminate`.
+  connection's `ConnectionId` and control message.
 - `WithByteSpan` in `Ouroboros.Network.Protocol.Codec.Utils` derives `Eq` and
   `Show`.
 

@@ -29,8 +29,7 @@ data KeepAliveRtt = KeepAliveRtt {
   deriving (Eq, Show)
 
 -- | Internal lifetime state. Retirement is permanent, including for a producer
--- context retained after its bracket has ended: from then on the context's
--- 'keepAliveCntrlMsgSTM' returns 'Terminate'.
+-- context retained after its bracket has ended.
 data KeepAliveRttState = RttActive !(Maybe KeepAliveRtt) | RttRetired
 
 -- | Read-only handle pinned to one KeepAlive registration. It never follows a
@@ -49,10 +48,7 @@ data KeepAliveClientContext peer m = KeepAliveClientContext {
        keepAliveGsvContext  :: !(StrictTVar m (Map peer PeerGSV)),
        -- ^ Existing shared GSV state used by the KeepAlive client.
        keepAliveCntrlMsgSTM :: !(ControlMessageSTM m),
-       -- ^ The connection's control message until the registration is
-       -- retired, and 'Terminate' after. The client accepts samples only until
-       -- it returns 'Terminate', so a client which outlives its registration
-       -- publishes nothing and ends.
+       -- ^ The connection's control message.
        keepAliveRttState    :: !(StrictTVar m KeepAliveRttState)
        -- ^ Private observation/lifetime cell; consumers receive only a reader.
      }
