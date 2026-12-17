@@ -29,8 +29,6 @@ import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Tracer (Tracer, mkTracer)
 import Data.Foldable (traverse_)
-import Data.Sequence (Seq, (|>))
-import Data.Sequence qualified as Seq
 
 import Network.Mux.Timeout (TimeoutFn)
 import Network.TypedProtocol.Codec
@@ -89,13 +87,13 @@ data ReceiveScope m = ReceiveScope
 -- 'ExceededSizeLimit', as with 'driverWithLimits'. Decoder failures and the
 -- time limit keep their usual exception types.
 --
--- Offsets are 'Word's. Sizes are 'SizeInBytes'; a size that exceeds its bound
--- reports at most 'maxBound'.
+-- Sizes are 'SizeInBytes'; a size that exceeds its bound reports at most
+-- 'maxBound'.
 data ProgressFailure
-  = ProgressBeyondInput !Word !Word
-  | ProgressInputLimit !SizeInBytes !SizeInBytes
+  = ProgressInputLimit !SizeInBytes !SizeInBytes
     -- ^ A physical read longer than the input-chunk bound, and the bound.
   | InvalidProgressTrailing
+    -- ^ A reply which does not end in the last chunk its decoder was given.
   | InvalidProgressChunkBound
     -- ^ An input-chunk bound which is zero or at least 'maxChunkBound'.
   deriving (Eq, Show)
@@ -103,21 +101,21 @@ data ProgressFailure
 instance Exception ProgressFailure
 
 -- | The observer's state: the input supplied to the decoder of the receive in
--- progress, with the read observations of its bytes, and the receive's scope.
--- Between receives, the input is what the last decoded reply left over, which
--- the next receive's decoder gets first: it can span several reads, and exceed
--- one chunk, when the previous decoder read past its message's end.
+-- progress, with the read observation of its last chunk, and the receive's
+-- scope. Between receives, the input is what the last decoded reply left
+-- over, which the next receive's decoder gets first: the rest of the chunk
+-- the reply ended in.
 data ObserverState m = ObserverState
   { receivedBytes  :: !Word
     -- ^ Total bytes the decoder received: the previous reply's trailing
     -- input, then each read. A read starts only while this is at most the
     -- receive's size limit, which the driver caps at 'maxBound' less the
-    -- chunk bound, so it stays at most the larger of the trailing input and
-    -- that limit plus one chunk, and cannot overflow 'Word'. The trailing
-    -- input obeys the same bound for the previous reply.
-  , receivedChunks :: !(Seq ChunkObservation)
-    -- ^ The read observation of each chunk of those bytes, in order. The
-    -- first can be the rest of a chunk the previous reply ended in.
+    -- chunk bound, so it stays at most that limit plus one chunk, and cannot
+    -- overflow 'Word': the trailing input is less than one chunk.
+  , lastChunk      :: !(Maybe ChunkObservation)
+    -- ^ The read observation of the chunk the input ends in: the last read,
+    -- or the rest of the chunk the previous reply ended in. 'Nothing' while
+    -- there is no input.
   , currentReceive :: !(Maybe (ReceiveScope m))
     -- ^ Set from the scope's acquisition to the end of its receive.
   }
@@ -129,7 +127,7 @@ data ObserverState m = ObserverState
 -- unchanged.
 --
 -- Build one driver for each run of a mini-protocol: between replies, it keeps
--- the read observations of the input one reply leaves over for the next.
+-- the read observation of the input one reply leaves over for the next.
 --
 -- Physical reads must fit the positive input-chunk bound. The ordinary
 -- protocol size limits must count encoded bytes. Scope acquisition runs with
@@ -189,7 +187,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                          getScope sendReturned channel = do
     unless (0 < chunkLimit && chunkLimit < maxChunkBound) $
       throwIO InvalidProgressChunkBound
-    observerVar <- newTVarIO (ObserverState 0 Seq.empty Nothing)
+    observerVar <- newTVarIO (ObserverState 0 Nothing Nothing)
     return $ driverWithLimitsAndObservations
                tracer
                (observer observerVar)
@@ -275,8 +273,8 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
         chunkTime <- getMonotonicTime
         let observation = ChunkObservation {chunkBytes, chunkTime }
         atomically $ modifyTVar observerVar $ \state ->
-          state { receivedBytes  = receivedBytes state + chunkLength
-                , receivedChunks = receivedChunks state |> observation
+          state { receivedBytes = receivedBytes state + chunkLength
+                , lastChunk     = Just observation
                 }
       where
         chunkLength :: Word
@@ -284,7 +282,7 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
 
     -- The driver accepted the decoded reply, which left the trailing input
     -- over: report its receipt, at the reply's end, then end its receive and
-    -- keep the trailing input, with its read observations, for the next one.
+    -- keep the trailing input, with its read observation, for the next one.
     -- The receive stays registered until its completion callback returns, so
     -- that 'recvFailed' reports the failure to it if the callback throws.
     recvComplete :: StrictTVar m (ObserverState m)
@@ -293,25 +291,29 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
                  -> m ()
     recvComplete observerVar trailing scope = do
       state <- readTVarIO observerVar
-      -- we count all received bytes in receivedBytes, including the
-      -- trailingBytes.
-      unless (trailingBytes <= receivedBytes state) $
-        throwIO InvalidProgressTrailing
+      -- The reply ends in the last chunk, which is part of the received
+      -- input, so it consumed at least one byte.
+      chunk <- case lastChunk state of
+        Just chunk | trailingBytes < fromSizeInBytes (chunkBytes chunk)
+          -> return chunk
+        _ -> throwIO InvalidProgressTrailing
       let consumed = receivedBytes state - trailingBytes
-      (at, trailingChunks) <-
-        either throwIO return (dropConsumedChunks consumed state)
       -- Exact: the driver failed a reply longer than its capped size limit,
       -- which fits 'SizeInBytes'.
       receiveComplete scope
                       MessageReceipt {
                         receiptBytes      = toSizeInBytes consumed,
-                        receiptObservedAt = at
+                        receiptObservedAt = chunkTime chunk
                       }
                       (trailingBytes > 0)
+      let lastChunk =
+            if trailingBytes > 0
+            then Just chunk { chunkBytes = toSizeInBytes trailingBytes }
+            else Nothing
       atomically $ writeTVar observerVar
         ObserverState {
           receivedBytes  = trailingBytes,
-          receivedChunks = trailingChunks,
+          lastChunk,
           currentReceive = Nothing
         }
       where
@@ -326,7 +328,11 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
     recvFailed observerVar err = do
       receive <- atomically $ do
         state <- readTVar observerVar
-        writeTVar observerVar (ObserverState 0 Seq.empty Nothing)
+        writeTVar observerVar ObserverState {
+            receivedBytes  = 0,
+            lastChunk      = Nothing,
+            currentReceive = Nothing
+          }
         return (currentReceive state)
       forM_ receive $ \scope ->
         receiveFailed scope err
@@ -354,31 +360,3 @@ fromSizeInBytes = fromIntegral . getSizeInBytes
 -- | A size, exact if it fits, or capped at 'maxBound' for a failure report.
 toSizeInBytes :: Word -> SizeInBytes
 toSizeInBytes n = SizeInBytes (fromIntegral (min n (fromSizeInBytes maxBound)))
-
--- | Split the input after its first @consumed@ bytes: the read observation of
--- the last of them, and the observations of the bytes after them.
-dropConsumedChunks :: Word
-                   -- ^ consumed bytes
-                   -> ObserverState m
-                   -> Either ProgressFailure
-                             (Time, Seq ChunkObservation)
-dropConsumedChunks consumed ObserverState { receivedBytes, receivedChunks }
-  | consumed == 0 || consumed > receivedBytes
-  = Left (ProgressBeyondInput consumed receivedBytes)
-
-  | otherwise
-  = walk consumed receivedChunks
-  where
-    walk :: Word
-         -> Seq ChunkObservation
-         -> Either ProgressFailure (Time, Seq ChunkObservation)
-    walk _ Seq.Empty = Left InvalidProgressTrailing
-    walk n (chunk@ChunkObservation { chunkBytes, chunkTime } Seq.:<| rest) =
-      let chunkLength = fromSizeInBytes chunkBytes in
-      case n `compare` chunkLength of
-        LT -> Right ( chunkTime
-                    , chunk { chunkBytes = fromIntegral (chunkLength - n) }
-                      Seq.<| rest
-                    )
-        EQ -> Right (chunkTime, rest)
-        GT -> walk (n - chunkLength) rest

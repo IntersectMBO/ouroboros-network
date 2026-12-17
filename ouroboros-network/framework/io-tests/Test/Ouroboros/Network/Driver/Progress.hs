@@ -66,8 +66,8 @@ tests = testGroup "Progress adapter"
         prop_strictByteInput
     , testProperty "the driver preserves read times across trailing replies"
         prop_trailingReadTimes
-    , testProperty "input a decoder read ahead may span reads and exceed one chunk"
-        prop_lookaheadTrailing
+    , testProperty "a decoder which reads past its message's end fails the receive"
+        prop_readAhead
     , testProperty "blocked sends are timestamped only after send returns"
         prop_blockedSend
     , testProperty "a malformed tail is reported to the original scope"
@@ -167,19 +167,6 @@ twoRequests install =
     Collect Nothing $ \second ->
     Yield ReflClientAgency MsgDone $
     Done ReflNobodyAgency [first, second]
-
--- 'twoRequests' with a third request.
-threeRequests :: (String -> IO ())
-              -> Peer BatchProtocol AsClient (Pipelined Z Batch) StIdle IO [Batch]
-threeRequests install =
-    YieldPipelined ReflClientAgency (MsgReq ()) (replyReceiver install "A") $
-    YieldPipelined ReflClientAgency (MsgReq ()) (replyReceiver install "B") $
-    YieldPipelined ReflClientAgency (MsgReq ()) (replyReceiver install "C") $
-    Collect Nothing $ \first ->
-    Collect Nothing $ \second ->
-    Collect Nothing $ \third ->
-    Yield ReflClientAgency MsgDone $
-    Done ReflNobodyAgency [first, second, third]
 
 -- Install the named scope, then receive the reply.
 replyReceiver :: (String -> IO ())
@@ -438,63 +425,27 @@ prop_trailingReadTimes = once $ within timeLimit $ ioProperty $ do
           ]
         _ -> property False
 
--- A decoder may read past its message's end before it finishes. The input it
--- leaves over then spans several reads and can exceed one chunk, although
--- every read fits the chunk bound. The next replies start from all of it,
--- with the observations of both reads.
-prop_lookaheadTrailing :: Property
-prop_lookaheadTrailing = once $ within timeLimit $ ioProperty $ withTimeoutSerial $ \timeoutFn -> do
-    let -- Eight bytes: the four of the first reply and the four of the second.
-        -- The third reply is the second read.
-        (firstRead, secondRead) =
-          BL.splitAt 8 (encodeReply [1] <> encodeReply [2] <> encodeReply [24, 25])
-    raw <- fixedInputChannel [firstRead, secondRead]
-    readCount <- newTVarIO (0 :: Int)
-    awaits <- newTVarIO []
-    receipts <- newTVarIO []
-    installed <- newTVarIO quietScope
-    let -- Delay the second read, so that it is observed after the first.
-        channel = raw { recv = do
-          n <- atomically $ stateTVar readCount (\c -> (c, c + 1))
-          when (n == 1) $ threadDelay 0.001
-          recv raw }
-        install name = atomically $ writeTVar installed quietScope
-          { receiveAwaiting = do
-              now <- getMonotonicTime
-              atomically $ modifyTVar awaits (++ [(name, now)])
-          , receiveComplete = \receipt _buffered ->
-              atomically $ modifyTVar receipts (++ [(name, receiptObservedAt receipt)]) }
-        codec = batchCodec
-          { decode = \tok -> decode batchCodec tok >>= readAhead }
-    (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn codec
-           (ProtocolSizeLimits (const 1024) (fromIntegral . BL.length))
-           (ProtocolTimeLimits $ const $ Just 2)
-           (fromIntegral (BL.length firstRead))
-           (const $ atomically $ readTVar installed) (\_ _ -> pure ()) channel
-    (replies, trailing) <- runPipelinedPeerWithDriver driver $
-      PeerPipelined $ threeRequests install
-    waited <- readTVarIO awaits
-    terminal <- readTVarIO receipts
-    pure $ counterexample (show (replies, waited, terminal)) $ conjoin
-      [ replies === [Batch [1], Batch [2], Batch [24, 25]]
-      , property $ maybe True BL.null trailing
-      , case (waited, terminal) of
-          -- The first reply waits before each read: it reads ahead. It and the
-          -- second reply end in the first read, and the third in the second,
-          -- which starts after that wait.
-          (("A", _) : ("A", secondWait) : _, [("A", ra), ("B", rb), ("C", rc)]) ->
-            conjoin [ ra === rb, property (rb <= secondWait), property (secondWait < rc) ]
-          _ -> property False ]
+-- A decoder which reads past its message's end fails the receive: this reply
+-- ends with the first read, and its decoder reads the second.
+prop_readAhead :: Property
+prop_readAhead = once $ within timeLimit $ ioProperty $ do
+    channel <- fixedInputChannel [encodeReply [1], encodeReply [2]]
+    failed <- newTVarIO (0 :: Int)
+    let scope = quietScope { receiveFailed = \_ -> atomically $ modifyTVar failed (+ 1) }
+        codec = batchCodec { decode = \tok -> decode batchCodec tok >>= readAhead }
+    result <- try $ receiveWith codec (pure scope) 1024 4096 (Just 1) channel
+    failures <- readTVarIO failed
+    pure $ counterexample (show (result, failures)) $ conjoin
+      [ either (failsWith InvalidProgressTrailing) (const $ property False) result
+      , failures === 1 ]
   where
-    -- Once done with input left over, read once more before returning both.
+    -- Once done, read once more.
     readAhead :: DecodeStep BL.ByteString failure IO a
               -> IO (DecodeStep BL.ByteString failure IO a)
     readAhead (DecodePartial more) = pure $ DecodePartial $ \input ->
       more input >>= readAhead
-    readAhead (DecodeDone message (Just rest)) | not (BL.null rest) =
-      pure $ DecodePartial $ \input ->
-        pure $ DecodeDone message (Just (rest <> maybe BL.empty id input))
+    readAhead (DecodeDone message rest) = pure $ DecodePartial $ \input ->
+      pure $ DecodeDone message (rest <> input)
     readAhead step = pure step
 
 prop_blockedSend :: Property
@@ -584,14 +535,16 @@ prop_malformedTail = once $ within timeLimit $ ioProperty $ do
       ]
 
 receiveOne :: ReceiveScope IO -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString -> IO Batch
-receiveOne scope = receiveWith (pure scope)
+receiveOne scope = receiveWith batchCodec (pure scope)
 
--- Receive one reply with a fresh driver, acquiring its scope with the given action.
-receiveWith :: IO (ReceiveScope IO) -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
+-- Receive one reply with a fresh driver and the given codec, acquiring its
+-- scope with the given action.
+receiveWith :: Codec BatchProtocol CBOR.DeserialiseFailure IO BL.ByteString
+            -> IO (ReceiveScope IO) -> Word -> Int -> Maybe DiffTime -> Channel IO BL.ByteString
             -> IO Batch
-receiveWith getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
+receiveWith codec getScope messageLimit inputLimit fatal channel = withTimeoutSerial $ \timeoutFn -> do
     (driver :: Driver BatchProtocol AsClient (Maybe BL.ByteString) IO)
-      <- progressDriverWithLimits nullTracer timeoutFn batchCodec
+      <- progressDriverWithLimits nullTracer timeoutFn codec
            (ProtocolSizeLimits (const messageLimit) (fromIntegral . BL.length))
            (ProtocolTimeLimits $ const fatal)
            (fromIntegral inputLimit) (const getScope) (\_ _ -> pure ()) channel
@@ -615,7 +568,7 @@ prop_chunkBounds = once $ within timeLimit $ ioProperty $ do
     reply bound = do
       channel <- fixedInputChannel [encodeReply [1]]
       either (Left . fromException) Right
-        <$> try (receiveWith (pure quietScope) 1024
+        <$> try (receiveWith batchCodec (pure quietScope) 1024
                    (fromIntegral bound) (Just 1) channel)
 
 -- Where to cut a wire into reads: the length of each read but the last, zero
@@ -754,7 +707,7 @@ prop_scopeFailure = once $ within timeLimit $ ioProperty $ do
               atomically $ modifyTVar readCount (+ 1)
               pure $ Just $ encodeReply [1]
           }
-    result <- try $ receiveWith (throwIO failure) 1024 4096 (Just 1) channel
+    result <- try $ receiveWith batchCodec (throwIO failure) 1024 4096 (Just 1) channel
     reads' <- readTVarIO readCount
     pure $ conjoin [ fmap (const ()) result === Left failure, reads' === 0 ]
 
@@ -861,7 +814,7 @@ prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
           active <- atomically $ readTVar protected
           when active (fail "blocking read retained publication protection")
           recv raw }
-    _ <- receiveWith acquire 1024 4096 (Just 1) channel
+    _ <- receiveWith batchCodec acquire 1024 4096 (Just 1) channel
     observed <- atomically $ readTVar events
     terminals <- atomically $ readTVar terminalTimes
     chunks <- atomically $ readTVar chunkTimes
