@@ -51,6 +51,7 @@ tests =
     [ testProperty "the index follows the ledger and what was last known; a pool keeps its bucket by its relays" prop_follows
     , testProperty "a slow name delays no other"  prop_slow_name
     , testProperty "an answer replaces its name's addresses as it comes" prop_answer_replaces
+    , testProperty "a name error under one record type forgets the name's other type too, unless that one answered" prop_name_error_forgets_name
     , testProperty "a setting change ends the wait; a poll nothing answered, or an empty list, is retried" prop_wakes_and_retries
     , testProperty "ledger peers turned off ends the poll: no lookup after, the index empty" prop_off_ends_poll
     , testProperty "ledger peers turned off and on in a poll: the next poll at once, no entry without a bucket" prop_off_and_on
@@ -83,14 +84,16 @@ data Target = Target {
 
 -- | One stretch of the run: the pools with their weights, or ledger peers
 -- off; the A records DNS has for each name and the SRV records it has for
--- each service name (absent: a name error); and the names and services
--- whose lookups fail for the moment, with a timeout.
+-- each service name (absent: a name error); the names and services whose
+-- lookups fail for the moment, with a timeout; and the names of which one
+-- record type's lookup does.
 data Phase = Phase {
-    phPools        :: Maybe [(Int, NonEmpty Relay)],
-    phDns          :: Map Int [IP.IPv4],   -- ^ A under n, AAAA under -n ('ipOf')
-    phSrv          :: Map Int [Target],
-    phTransient    :: Set Int,
-    phSrvTransient :: Set Int
+    phPools         :: Maybe [(Int, NonEmpty Relay)],
+    phDns           :: Map Int [IP.IPv4],   -- ^ A under n, AAAA under -n ('ipOf')
+    phSrv           :: Map Int [Target],
+    phTransient     :: Set Int,
+    phSrvTransient  :: Set Int,
+    phTypeTransient :: Set Int             -- ^ one record type of a name, keyed as 'phDns'
   }
   deriving Show
 
@@ -144,8 +147,10 @@ genPhase = do
                 return [ (i, targets) | present ]
   transient    <- genSubset [1 .. 6]
   srvTransient <- genSubset [1 .. 3]
+  typeTransient <- genSubset (concat [ [i, negate i] | i <- [1 .. 6] ])
   return Phase { phPools = if disabled then Nothing else Just pools, phDns = dns, phSrv = srv,
-                 phTransient = transient, phSrvTransient = srvTransient }
+                 phTransient = transient, phSrvTransient = srvTransient,
+                 phTypeTransient = typeTransient }
 
 -- | Phases in sequence: some keep the previous phase's pools and change only
 -- DNS; some keep the number of pools and change their stake and relays; and
@@ -164,7 +169,8 @@ instance Arbitrary Schedule where
           [ (2, genPhase)
           , (1, do fresh <- genPhase
                    return prev { phDns = phDns fresh, phSrv = phSrv fresh,
-                                 phTransient = phTransient fresh, phSrvTransient = phSrvTransient fresh })
+                                 phTransient = phTransient fresh, phSrvTransient = phSrvTransient fresh,
+                                 phTypeTransient = phTypeTransient fresh })
           , (1, case phPools prev of
                      Just ps@(_ : _) -> do
                        fresh <- genPhase
@@ -197,11 +203,12 @@ shrinkPhase ph@Phase { phPools = Just pools } =
 shrinkPhase ph = shrinkRecords ph
 
 shrinkRecords :: Phase -> [Phase]
-shrinkRecords ph@Phase { phDns, phSrv, phTransient, phSrvTransient } =
+shrinkRecords ph@Phase { phDns, phSrv, phTransient, phSrvTransient, phTypeTransient } =
      [ ph { phDns = Map.fromList d } | d <- shrinkList (const []) (Map.toList phDns) ]
   ++ [ ph { phSrv = Map.fromList s } | s <- shrinkList shrinkTargets (Map.toList phSrv) ]
   ++ [ ph { phTransient = Set.fromList t } | t <- shrinkList (const []) (Set.toList phTransient) ]
   ++ [ ph { phSrvTransient = Set.fromList t } | t <- shrinkList (const []) (Set.toList phSrvTransient) ]
+  ++ [ ph { phTypeTransient = Set.fromList t } | t <- shrinkList (const []) (Set.toList phTypeTransient) ]
   where
     shrinkTargets (i, ts) = [ (i, ts') | ts' <- shrinkList (const []) ts ]
 
@@ -308,15 +315,21 @@ instance Arbitrary Caps where
 -- the next poll prunes it.
 pollPhase :: Caps -> Memory -> Phase -> (Memory, Map SockAddr [Int])
 pollPhase _ mem Phase { phPools = Nothing } = (mem, Map.empty)
-pollPhase caps@Caps { cAddresses, cEntries } mem@Memory { memAddrs } ph@Phase { phDns, phTransient } =
+pollPhase caps@Caps { cAddresses, cEntries } mem@Memory { memAddrs } ph@Phase { phDns, phTransient, phTypeTransient } =
     (mem', index)
   where
     (targets, nms) = stages caps mem ph
     -- each name per record type: A under n, AAAA under -n
     keys     = Set.fromList (concat [ [n, negate n] | n <- Set.toList nms ])
-    trans    = Set.fromList (concat [ [n, negate n] | n <- Set.toList phTransient ])
+    trans    = Set.fromList (concat [ [n, negate n] | n <- Set.toList phTransient ]) `Set.union` phTypeTransient
+    -- a name error under one record type forgets the name: the other
+    -- type's addresses go too when its lookup failed for the moment
+    gone k   = Set.notMember k trans && Map.notMember k answers
+    learnAddrs k m
+      | Set.member k trans, gone (negate k) = Map.delete k m
+      | otherwise                           = learn trans answers k m
     answers  = Map.mapWithKey (\k -> take cAddresses . Set.toAscList . Set.fromList . map (ipOf k)) phDns
-    addrs    = Map.restrictKeys (foldr (learn trans answers) memAddrs (Set.toList keys)) keys
+    addrs    = Map.restrictKeys (foldr learnAddrs memAddrs (Set.toList keys)) keys
     mem'     = Memory targets addrs
     routes   = [ (sockAddrWithoutPort a, (ordinal, pos))
                | (pos, (_, rs)) <- zip [0 ..] (Map.elems (expectedBig ph))
@@ -361,10 +374,13 @@ stages caps@Caps { cRelays } Memory { memTargets } ph@Phase { phSrv, phSrvTransi
 -- with ledger peers off.
 lookupsOf :: Caps -> Memory -> Phase -> (Int, Int)
 lookupsOf _ _ Phase { phPools = Nothing } = (0, 0)
-lookupsOf caps mem ph@Phase { phTransient, phSrvTransient } =
+lookupsOf caps mem ph@Phase { phTransient, phSrvTransient, phTypeTransient } =
     ( Set.size svcs + Set.size nms
-    , Set.size (svcs `Set.difference` phSrvTransient) + Set.size (nms `Set.difference` phTransient) )
+    , Set.size (svcs `Set.difference` phSrvTransient) + Set.size (nms `Set.difference` unanswered) )
   where
+    -- a name both of whose record types fail has no answer either
+    unanswered = phTransient `Set.union`
+                 Set.filter (\i -> Set.member (negate i) phTypeTransient) (Set.filter (> 0) phTypeTransient)
     svcs     = services caps ph
     (_, nms) = stages caps mem ph
 
@@ -382,7 +398,7 @@ expectedKeys = poolKeys . map snd . Map.elems . expectedBig
 -- a different one per bucket, so a pool seen with another pool's bucket
 -- reads another credit.
 mark :: Int -> Charged
-mark i = Charged (-(1 + i))
+mark i = Charged (-(1 + toInteger i))
 
 -- | Every bucket's credit after each phase, with its key: the mark the
 -- harness left in the phase before on the bucket of the pool with the same
@@ -429,6 +445,7 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
     useVar     <- newTVarIO DontUseLedgerPeers
     dnsMapVar  <- newTVarIO Map.empty
     transVar   <- newTVarIO (Set.empty, Set.empty)
+    typeTransVar <- newTVarIO Set.empty
     throwVar   <- newTVarIO Set.empty
     lingerVar  <- newTVarIO 0
     timeouts   <- initScript' (singletonScript (DNSTimeout 10))
@@ -437,11 +454,12 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
     inFlight   <- newTVarIO (0 :: Int, 0 :: Int)      -- now, and the most ever
     asked      <- newTVarIO Set.empty
     traces     <- newTVarIO []
-    let apply Phase { phPools, phDns, phSrv, phTransient, phSrvTransient } = atomically $ do
+    let apply Phase { phPools, phDns, phSrv, phTransient, phSrvTransient, phTypeTransient } = atomically $ do
           writeTVar ledgerVar (maybe [] toLedger phPools)
           writeTVar useVar (if isNothing phPools then DontUseLedgerPeers else UseLedgerPeers Always)
           writeTVar dnsMapVar (toDns phDns phSrv)
           writeTVar transVar (phTransient, phSrvTransient)
+          writeTVar typeTransVar phTypeTransient
         interface = LedgerPeersConsensusInterface {
             lpGetLatestSlot  = pure (At (SlotNo 1000)),
             lpGetLedgerPeers = readTVar ledgerVar,
@@ -473,7 +491,12 @@ newHarness Caps { cRelays, cAddresses, cEntries } slow pollEvery retryAfter = do
                mapM_ (threadDelay . slow) (nameOf d)
                if any (`Set.member` transient) (nameOf d)
                   then return [(DNS.AAAA, Left DNS.TimeoutExpired), (DNS.A, Left DNS.TimeoutExpired)]
-                  else dnsLookupIPs mock kind d conf resolver
+                  else do
+                    typeTransient <- readTVarIO typeTransVar
+                    let failing ty = or [ Set.member (if ty == DNS.A then n else negate n) typeTransient
+                                        | n <- nameOf d ]
+                    map (\(ty, r) -> (ty, if failing ty then Left DNS.TimeoutExpired else r))
+                      <$> dnsLookupIPs mock kind d conf resolver
           }
         dns = PeerActionsDNS {
             paToPeerAddr = curry IP.toSockAddr,
@@ -609,7 +632,7 @@ prop_slow_name =
         order     = take p fastNames ++ [slowName] ++ drop p fastNames
         phase = Phase { phPools = Just [ (1, Named n 3001 :| []) | n <- order ],
                         phDns = Map.fromList (zip [1 .. 6] (map (: []) ips)),
-                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         addr n = IP.toSockAddr (IP.IPv4 (ips !! (n - 1)), 0)
         (early, late) = runSimOrThrow $ do
           Harness { hApply, hAllowances, hThread } <- newHarness wideCaps (\n -> if n == slowName then 20 else 0) 1 1
@@ -634,6 +657,56 @@ prop_slow_name =
     shrinkKP (k, p) = [ (k', min p k') | k' <- shrink k, k' >= 1 ]
                    ++ [ (k, p') | p' <- shrink p ]
 
+-- | What a record type's lookup comes to in the second poll.
+data Outcome = Answers [IP.IPv4] | TimesOut | NoName
+  deriving (Show, Eq)
+
+-- | A name known under both record types, and each type's outcome at the
+-- next poll.
+data NameGone = NameGone [IP.IPv4] [IP.IPv4] Outcome Outcome
+  deriving Show
+
+instance Arbitrary NameGone where
+  arbitrary = NameGone <$> ips 1 <*> ips 1 <*> outcome <*> outcome
+    where
+      ips k   = choose (k, 2) >>= \n -> vectorOf n genIPv4
+      outcome = frequency [ (2, Answers <$> ips 0), (3, pure TimesOut), (3, pure NoName) ]
+  shrink (NameGone a b x y) =
+       [ NameGone a' b x y | a' <- shrinkList (const []) a, not (null a') ]
+    ++ [ NameGone a b' x y | b' <- shrinkList (const []) b, not (null b') ]
+    ++ [ NameGone a b x' y | x' <- answer x ] ++ [ NameGone a b x y' | y' <- answer y ]
+    where
+      answer (Answers []) = []
+      answer _            = [Answers []]
+
+-- | A name error is the name's: when one record type's lookup comes to one
+-- and the other's fails for the moment, the addresses last known under the
+-- other type leave the index as well. An answer under the other type, an
+-- empty one too, stands, and with no name error a failed type keeps what
+-- was known.
+prop_name_error_forgets_name :: NameGone -> Property
+prop_name_error_forgets_name ng@(NameGone v4 v6 a aaaa) =
+    counterexample (show ng)
+  . cover 10 (a == NoName && aaaa == TimesOut) "A a name error, AAAA timed out"
+  . cover 10 (a == TimesOut && aaaa == NoName) "AAAA a name error, A timed out"
+  . cover 10 (a == TimesOut && aaaa == TimesOut) "both timed out"
+  . cover 5  (timedOutBesideAnswer) "one timed out, the other answered"
+  $ map fst observed === expectedIndices wideCaps phases
+  where
+    phase dns ty = Phase { phPools = Just [ (1, Named 1 3001 :| []) ], phDns = dns, phSrv = Map.empty,
+                           phTransient = Set.empty, phSrvTransient = Set.empty,
+                           phTypeTransient = ty }
+    records k (Answers ips) = [ (k, ips) ]
+    records _ _             = []
+    phases = [ phase (Map.fromList [ (1, v4), (-1, v6) ]) Set.empty
+             , phase (Map.fromList (records 1 a ++ records (-1) aaaa))
+                     (Set.fromList ([ 1 | a == TimesOut ] ++ [ -1 | aaaa == TimesOut ])) ]
+    (observed, _) = runSchedule (Schedule phases)
+    timedOutBesideAnswer = case (a, aaaa) of
+      (TimesOut, Answers _) -> True
+      (Answers _, TimesOut) -> True
+      _                     -> False
+
 -- | An answer replaces what was known of its name the moment it comes, not
 -- at the end of the poll: a name whose address changed between polls has
 -- its new address in the index and not its old one while a slow name's
@@ -647,7 +720,7 @@ prop_answer_replaces =
         slowName = 6
         pools = Just [ (1, Named 1 3001 :| []), (1, Named slowName 3001 :| []) ]
         phase dns = Phase { phPools = pools, phDns = dns, phSrv = Map.empty,
-                            phTransient = Set.empty, phSrvTransient = Set.empty }
+                            phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         addr ip = IP.toSockAddr (IP.IPv4 ip, 0)
         (atB, later) = runSimOrThrow $ do
           Harness { hApply, hAllowances, hThread } <- newHarness wideCaps (\n -> if n == slowName then 20 else 0) 1 1
@@ -702,7 +775,7 @@ prop_off_ends_poll (OffDuringPoll slows off) =
     let nms = [1 .. length slows]
         phase = Phase { phPools = Just [ (1, Named n 3001 :| []) | n <- nms ],
                         phDns = Map.fromList (zip [1 .. 6] (map (: []) ips)),
-                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         slow n = fromIntegral (slows !! (n - 1))
         simTrace = runSimTrace sim
         (before, askedAtOff, soonAfter, askedLater, later, out, traces) =
@@ -772,7 +845,7 @@ prop_off_races bound (OffRace pools off) =
     let phase = Phase { phPools = Just (zip [1 ..] pools),
                         phDns = Map.fromList (zip [1 .. 4] (map (: []) ips)),
                         phSrv = Map.singleton 1 [Target (Just 4) 0 1 3001],
-                        phTransient = Set.empty, phSrvTransient = Set.empty }
+                        phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         sim :: IOSim s (Map SockAddr [Int])
         sim = do
           exploreRaces
@@ -825,7 +898,7 @@ prop_off_and_on (OffOn (OffDuringPoll slows off) back linger) =
     let nms = [1 .. length slows]
         phase = Phase { phPools = Just [ (1, Named n 3001 :| []) | n <- nms ],
                         phDns = Map.fromList (zip [1 .. 6] (map (: []) ips)),
-                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+                        phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         slow n = fromIntegral (slows !! (n - 1))
         (orphans, out, final, buckets) = runSimOrThrow $ do
           Harness { hApply, hAllowances, hThread, hInFlight, hLinger }
@@ -883,7 +956,7 @@ prop_ended_polls_bounded (EndedPolls n settle) =
   forAll (vectorOf 6 genIPv4 `suchThat` (\ips -> Set.size (Set.fromList ips) == 6)) $ \ips ->
     let dns = Map.fromList (zip [1 .. 6] (map (: []) ips))
         phase relays = Phase { phPools = Just [ (1, relays) ], phDns = dns, phSrv = Map.empty,
-                               phTransient = Set.empty, phSrvTransient = Set.empty }
+                               phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         addr i = IP.toSockAddr (IP.IPv4 (ips !! (i - 1)), 0)
         slow i = if i == 6 then 100 else 1
         final = runSimOrThrow $ do
@@ -926,7 +999,7 @@ prop_same_answer_no_write =
     let nms  = [1 .. length agains]
         pools  = Just [ (1, Named n 3001 :| []) | n <- nms ]
         first  = Phase { phPools = pools, phDns = Map.fromList [ (n, [ips !! (n - 1)]) | n <- nms ],
-                         phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty }
+                         phSrv = Map.empty, phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
         second = first { phDns = Map.fromList [ (n, [ips !! (if a == Moved then n + 5 else n - 1)])
                                               | (n, a) <- zip nms agains, a /= Gone ],
                          phTransient = Set.fromList [ n | (n, Transient) <- zip nms agains ] }
@@ -1079,7 +1152,7 @@ prop_answers_outlive_a_throw AnswerThenThrow { atName, atOld, atNew, atOther, at
     key ip = IP.toSockAddr (IP.IPv4 ip, 0)
     pools  = Just [ (atStake, NonEmpty.fromList [Named atName 3001, Named 6 3001]) ]
     phase dns transient = Phase { phPools = pools, phDns = dns, phSrv = Map.empty,
-                                  phTransient = transient, phSrvTransient = Set.empty }
+                                  phTransient = transient, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
     initial = phase (Map.fromList [(atName, [atOld]), (6, [atOther])]) Set.empty
     failing = phase (Map.fromList [(atName, [atNew]), (6, [atOther])]) Set.empty
     final  = phase (Map.fromList [(atName, [atNew]), (6, [atLater])]) (Set.singleton atName)
@@ -1172,7 +1245,7 @@ prop_caps CapsCase { ccCaps = caps@Caps { cRelays, cAddresses, cEntries }, ccPoo
             | (i, (idx, got, pol), ex, (want, pw)) <- zip4 [0 :: Int ..] observed expected (zip lookups polled) ]
   where
     phases   = [ Phase { phPools = Just ccPools, phDns = ips, phSrv = srv,
-                         phTransient = Set.empty, phSrvTransient = Set.empty }
+                         phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
                | (ips, srv) <- ccDns ]
     expected = expectedIndices caps phases
     -- the lookups each poll makes: the services among a pool's first
@@ -1277,7 +1350,7 @@ prop_rounds_keep_every_pool Crowd { crLarge, crSmall, crDns } =
     pools  = [ (w, fmap (`Named` 3001) ns) | (w, ns) <- crLarge ]
           ++ [ (w, Literal ip 3001 :| []) | (w, ip) <- crSmall ]
     phase  = Phase { phPools = Just pools, phDns = crDns, phSrv = Map.empty,
-                     phTransient = Set.empty, phSrvTransient = Set.empty }
+                     phTransient = Set.empty, phSrvTransient = Set.empty, phTypeTransient = Set.empty }
     listed = [0 .. Map.size (expectedBig phase) - 1]
     -- the distinct addresses of all pools, the budget that no longer binds
     everything = Map.size (snd (pollPhase wideCaps (Memory Map.empty Map.empty) phase))

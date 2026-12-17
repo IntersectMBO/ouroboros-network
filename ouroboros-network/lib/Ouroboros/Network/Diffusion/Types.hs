@@ -66,7 +66,7 @@ import Data.Maybe.Strict
 import Data.Set (Set)
 import Data.Typeable (Typeable)
 import Data.Void (Void)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import System.Random (StdGen)
 
 import Network.Mux qualified as Mx
@@ -496,9 +496,10 @@ data Arguments extraState extraDebugState extraFlags extraPeers
   , daEgressPoolKey :: ntnAddr -> ntnAddr
 
     -- | The bytes the chain has freshly announced, a monotone count from
-    -- consensus that refills the egress credit buckets
+    -- consensus over the node's whole run, which refills the egress credit
+    -- buckets
     --
-  , daFreshBytes :: STM m Int
+  , daFreshBytes :: STM m Word64
 
     -- | The most bytes one announcement can carry under the chain's current
     -- parameters, from consensus: the block body plus, where the chain has

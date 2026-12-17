@@ -8391,8 +8391,16 @@ prop_lanes_write_in_turn (LaneWrites msgs ms bad) =
       runningVar <- newTVarIO (0 :: Int, 0 :: Int)    -- writing now, and the most at once
       startedVar <- newTVarIO (0 :: Int)
       failedVar  <- newTVarIO Nothing
+      -- the times a lane came to the gate, its batch in hand, while another
+      -- lane's write ran: a lane's own loop is at its write then, not here
+      waitedVar  <- newTVarIO (0 :: Int)
       let base = queueChannelAsBearer laneSduSize QueueChannel { writeQueue = w, readQueue = r }
           bearer = base {
+            Mx.awaitWritable = \tr to -> do
+              atomically $ do
+                (n, _) <- readTVar runningVar
+                when (n > 0) $ modifyTVar waitedVar (+ 1)
+              Mx.awaitWritable base tr to,
             Mx.writeMany = \_ _ _ -> do
               k <- atomically $ do
                 modifyTVar runningVar (\(n, m) -> (n + 1, max m (n + 1)))
@@ -8429,7 +8437,8 @@ prop_lanes_write_in_turn (LaneWrites msgs ms bad) =
         (_, m) <- readTVarIO runningVar
         k      <- readTVarIO startedVar
         f      <- readTVarIO failedVar
-        return (m, k, f, if k >= 2 && length (filter (not . null) msgs) >= 2 then 1 else 0 :: Int)
+        waits  <- readTVarIO waitedVar
+        return (m, k, f, waits)
 
 -- | The SDU size the lane tests' bearers are built with: the socket
 -- bearer's, not the queue bearer's default.
@@ -8953,7 +8962,9 @@ prop_mux_egress_head_torn_down :: HeadKill -> Property
 prop_mux_egress_head_torn_down hk@HeadKill { hkRate, hkMuxes, hkBatches, hkAt, hkHow } =
     counterexample (show hk) $
     tabulate "tear-down" [show hkHow] $
-      runSimOrThrow run === Just (hkMuxes - 1)
+      -- every other client has all of its bulk, and none of them failed
+      fmap (map (either (Left . show) Right)) (runSimOrThrow run)
+        === Just (replicate (hkMuxes - 1) (Right bulk))
   where
     bulk     = hkBatches * laneBatch
     batch    = fromIntegral laneBatch :: Double
@@ -8962,7 +8973,7 @@ prop_mux_egress_head_torn_down hk@HeadKill { hkRate, hkMuxes, hkBatches, hkAt, h
     -- everyone's bulk at the budget rate, twice over, the 2 s drain, a margin
     deadline = realToFrac (2 * fromIntegral (hkMuxes * hkBatches) * batch / hkRate) + 5
 
-    run :: IOSim s (Maybe Int)
+    run :: IOSim s (Maybe [Either SomeException Int])
     run = do
       budget <- Bucket.newBucket hkRate (2 * laneBatch) Nothing
       let policy = Mx.EgressPolicy { Mx.egressBudget = budget, Mx.egressSlice = Nothing,
@@ -8986,7 +8997,7 @@ prop_mux_egress_head_torn_down hk@HeadKill { hkRate, hkMuxes, hkBatches, hkAt, h
                     StopMux   -> Mx.stop victimMux
                     CancelRun -> cancel victimA
              timeout deadline $
-               length <$> mapM (\(_, _, done) -> atomically done) others
+               mapM (\(_, _, done) -> atomically done) others
 
 -- | A demoted peer's last message: a protocol sends it and completes while
 -- the budget is busy with another connection's bulk, so the muxer holds the
@@ -9123,18 +9134,19 @@ headKillServer n chan = do
     chunksOf8k m | m <= 0    = []
                  | otherwise = min 8192 m : chunksOf8k (m - 8192)
 
--- | Ask, then read until @n@ bytes have arrived.
-headKillClient :: Int -> Mx.ByteChannel (IOSim s) -> IOSim s ((), Maybe BL.ByteString)
+-- | Ask, then read until @n@ bytes have arrived or the channel ends; the
+-- bytes that arrived.
+headKillClient :: Int -> Mx.ByteChannel (IOSim s) -> IOSim s (Int, Maybe BL.ByteString)
 headKillClient n chan = do
     Mx.send chan (BL8.pack "req")
-    let go m | m <= 0    = return ()
+    let go m | m >= n    = return m
              | otherwise = do
                  mbs <- Mx.recv chan
                  case mbs of
-                      Nothing -> return ()
-                      Just bs -> go (m - fromIntegral (BL.length bs))
-    go n
-    return ((), Nothing)
+                      Nothing -> return m
+                      Just bs -> go (m + fromIntegral (BL.length bs))
+    got <- go 0
+    return (got, Nothing)
 
 --
 -- Egress counters

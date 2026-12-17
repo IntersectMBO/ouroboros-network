@@ -59,12 +59,14 @@ import Network.Mux (ChargeSink, MiniProtocolNum, Rank (..), Rotation (..),
 
 import Ouroboros.Network.PeerSelection.RelayAccessPoint (RelayAccessPoint)
 
--- | Bytes of fresh need announced so far: a monotone reading.
-newtype Fresh = Fresh { unFresh :: Int }
+-- | Bytes of fresh need announced so far: a monotone reading, a count
+-- over the node's whole run.
+newtype Fresh = Fresh { unFresh :: Word64 }
   deriving (Eq, Ord, Show)
 
--- | Bytes charged to one bucket.
-newtype Charged = Charged { unCharged :: Int }
+-- | Bytes charged to one bucket: a total that follows κ·fresh, so as wide
+-- as that grows.
+newtype Charged = Charged { unCharged :: Integer }
   deriving (Eq, Ord, Show)
 
 -- | The allowance's one parameter: the most fresh bytes one object can
@@ -73,18 +75,20 @@ newtype Charged = Charged { unCharged :: Int }
 newtype Allowance = Allowance { alFreshMax :: Int }
   deriving (Eq, Show)
 
--- | κ · fresh with κ = 3/2, rounded down.
-kappa :: Fresh -> Int
-kappa (Fresh f) = (3 * f) `div` 2
+-- | κ · fresh with κ = 3/2, rounded down. Over the whole count, so
+-- without a bound.
+kappa :: Fresh -> Integer
+kappa (Fresh f) = (3 * toInteger f) `div` 2
 
 -- | What a bucket holds at most: two fresh objects' worth of refill.
 capacity :: Allowance -> Int
-capacity Allowance { alFreshMax } = 2 * kappa (Fresh alFreshMax)
+capacity Allowance { alFreshMax } =
+  fromInteger (min (toInteger (maxBound :: Int)) (2 * kappa (Fresh (fromIntegral (max 0 alFreshMax)))))
 
 -- | The bucket's credit: what κ·fresh has granted less what was charged,
 -- never above the capacity and never below zero.
 credit :: Allowance -> Fresh -> Charged -> Int
-credit al fresh (Charged c) = max 0 (min (capacity al) (kappa fresh - c))
+credit al fresh (Charged c) = fromInteger (max 0 (min (toInteger (capacity al)) (kappa fresh - c)))
 
 -- | Charge bytes while the credit is positive. The charged total is first
 -- lifted to at least κ·fresh − C, which is what "the bucket holds at most C"
@@ -93,7 +97,7 @@ credit al fresh (Charged c) = max 0 (min (capacity al) (kappa fresh - c))
 -- rest runs up no debt.
 charge :: Allowance -> Fresh -> Int -> Charged -> Charged
 charge al fresh n ch@(Charged c)
-  | credit al fresh ch > 0 = Charged (max c (kappa fresh - capacity al) + n)
+  | credit al fresh ch > 0 = Charged (max c (kappa fresh - toInteger (capacity al)) + toInteger n)
   | otherwise              = ch
 
 -- | An empty bucket at this reading: zero credit now, filling from here at

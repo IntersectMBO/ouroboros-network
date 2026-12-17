@@ -25,6 +25,7 @@ module Cardano.Network.Diffusion.Types
 
 import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Tracer (Tracer)
+import Data.Word (Word64)
 import Network.Socket (Socket)
 
 import Cardano.Network.ConsensusMode as Reexports (ConsensusMode (..))
@@ -87,7 +88,7 @@ data CardanoConsensusArguments ntnAddr m =
     -- `readUseBootstrapPeers` is created in `cardano-node`, then passed to
     -- consensus through `RunNodeArgs`, from which it is passed to diffusion.
 
-    freshBytes             :: STM m Int,
+    freshBytes             :: STM m Word64,
     -- ^ the bytes the chain has freshly announced, counted by consensus; the
     -- egress credit buckets refill from it (see `Diffusion.daFreshBytes`)
 

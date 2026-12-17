@@ -59,6 +59,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Void (Void)
+import Data.Word (Word64)
 import Network.DNS (Domain, TYPE)
 import System.Random (StdGen, splitGen)
 
@@ -274,7 +275,7 @@ run blockGeneratorArgs ni na
         -- the maxima of an 88 kB block, a 37 kB list and a 1 MiB closure
         -- announced once in twenty slots, the reading the node used before
         -- consensus counted announcements
-        freshVar <- newTVarIO (0 :: Int)
+        freshVar <- newTVarIO (0 :: Word64)
 
         let -- diffusion interfaces
             interfaces :: Diffusion.Interfaces (NtNFD m) NtNAddr
@@ -357,7 +358,7 @@ run blockGeneratorArgs ni na
                               Nothing -> return ()
                               Just _  -> forever $ do
                                 threadDelay 1
-                                atomically (modifyTVar freshVar (+ testFreshBytesPerSecond))
+                                atomically (modifyTVar freshVar (+ fromIntegral testFreshBytesPerSecond))
         withAsync freshClock $ \_freshClock ->
          withAsync
            (Diffusion.runM interfaces

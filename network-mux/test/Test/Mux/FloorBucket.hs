@@ -305,17 +305,57 @@ window = frDuration
 -- Laws
 --
 
--- | Everything granted, by any lane, is within the budget's rate times the
--- elapsed time, one capacity to start full, and one batch the floor may be
--- in debt by.
-prop_ceiling :: FloorRun -> Property
-prop_ceiling fr =
-  let (gs, _) = runFloor True fr
-      granted = sum (map gBytes gs)
-      elapsed = realToFrac (endTime fr `diffTime` Time 0) :: Double
-      bound   = frRate fr * elapsed + fromIntegral (frCapacity fr) + fromIntegral (maxBatch fr)
-  in counterexample ("granted " ++ show granted ++ " bound " ++ show bound)
-   $ fromIntegral granted <= bound
+-- | A run for the ceiling: bearers of any tier, each with a batch of its
+-- own up to the capacity, and whole-capacity saturators or none, so the
+-- budget is at times dry with the floor full and at times never short.
+data CeilingRun = CeilingRun Bool FloorRun
+  deriving Show
+
+instance Arbitrary CeilingRun where
+  arbitrary = do
+    rate    <- choose (1e5, 2e6)
+    cap     <- elements [4096, 16384, 65536, 131072, 262144]
+    percent <- choose (5, 30)
+    dur     <- fromIntegral <$> choose (1, 2 :: Int)
+    nSat    <- frequency [ (2, pure 0), (1, choose (1, 3)) ]
+    satTier <- choose (0, 4)
+    n       <- choose (1, 6)
+    bs      <- vectorOf n ((,) <$> choose (0, 4) <*> frequency [ (3, choose (cap `div` 64, cap `div` 4)), (1, choose (cap `div` 8, cap)) ])
+    starts  <- genStarts (nSat + n)
+    floored <- frequency [ (4, pure True), (1, pure False) ]
+    let bearers = zipWith ($) (replicate nSat (FBearer satTier cap) ++ [ FBearer t b | (t, b) <- bs ]) starts
+    return $ CeilingRun floored
+      FloorRun { frRate = rate, frCapacity = cap, frPercent = percent, frDuration = dur,
+                 frRotation = Nothing, frBearers = bearers, frDirect = [] }
+  shrink (CeilingRun floored fr@FloorRun { frBearers, frDuration }) =
+       [ CeilingRun floored fr { frBearers = bs } | bs <- shrinkList (const []) frBearers, not (null bs) ]
+    ++ [ CeilingRun floored fr { frDuration = 1 } | frDuration > 1 ]
+
+-- | Everything granted by any instant is within the budget's rate times the
+-- time so far and one capacity, the budget starting full; and, with a floor,
+-- one capacity more: the floor's bucket has the budget's capacity and lends
+-- what it holds while the budget is dry, on the budget's credit, which the
+-- budget then repays by granting nothing of its own.
+prop_ceiling :: CeilingRun -> Property
+prop_ceiling (CeilingRun floored fr) =
+  let (gs, _) = runFloor floored fr
+      cap     = fromIntegral (frCapacity fr) :: Double
+      debt    = if floored then cap else 0
+      sofar   = drop 1 (scanl (+) 0 (map gBytes gs))
+      over    = [ (gAt g, granted, bound)
+                | (g, granted) <- zip gs sofar
+                , let bound = frRate fr * realToFrac (gAt g `diffTime` Time 0) + cap + debt
+                , fromIntegral granted > bound ]
+      lent    = sum [ gBytes g | g <- gs, gSource g == FromFloor ]
+      -- granted past what a budget alone could have, at some instant
+      borrowed = or [ fromIntegral granted > frRate fr * realToFrac (gAt g `diffTime` Time 0) + cap
+                    | (g, granted) <- zip gs sofar ]
+  in checkCoverage
+   . cover 10 (floored && lent > 0) "the floor lent"
+   . cover 5  borrowed "more granted than a budget alone holds"
+   . cover 5  (not floored) "no floor"
+   . counterexample ("first over the bound (at, granted, bound): " ++ show (take 1 over))
+   $ null over
 
 -- | Only tiers 1 to 3 are served by the floor, over every rank a bearer can
 -- hold: the run's non-saturators are re-ranked, some to the unranked (255,

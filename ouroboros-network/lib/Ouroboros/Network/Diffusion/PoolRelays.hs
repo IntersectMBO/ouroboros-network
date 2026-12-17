@@ -413,6 +413,10 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
           byPool               = poolEntries entries
           contrib0             = contributionsOf entries (knIPs kn1)
       contribVar <- newTVarIO contrib0
+      turnVar    <- newTVarIO False
+      let inTurn :: m a -> m a
+          inTurn = bracket_ (atomically $ readTVar turnVar >>= check . not >> writeTVar turnVar True)
+                            (atomically $ writeTVar turnVar False)
       atomically $ do
         modifyTVar cutVar (+ cutRelays)
         ok <- live
@@ -422,14 +426,24 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
       withResolver $ \resolver ->
         lookups live
                 [ do rs <- dnsLookupIPs acts DNSPoolRelay d conf resolver
-                     atomically $ do
-                       mapM_ (count . snd) rs
-                       kn <- readTVar knownVar
-                       -- an answer cut to the smallest addresses a name
-                       -- may hold per type
-                       let step (m, n, o) (ty, r) =
+                     -- one answer at a time: what it changes is worked out
+                     -- from what the workers alone write, outside the
+                     -- transaction that publishes it, which then cannot
+                     -- be run again for the other worker's answer
+                     inTurn $ do
+                       kn      <- readTVarIO knownVar
+                       contrib <- readTVarIO contribVar
+                       -- a name error is the name's, not the record
+                       -- type's: with one, a type that failed otherwise
+                       -- keeps nothing either
+                       let gone = or [ definitive e | (_, Left e) <- rs ]
+                           -- an answer cut to the smallest addresses a name
+                           -- may hold per type
+                           step (m, n, o) (ty, r) =
                              let full       = Set.fromList . map fst <$> r
-                                 (m', kept) = learn (d, ty) (Set.take prMaxAddresses <$> full) m
+                                 (m', kept)
+                                   | gone, Left _ <- r = (Map.delete (d, ty) m, False)
+                                   | otherwise = learn (d, ty) (Set.take prMaxAddresses <$> full) m
                                  cut        = either (const 0) (\s -> max 0 (Set.size s - prMaxAddresses)) full
                              in (m', if kept then n + 1 else n, o + cut)
                            (ips, held, over) = List.foldl' step (knIPs kn, 0, 0) rs
@@ -445,21 +459,26 @@ poolRelaysThread PoolRelaysArgs { .. } allowances =
                            -- alone
                            same = and [ Map.lookup (d, ty) ips == Map.lookup (d, ty) (knIPs kn)
                                       | (ty, _) <- rs ]
-                       writeTVar knownVar kn { knIPs = ips }
-                       modifyTVar heldVar (+ held)
-                       modifyTVar cutVar (+ over)
-                       ok <- live
-                       when (ok && not same) $ do
-                         contrib <- readTVar contribVar
-                         let contrib' = addRoutes after (dropRoutes before contrib)
-                         writeTVar contribVar contrib'
-                         -- the entries of what the answer touched, and of
-                         -- what crossed the budget's edge either way: each
-                         -- route dropped or added moves one rank entry at most
-                         let touched = Set.fromList (map fst (before ++ after))
-                         patchIndex allowances
-                           [ (a, entryOf contrib' a)
-                           | a <- Set.toList (touched `Set.union` crossed (length before + length after) contrib contrib') ]
+                           contrib' = addRoutes after (dropRoutes before contrib)
+                           -- the entries of what the answer touched, and of
+                           -- what crossed the budget's edge either way: each
+                           -- route dropped or added moves one rank entry at most
+                           touched = Set.fromList (map fst (before ++ after))
+                           patch
+                             | same      = []
+                             | otherwise =
+                                 [ (a, entryOf contrib' a)
+                                 | a <- Set.toList (touched `Set.union` crossed (length before + length after) contrib contrib') ]
+                           !_ = List.foldl' (\() (a, e) -> a `seq` e `seq` ()) () patch
+                       atomically $ do
+                         mapM_ (count . snd) rs
+                         writeTVar knownVar kn { knIPs = ips }
+                         modifyTVar heldVar (+ held)
+                         modifyTVar cutVar (+ over)
+                         ok <- live
+                         when (ok && not same) $ do
+                           writeTVar contribVar contrib'
+                           patchIndex allowances patch
                 | d <- byPosition refs ]
       known   <- prune pools <$> readTVarIO knownVar
       contrib <- readTVarIO contribVar

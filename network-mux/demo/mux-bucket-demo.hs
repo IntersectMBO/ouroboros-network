@@ -259,7 +259,13 @@ main = do
                 \egress is unscheduled or shaped by one token bucket gated on socket \
                 \writability, optionally with TCP_NOTSENT_LOWAT." )
   case cmd of
+       -- arrival order gives each connection a rank of its own, and there
+       -- are 256
+       ServerCmd o | Arrival <- soOrder o, soPeers o > 256 ->
+         throwIO (userError "--order arrival serves 256 peers at most: a rank each")
        ServerCmd o -> server o
+       ClientCmd o | coStall o < 0 || coStall o > coPeers o ->
+         throwIO (userError "--stall is a number of the peers: from 0 to --peers")
        ClientCmd o -> client o
 
 --
@@ -621,8 +627,15 @@ client opts = withIOManager $ \ioManager -> do
     return (t, b)
   let peer i | i < coStall opts = stalledPeer opts barrier
              | otherwise        = muxPeer opts barrier done txVar
-  peersA <- forM [0 .. coPeers opts - 1] $ \i ->
+  -- the stalled peers are the first the server accepts, as it ranks by
+  -- arrival: each is connected before the next, and all before the rest,
+  -- which connect together
+  stalledA <- forM [0 .. min (coStall opts) (coPeers opts) - 1] $ \i -> do
+    sock <- connectTo ioManager addr
+    async $ peer i sock `finally` closeQuietly sock
+  othersA <- forM [coStall opts .. coPeers opts - 1] $ \i ->
     async $ bracket (connectTo ioManager addr) closeQuietly (peer i)
+  let peersA = stalledA ++ othersA
   -- a peer that fails before the barrier would leave it waiting for ever
   mapM_ link peersA
   t0 <- release

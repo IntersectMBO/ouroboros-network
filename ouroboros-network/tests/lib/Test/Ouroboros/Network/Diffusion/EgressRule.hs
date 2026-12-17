@@ -160,10 +160,10 @@ instance Arbitrary Case where
 model :: Case -> ([(Standing, Rank)], [Charged], Int)
 model c@Case { cStanding, cPools, cUncharged, cQuota, cLock, cStart, cOps } =
     let (observed, (pools, own)) =
-          go cStanding (map Charged cPools) Nothing (fullQuota cQuota (at cStart)) cOps
+          go cStanding (map (Charged . toInteger) cPools) Nothing (fullQuota cQuota (at cStart)) cOps
         -- the probe opens the own bucket if no query did
         own' = fromMaybe (error "past the lock") (openAt (probeAt c) own)
-    in (observed, pools, runIdentity (leastReading (\f -> pure (credit allowance (Fresh f) own' > 0))))
+    in (observed, pools, runIdentity (leastReading (\f -> pure (credit allowance (Fresh (fromIntegral f)) own' > 0))))
   where
     matched = not (null cPools)
     -- the lock runs from the connection's start, not the clock's
@@ -244,7 +244,7 @@ run cs@Case { cStanding, cPools, cUncharged, cQuota, cLock, cStart, cOps } = run
     _ <- atomically $ rebuild pa (relaysOf 0 k) index
     buckets0 <- readTVarIO (paBuckets pa)
     forM_ (zip [0 ..] cPools) $ \(i, c) ->
-      atomically $ writeTVar (snd (buckets0 IntMap.! i)) (Charged c)
+      atomically $ writeTVar (snd (buckets0 IntMap.! i)) (Charged (toInteger c))
     standing <- newTVarIO cStanding
     generation <- newTVarIO (0 :: Int)
     (rule, sink) <- mkEgressRule pa (map MiniProtocolNum cUncharged) cQuota key
@@ -271,7 +271,7 @@ run cs@Case { cStanding, cPools, cUncharged, cQuota, cLock, cStart, cOps } = run
       _ <- rule tP
       return ()
     threshold <- leastReading $ \f -> atomically $ do
-      writeTVar reading (Fresh f)
+      writeTVar reading (Fresh (fromIntegral f))
       (== rankOf PartnerTier) <$> rule tP
     return (observed, final, threshold)
 
@@ -528,7 +528,7 @@ prop_quota_tier c@TierCase { rcQuota, rcFresh, rcFirst, rcBurst, rcPeriod, rcRep
                                    (const (return Partner)) (Time 0)
       atomically $ do
         _ <- rule (Time 0)                        -- opens the own bucket, empty
-        writeTVar reading (Fresh (2 * rcFresh))   -- and fills it, for good
+        writeTVar reading (Fresh (fromIntegral (2 * rcFresh)))   -- and fills it, for good
       rs <- forM spends $ \(t, n) -> atomically $ do
         rank <- rule (msAt t)
         sink (msAt t) rank (Map.singleton (MiniProtocolNum 8) n)
@@ -589,7 +589,7 @@ prop_granted_rank c@GrantCase { gcFreshMax, gcNeed, gcPools, gcInitial, gcFinal,
   $ counterexample (show (c, got)) $ got === expected
   where
     al = Allowance gcFreshMax
-    fresh = Fresh (2 * gcFreshMax)
+    fresh = Fresh (fromIntegral (2 * gcFreshMax))
     tierOf s = case s of
       LocalRoot -> LocalRootTier
       Partner   -> PartnerTier
@@ -1053,7 +1053,7 @@ prop_allowance_follows_reading (Positive big) (Positive small0) (Positive extra)
       pa <- newPoolAllowances (readTVar alVar) (readTVar frVar) 0
       (rule, sink) <- mkEgressRule pa [] noQuota key (const (return Other)) (at 0)
       _ <- atomically (rule (at 0))
-      atomically $ writeTVar frVar (Fresh (2 * (big + small)))
+      atomically $ writeTVar frVar (Fresh (fromIntegral (2 * (big + small))))
       r0 <- atomically (rule (at 0))
       a <- atomically $ do
         writeTVar alVar switchTo
@@ -1070,7 +1070,7 @@ prop_allowance_follows_reading (Positive big) (Positive small0) (Positive extra)
       pa <- newPoolAllowances (readTVar alVar) (readTVar frVar) 0
       (rule, sink) <- mkEgressRule pa [] noQuota key (const (return Other)) (at 0)
       _ <- atomically (rule (at 0))
-      atomically $ writeTVar frVar (Fresh (2 * (big + small)))
+      atomically $ writeTVar frVar (Fresh (fromIntegral (2 * (big + small))))
       r0 <- atomically (rule (at 0))
       a <- atomically $ do
         writeTVar alVar large
