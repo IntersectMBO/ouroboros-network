@@ -92,7 +92,7 @@ tests = testGroup "Progress adapter"
         prop_cancelledSend
     , testProperty "chunk and await hooks bracket fragmented decoding"
         prop_inputBoundaries
-    , testProperty "empty reads and EOF report no chunk"
+    , testProperty "empty reads report a chunk and EOF reports none"
         prop_emptyReads
     , testProperty "shared byte-span annotations slice the element and retain the full input origin"
         prop_byteSpanAnnotations
@@ -818,14 +818,14 @@ prop_inputBoundaries = once $ within timeLimit $ ioProperty $ do
     observed <- atomically $ readTVar events
     terminals <- atomically $ readTVar terminalTimes
     chunks <- atomically $ readTVar chunkTimes
-    -- Each empty read reports no chunk and is followed by another await.
+    -- Each read, the empty ones too, is reported as a chunk after an await.
     pure $ counterexample (show (observed, terminals, chunks)) $ conjoin
-      [ observed === [ "acquire", "await", "await", "chunk"
-                     , "await", "await", "chunk", "done" ]
+      [ observed === [ "acquire", "await", "chunk", "await", "chunk"
+                     , "await", "chunk", "await", "chunk", "done" ]
         -- The last read takes protection before its timestamp, which is the
         -- reply's receipt.
       , property $ case (chunks, terminals) of
-          ([_, lastRead], [(receipt, completedAt)]) ->
+          ([_, _, _, lastRead], [(receipt, completedAt)]) ->
             lastRead <= receipt && receipt <= completedAt
           _ -> False ]
 
@@ -840,10 +840,10 @@ prop_emptyReads = once $ within timeLimit $ ioProperty $ do
     channel <- fixedInputChannel [BL.empty, BL.empty]
     result <- try $ receiveOne scope 1024 4096 (Just 1) channel
     called <- atomically $ readTVar hooks
-    -- No read is reported as a chunk. An await precedes each read, the two
-    -- empty ones and the EOF, which fails the receive.
+    -- An await precedes each read. The two empty reads are reported as
+    -- chunks; the EOF is not, and fails the receive.
     pure $ counterexample (show (result :: Either SomeException Batch, called)) $ conjoin
-      [ called === ["await", "await", "await", "failed"]
+      [ called === ["await", "chunk", "await", "chunk", "await", "failed"]
       , property $ case result of Left _ -> True; Right _ -> False ]
 
 prop_byteSpanAnnotations :: Property

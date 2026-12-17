@@ -44,7 +44,7 @@ import Ouroboros.Network.Util.ShowProxy
 -- read, before local processing.
 data ChunkObservation = ChunkObservation
   { chunkBytes :: !SizeInBytes
-    -- ^ Nonzero number of bytes in this chunk.
+    -- ^ Number of bytes in this chunk.
   , chunkTime  :: !Time
     -- ^ Original monotonic read-return observation.
   } deriving (Eq, Show)
@@ -69,11 +69,10 @@ data ReceiveScope m = ReceiveScope
     -- the driver is about to read the channel, which may block. Drop any
     -- protection of local decoding, and settle local validation gates, here.
   , receivedChunk   :: m ()
-    -- ^ Received a nonempty chunk from the network, which fits the
-    -- input-chunk bound. Runs before the driver takes the chunk's read time
-    -- and before the decoder sees it, so protection taken here is in place by
-    -- the read time a receipt reports. Never invoked for an empty chunk, nor
-    -- while the channel read is blocked.
+    -- ^ Received a chunk from the network, which fits the input-chunk bound.
+    -- Runs before the driver takes the chunk's read time and before the
+    -- decoder sees it, so protection taken here is in place by the read time
+    -- a receipt reports. Never invoked while the channel read is blocked.
   , receiveComplete :: MessageReceipt -> Bool -> m ()
     -- ^ Accept the terminal boundary and report nonempty trailing input for
     -- the next reply before returning to typed settlement.
@@ -113,9 +112,8 @@ data ObserverState m = ObserverState
     -- chunk bound, so it stays at most that limit plus one chunk, and cannot
     -- overflow 'Word': the trailing input is less than one chunk.
   , lastChunk      :: !(Maybe ChunkObservation)
-    -- ^ The read observation of the chunk the input ends in: the last read,
-    -- or the rest of the chunk the previous reply ended in. 'Nothing' while
-    -- there is no input.
+    -- ^ The read observation of the last read, or of the rest of the chunk
+    -- the previous reply ended in. 'Nothing' before either.
   , currentReceive :: !(Maybe (ReceiveScope m))
     -- ^ Set from the scope's acquisition to the end of its receive.
   }
@@ -250,22 +248,16 @@ progressDriverWithLimits tracer timeoutFn codec sizes times chunkLimit
           modifyTVar observerVar $ \state ->
             state { currentReceive = Just scope }
 
-    -- A chunk the channel returned: unless it is empty, check that it fits
-    -- one physical read, report it to the scope, then take its time and add
-    -- it to the received input, all before the decoder sees it. An empty chunk
-    -- carries no input, so nothing is reported. The driver stops a reply that
+    -- A chunk the channel returned: check that it fits one physical read,
+    -- report it to the scope, then take its time and add it to the received
+    -- input, all before the decoder sees it. The driver stops a reply that
     -- outgrows its size limit before it reads again, so a read adds to at
     -- most that limit.
     recvChunk :: StrictTVar m (ObserverState m)
               -> bytes
               -> ReceiveScope m
               -> m ()
-    recvChunk observerVar chunk scope
-      | chunkLength == 0
-        -- avoid pushing empty `ChunkObservation`
-      = return ()
-
-      | otherwise = do
+    recvChunk observerVar chunk scope = do
         let chunkBytes = toSizeInBytes chunkLength
         unless (chunkLength <= fromSizeInBytes chunkLimit) $
           throwIO (ProgressInputLimit chunkBytes chunkLimit)
