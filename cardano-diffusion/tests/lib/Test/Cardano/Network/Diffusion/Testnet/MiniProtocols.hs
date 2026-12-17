@@ -482,9 +482,9 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                     }
           in do labelThisThread "ChainSyncClient"
                 bracketSyncWithFetchClient (nkFetchClientRegistry nodeKernel)
-                                           (remoteAddress connId) $
-                  bracket (registerClientChains nodeKernel (remoteAddress connId))
-                          (\_ -> unregisterClientChains nodeKernel (remoteAddress connId))
+                                           connId $
+                  bracket (registerClientChains nodeKernel connId)
+                          (\_ -> unregisterClientChains nodeKernel connId)
                           (\chainVar ->
                             runPeerWithLimitsRnd
                               (((prettyShow connId ++) . (" " ++) . show) `contramap` debugTracer)
@@ -521,7 +521,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
     blockFetchInitiator  =
       MiniProtocolCb $
       \  ExpandedInitiatorContext {
-           eicConnectionId   = connId@ConnectionId { remoteAddress },
+           eicConnectionId   = connId,
            eicControlMessage = controlMessageSTM
          }
          channel
@@ -529,7 +529,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
             bracketFetchClient (nkFetchClientRegistry nodeKernel)
                                (nkKeepAliveRegistry nodeKernel)
                                UnversionedProtocol
-                               remoteAddress
+                               connId
                                $ \clientCtx ->
               runPeerWithLimits
                 (((prettyShow connId ++) . (" " ++) . show) `contramap` debugTracer)
@@ -571,7 +571,7 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
     keepAliveInitiator  =
       MiniProtocolCb $
       \  ExpandedInitiatorContext {
-           eicConnectionId   = connId@ConnectionId { remoteAddress },
+           eicConnectionId   = connId,
            eicControlMessage = controlMessageSTM
          }
          channel
@@ -584,16 +584,15 @@ applications debugTracer txSubmissionInboundTracer nodeKernel
                                (keepAliveTimeLimits limits)
                                channel
                                (keepAliveClientPeer $
-                                  keepAliveClient
+                                  keepAliveClientWithRtt
                                     nullTracer
                                     aaKeepAliveStdGen
-                                    controlMessageSTM
-                                    remoteAddress
                                     ctxVar
                                     (KeepAliveInterval aaKeepAliveInterval))
-            bracketKeepAliveClient (nkKeepAliveRegistry nodeKernel)
-                                   remoteAddress
-                                   kacApp
+            bracketKeepAliveClientWithRtt (nkKeepAliveRegistry nodeKernel)
+                                          connId
+                                          controlMessageSTM
+                                          kacApp
 
     keepAliveResponder
       :: MiniProtocolCb (ResponderContext NtNAddr) ByteString m ()
