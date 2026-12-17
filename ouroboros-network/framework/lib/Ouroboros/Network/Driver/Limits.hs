@@ -33,6 +33,8 @@ module Ouroboros.Network.Driver.Limits
   , TraceSendRecv (..)
     -- * Driver utilities
   , driverWithLimits
+  , driverWithLimitsAndObservations
+  , DriverObservation (..)
   , driverWithLimitsRnd
   , annotatedDriverWithLimits
     -- TODO:
@@ -44,6 +46,7 @@ module Ouroboros.Network.Driver.Limits
   ) where
 
 import Data.Bifunctor (first)
+import Data.Foldable (traverse_)
 import Data.Functor.Identity
 import Data.Maybe (fromMaybe)
 import GHC.Stack
@@ -178,6 +181,139 @@ annotatedDriverWithLimits
   -> Channel m bytes
   -> Driver ps pr (Maybe bytes) m
 annotatedDriverWithLimits = mkDriverWithLimits runAnnotatedDecoderWithLimit runAnnotator
+
+
+-- | What 'driverWithLimitsAndObservations' reports to its observation
+-- tracer, at fixed points of each receive and send.
+--
+-- Each receive starts with 'RecvStarting' and ends with 'RecvComplete' or
+-- 'RecvFailed'; 'RecvFailed' also follows a 'RecvComplete' whose observer
+-- throws or is interrupted.  In between, each wait for input is a
+-- 'RecvAwaiting', followed by a 'RecvChunk' for the chunk the channel
+-- returns.  A chunk can be empty.
+--
+-- 'SendReturned' is observed in the sending thread.  In a pipelined peer it
+-- is not ordered with the receive observations, not even with those of the
+-- reply to the same message: the reply can be received before 'send'
+-- returns.
+--
+data DriverObservation ps bytes where
+    -- | 'recvMessage' starts receiving a message in this state.  The decoder
+    -- first gets the input the previous message left over.
+    RecvStarting :: forall ps (st :: ps) bytes.
+                    ActiveState st
+                 => StateToken st
+                 -> DriverObservation ps bytes
+
+    -- | The decoder needs more input: the driver is about to wait for the
+    -- channel.
+    RecvAwaiting :: DriverObservation ps bytes
+
+    -- | The channel returned this chunk, which the decoder has not seen yet.
+    RecvChunk    :: bytes -> DriverObservation ps bytes
+
+    -- | The message was decoded, passed the size limit and was traced.  The
+    -- decoder left this input over, which the next receive's decoder gets
+    -- first.
+    RecvComplete :: Maybe bytes -> DriverObservation ps bytes
+
+    -- | The receive failed with this exception, which the driver rethrows.
+    RecvFailed   :: SomeException -> DriverObservation ps bytes
+
+    -- | The channel's 'send' returned for this message.
+    SendReturned :: AnyMessage ps -> DriverObservation ps bytes
+
+
+-- | 'driverWithLimits' which also reports each receive and send to an
+-- observation tracer: see 'DriverObservation'.
+--
+-- The driver runs the observation tracer synchronously, in its own thread,
+-- without masking asynchronous exceptions.  The failure handler is in place
+-- before 'RecvStarting', so each receive that starts ends in 'RecvComplete'
+-- or 'RecvFailed'.  An asynchronous exception can interrupt any observation,
+-- or come between a read or a send and its observation; a receive it
+-- interrupts ends in 'RecvFailed'.  In a node such an exception closes the
+-- whole connection: the mux stops when any of its mini-protocol threads
+-- fails.  An observer that throws fails the receive or the send; if it
+-- throws on 'RecvFailed', its exception replaces the original one.  An
+-- observation tracer that defers or drops observations loses these
+-- guarantees.
+--
+-- An empty chunk is observed, and decoded, like any other: the decoder asks
+-- for more input, and the driver waits again.
+--
+driverWithLimitsAndObservations
+  :: forall ps (pr :: PeerRole) failure bytes m.
+     ( MonadEvaluate m
+     , ShowProxy ps
+     , forall (st' :: ps) tok. tok ~ StateToken st' => Show tok
+     , MonadCatch m
+     , NFData failure
+     , Show failure
+     )
+  => Tracer m (TraceSendRecv ps)
+  -> Tracer m (DriverObservation ps bytes)
+  -> TimeoutFn m
+  -> Codec ps failure m bytes
+  -> ProtocolSizeLimits ps bytes
+  -> ProtocolTimeLimits ps
+  -> Channel m bytes
+  -> Driver ps pr (Maybe bytes) m
+driverWithLimitsAndObservations tracer observer timeoutFn
+                                codec
+                                sizes times
+                                channel@Channel{send, recv} =
+    Driver { sendMessage   = sendMessageObserved
+           , recvMessage   = recvMessageObserved
+           , initialDState = Nothing
+           }
+  where
+    -- Receive with 'driverWithLimits', over a channel whose reads are
+    -- observed.
+    driver :: Driver ps pr (Maybe bytes) m
+    driver = driverWithLimits tracer timeoutFn codec sizes times
+                              channel { recv = recvObservedChunk }
+      where
+        -- Observe the wait, read the channel, and observe the chunk it
+        -- returns.
+        recvObservedChunk :: m (Maybe bytes)
+        recvObservedChunk = do
+          traceWith observer RecvAwaiting
+          chunk <- recv
+          traverse_ (traceWith observer . RecvChunk) chunk
+          return chunk
+
+    sendMessageObserved
+      :: forall (st :: ps) (st' :: ps).
+         StateTokenI st
+      => ActiveState st
+      => WeHaveAgencyProof pr st
+      -> Message ps st st'
+      -> m ()
+    sendMessageObserved !_ msg = do
+      send (encode codec msg)
+      let msg' = AnyMessage msg
+      traceWith observer (SendReturned msg')
+      traceWith tracer (TraceSendMsg msg')
+
+    recvMessageObserved
+      :: forall (st :: ps).
+         StateTokenI st
+      => ActiveState st
+      => TheyHaveAgencyProof pr st
+      -> Maybe bytes
+      -> m (SomeMessage st, Maybe bytes)
+    recvMessageObserved proof trailing =
+        handle failed $ do
+          traceWith observer (RecvStarting (stateToken @st))
+          result@(_, trailing') <- recvMessage driver proof trailing
+          traceWith observer (RecvComplete trailing')
+          return result
+      where
+        failed :: SomeException -> m (SomeMessage st, Maybe bytes)
+        failed e = do
+          traceWith observer (RecvFailed e)
+          throwIO e
 
 
 mkDriverWithLimitsRnd

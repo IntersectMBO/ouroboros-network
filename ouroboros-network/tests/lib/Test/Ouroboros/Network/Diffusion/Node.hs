@@ -64,6 +64,7 @@ import Network.DNS (Domain, TYPE)
 import System.Random (StdGen, splitGen)
 
 import Ouroboros.Network.CodecCBORTerm
+import Ouroboros.Network.ConnectionId (ConnectionId)
 import Ouroboros.Network.Hashable (mkUnsafeSalt)
 import Ouroboros.Network.Mux (noBindForkPolicy)
 import Ouroboros.Network.Protocol.Handshake (HandshakeArguments (..))
@@ -251,7 +252,8 @@ run :: forall extraState extraDebugState extraAPI
                          NtCAddr NtCVersion NtCVersionData
                          extraState extraDebugState extraFlags
                          extraPeers m
-    -> Tracer m (TraceLabelPeer NtNAddr (TraceFetchClientState BlockHeader))
+    -> Tracer m (TraceLabelPeer (ConnectionId NtNAddr)
+                                (TraceFetchClientState BlockHeader))
     -> Tracer m (TraceTxLogic NtNAddr Int (Tx Int))
     -> (   NodeKernel BlockHeader Block StdGen Int m
         -> StdGen
@@ -406,7 +408,8 @@ run blockGeneratorArgs ni na
         })
 
     blockFetchPolicy :: NodeKernel BlockHeader Block s txid m
-                     -> BlockFetchConsensusInterface NtNAddr BlockHeader Block Block m
+                     -> BlockFetchConsensusInterface (ConnectionId NtNAddr)
+                                                     BlockHeader Block Block m
     blockFetchPolicy nodeKernel =
         BlockFetchConsensusInterface {
           readCandidateChains    = readTVar (nkClientChains nodeKernel)
