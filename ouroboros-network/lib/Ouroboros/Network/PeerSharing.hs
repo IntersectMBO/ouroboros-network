@@ -1,5 +1,12 @@
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE NamedFieldPuns   #-}
+{-# LANGUAGE BangPatterns        #-}
+{-# LANGUAGE DataKinds           #-}
+{-# LANGUAGE FlexibleContexts    #-}
+{-# LANGUAGE NamedFieldPuns      #-}
+{-# LANGUAGE PolyKinds           #-}
+{-# LANGUAGE RankNTypes          #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeFamilies        #-}
+
 
 module Ouroboros.Network.PeerSharing
   ( PeerSharingController
@@ -11,6 +18,7 @@ module Ouroboros.Network.PeerSharing
   , requestPeers
   , PeerSharingAPI (..)
   , newPeerSharingAPI
+  , runPeerSharingClient
     -- * Constants
   , ps_POLICY_PEER_SHARE_STICKY_TIME
   , ps_POLICY_PEER_SHARE_MAX_PEERS
@@ -22,22 +30,35 @@ import Control.Applicative (Alternative)
 import Control.Concurrent.Class.MonadMVar (MVar, MonadMVar (putMVar),
            newEmptyMVar, takeMVar)
 import Control.Concurrent.Class.MonadSTM.Strict
+import Control.DeepSeq (NFData, force)
 import Control.Monad (when)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
+import Control.Tracer (Tracer)
+
 import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Monoid.Synchronisation (FirstToFinish (..), runFirstToFinish)
 import Data.Set qualified as Set
+
+import Network.Mux.Timeout (TimeoutFn)
+import Network.TypedProtocol
+import Network.TypedProtocol.Codec
+import Network.TypedProtocol.Peer qualified as Peer
+import Network.TypedProtocol.Peer.Client (Client)
+
+import Ouroboros.Network.Channel
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
+import Ouroboros.Network.Driver.Limits (driverWithLimits)
+import Ouroboros.Network.Driver.Simple (TraceSendRecv)
 import Ouroboros.Network.Hashable
 import Ouroboros.Network.PeerSelection.Governor.Types (PublicPeerSelectionState,
            availableToShare)
+import Ouroboros.Network.Protocol.Limits
 import Ouroboros.Network.Protocol.PeerSharing.Client (PeerSharingClient (..))
 import Ouroboros.Network.Protocol.PeerSharing.Server (PeerSharingServer (..))
-import Ouroboros.Network.Protocol.PeerSharing.Type (PeerSharingAmount (..),
-           PeerSharingResult (..))
+import Ouroboros.Network.Protocol.PeerSharing.Type
 import System.Random
 
 -- | Request and Result queue for the peer sharing client implementation.
@@ -235,3 +256,58 @@ computePeerSharingPeers PeerSharingAPI{ psPublicPeerSelectionStateVar,
   if null availableToShareSet
      then return []
      else return randomList
+
+
+-- | Special `PeerSharing` execution environment which avoids sending `MsgDone`
+-- if the client hasn't sent any message.
+--
+-- `PeerSharing` client first message might be `MsgDone`, which starts the
+-- remote responder.  If `keep-alive` client terminated before `peer-sharing`,
+-- `keep-alive` will be restarted by its `StartOnDemandAny` policy; it will
+-- then time out and close the connection.
+runPeerSharingClient
+  :: forall addr (st :: PeerSharing addr) bytes failure m a.
+     ( MonadEvaluate m
+     , MonadThrow m
+     , NFData a
+     , NFData failure
+     , Show failure
+     )
+  => Tracer m (TraceSendRecv (PeerSharing addr))
+  -> TimeoutFn m
+  -> Codec (PeerSharing addr) failure m bytes
+  -> ProtocolSizeLimits (PeerSharing addr) bytes
+  -> ProtocolTimeLimits (PeerSharing addr)
+  -> Channel m bytes
+  -> Client (PeerSharing addr) NonPipelined st m a
+  -> m (a, Maybe bytes)
+runPeerSharingClient tracer timeoutFn codec sizeLimits timeLimits channel =
+    go False initialDState
+  where
+    driver :: Driver (PeerSharing addr) AsClient (Maybe bytes) m
+    driver@Driver { initialDState }
+      = driverWithLimits tracer timeoutFn codec sizeLimits timeLimits channel
+
+    go :: forall st'.
+          Bool
+       -> Maybe bytes
+       -> Client (PeerSharing addr) NonPipelined st' m a
+       -> m (a, Maybe bytes)
+    go !started !dstate (Peer.Effect k) = k >>= go started dstate
+
+    go !_started !dstate  (Peer.Done _ x) = do
+      x' <- evaluate (force x)
+      return (x', dstate)
+
+    go !started !dstate  (Peer.Yield refl@ReflClientAgency msg k) = do
+      case msg of
+        MsgDone | not started
+          -> go started dstate k
+
+        _ -> sendMessage driver refl msg
+          >> go True dstate k
+
+    go !started !dstate (Peer.Await refl@ReflServerAgency k) = do
+      (SomeMessage msg, dstate') <- recvMessage driver refl dstate
+      case k msg of
+        k' -> go started dstate' k'

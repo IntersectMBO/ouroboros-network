@@ -1755,6 +1755,15 @@ implementation, which will be waiting for the queue to be filled up to send a
 
 If a peer gets disconnected, it should get unregistered.
 
+\subsubsection{Termination}
+
+A client that has not sent any message SHOULD terminate without sending
+\MsgDone{}.  \MsgDone{} as the first message may start (and terminate) the
+responder.  If the \hyperref[keep-alive-protocol]{keep-alive} client
+terminated before peer-sharing, the keep-alive responder is restarted by its
+\texttt{StartOnDemandAny} policy (used by \texttt{cardano-node}); it then
+times out and the connection is closed.
+
 \subsubsection{Deciding from whom to request peers (and how many)}
 
 First of all, peer-sharing requests should only be issued if:
