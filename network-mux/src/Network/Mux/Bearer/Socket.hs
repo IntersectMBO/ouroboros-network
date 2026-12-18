@@ -175,6 +175,14 @@ socketAsBearer sduSize batchSize readBuffer_m sduTimeout egressInterval sd =
       awaitWritableSocket _ _ = return ()
 #else
       awaitWritableSocket tracer timeout = do
+          -- NOTE: On Windows, threadWaitWrite has several problems:
+          -- * Correctness: threadWaitWrite passes @isSock = 0@ to @fdReady@
+          --   even for sockets, causing @fdReady@ to take the wrong code path.
+          -- * Efficiency: each call occupies an OS thread blocked in a
+          --   foreign call.
+          -- * Cancellation: cancelling the bearer does not interrupt the
+          --   blocking foreign call, potentially leaving an OS thread blocked
+          --   indefinitely.
           r <- timeout sduTimeout $ Socket.withFdSocket sd $ \fd -> threadWaitWrite (Fd fd)
           case r of
                Nothing -> do
