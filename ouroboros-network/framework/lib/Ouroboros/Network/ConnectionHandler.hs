@@ -36,6 +36,7 @@ module Ouroboros.Network.ConnectionHandler
   , MkMuxConnectionHandler (..)
   , MuxConnectionHandler
   , makeConnectionHandler
+  , EgressPolicyRule
   , MuxConnectionManager
   , ConnectionManagerWithExpandedCtx
     -- * tracing
@@ -55,6 +56,7 @@ import Control.Tracer (Tracer, traceWith)
 
 import Data.ByteString.Lazy (ByteString)
 import Data.Map (Map)
+import Data.Map qualified as Map
 import Data.Maybe.Strict
 import Data.Text (Text)
 import Data.Typeable (Typeable)
@@ -62,6 +64,7 @@ import Data.Typeable (Typeable)
 import Network.Mux (Mux)
 import Network.Mux qualified as Mx
 import Network.Mux.Trace
+import Network.Mux.Types (MiniProtocolDir (..), MiniProtocolStatus (..))
 
 import Ouroboros.Network.ConnectionId (ConnectionId (..))
 import Ouroboros.Network.ConnectionManager.Types
@@ -229,6 +232,16 @@ type ConnectionManagerWithExpandedCtx muxMode socket peerAddr extraFlags version
                       (HandlerError versionNumber)
                       m
 
+-- | The egress tier of a peer's connection, asked as its bearer queues: from
+-- the peer's address, the connection's data flow, whether the peer runs a
+-- hot mini-protocol against us at that moment, and the moment itself. With
+-- it, the sink its scheduled bytes are reported to and an action the
+-- connection handler runs once, when the connection ends.
+--
+type EgressPolicyRule m peerAddr =
+       peerAddr -> DataFlow -> STM m Bool
+    -> m (Time -> STM m Mx.Rank, Mx.ChargeSink m, m ())
+
 -- | To be used as `makeConnectionHandler` field of 'ConnectionManagerArguments'.
 --
 -- Note: We need to pass `MiniProtocolBundle` what forces us to have two
@@ -261,6 +274,11 @@ makeConnectionHandler
     -> ForkPolicy peerAddr
     -> Maybe (Mx.Counters m)
     -- ^ Node-wide counters every mux this handler creates is counted in.
+    -> Maybe (Mx.EgressPolicy m, EgressPolicyRule m peerAddr)
+    -- ^ scheduled egress: the policy shared by every connection this
+    -- handler creates, and per connection the rule asked as its bearer
+    -- queues, the sink its scheduled bytes are reported to and what the
+    -- handler runs once when the connection ends
     -> HandshakeArguments (ConnectionId peerAddr) versionNumber versionData m
     -> Versions versionNumber versionData
                 (OuroborosBundle muxMode initiatorCtx responderCtx ByteString m a b)
@@ -270,7 +288,7 @@ makeConnectionHandler
     -> MkMuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr versionNumber versionData ByteString m a b
     -> MuxConnectionHandler muxMode socket initiatorCtx responderCtx peerAddr
                             versionNumber versionData ByteString m a b
-makeConnectionHandler muxTracers forkPolicy muxCounters
+makeConnectionHandler muxTracers forkPolicy muxCounters egress
                       handshakeArguments
                       versionedApplication
                       (mainThreadId, rethrowPolicy) =
@@ -279,16 +297,51 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
       ConnectionHandler . WithInitiatorMode
       $ outboundConnectionHandler (const Unidirectional) NotInResponderMode
     MuxResponderConnectionHandler inboundGovernorMuxTracer ->
+      -- a responder-only node fetches from no one, so no peer is its partner
       ConnectionHandler . WithResponderMode . inboundConnectionHandler (const Unidirectional) $ inboundGovernorMuxTracer
     MuxInitiatorResponderConnectionHandler connectionDataFlow inboundGovernorMuxTracer ->
       ConnectionHandler $ WithInitiatorResponderMode
         (outboundConnectionHandler connectionDataFlow $ InResponderMode (inboundGovernorMuxTracer, connectionDataFlow))
         (inboundConnectionHandler connectionDataFlow inboundGovernorMuxTracer)
   where
-    -- A mux counted in the node-wide counters, when there are any.
+    -- a mux on the node's scheduled egress, ranked by its peer, or a plain
+    -- one, counted in the node-wide counters when there are any; with it,
+    -- what the handler runs when the connection ends, whether or not the mux
+    -- ever ran
     newMux :: forall (mode :: Mx.Mode).
-              Mx.Tracers m -> [Mx.MiniProtocolInfo mode] -> m (Mx.Mux mode m)
-    newMux tracers ptcls = Mx.new tracers muxCounters ptcls
+              Mx.Tracers m -> peerAddr -> DataFlow
+           -> OuroborosBundle mode initiatorCtx responderCtx ByteString m a b
+           -> [Mx.MiniProtocolInfo mode] -> m (Mx.Mux mode m, m ())
+    newMux tracers@TracersI { tracer_ } remoteAddress dataFlow app ptcls =
+      case egress of
+           Nothing -> (\mux -> (mux, return ())) <$> Mx.new tracers muxCounters ptcls
+           Just (policy, egressRuleOf) -> do
+             mux <- Mx.newWithEgress policy tracers muxCounters ptcls
+             -- the rule is kept, not its answer, and asked at every grant
+             -- and, while the bearer waits, at every refresh; whether the
+             -- peer runs a hot mini-protocol against us at that moment, the
+             -- inbound governor's notion of a hot peer, is read off this
+             -- mux, the one place that knows all of them. Any of them, not
+             -- all: the block-fetch responder starts on demand and stays
+             -- unstarted until the peer first fetches from us, however hot
+             -- it is.
+             let hotNums = map miniProtocolNum (withoutProtocolTemperature (withHot app))
+                 hotResponders =
+                   [ status
+                   | ((num, ResponderDir), status)
+                       <- Map.toList (Mx.miniProtocolStateMap mux)
+                   , num `elem` hotNums ]
+                 remoteHot = any (== StatusRunning) <$> sequence hotResponders
+             (rule, sink, release) <- egressRuleOf remoteAddress dataFlow remoteHot
+             -- nothing of the connection is left behind if the rest fails
+             (`onException` release) $ do
+               now  <- getMonotonicTime
+               rank <- atomically $ do
+                 Mx.setEgressRankSource mux rule
+                 Mx.setEgressChargeSink mux sink
+                 rule now
+               traceWith tracer_ (Mx.TraceEgressRank rank)
+               return (mux, release)
 
     -- install classify exception handler
     classifyExceptions :: forall x.
@@ -359,6 +412,9 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
                 traceWith tracer (TrHandshakeClientError err)
 
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
+               -- a failure before the handle is given must still answer the
+               -- one waiting for it
+               (mux, handle, release) <- failing $ do
                 traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
                 controlMessageBundle
                   <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
@@ -381,22 +437,31 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
                                                     Outbound
                                                     (dataFlow agreedOptions)
                                                     app
-                mux <- newMux muxTracers'
-                              mpInfos
+                (mux, release) <- newMux muxTracers' remoteAddress (dataFlow agreedOptions) app
+                                         mpInfos
                 let !handle = Handle {
                         hMux            = mux,
                         hMuxBundle      = app,
                         hControlMessage = controlMessageBundle,
                         hVersionData    = agreedOptions
                       }
-                atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
-                withBuffer \buffer -> do
-                  bearer <- mkMuxBearer sduTimeout socket buffer
-                  unmask $ Mx.run mux bearer
+                return (mux, handle, release)
+               -- the handler is masked from 'newMux' to here, so the
+               -- release is run whatever ends the connection
+               (`finally` release) $ do
+                  atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
+                  withBuffer \buffer -> do
+                    bearer <- mkMuxBearer sduTimeout socket buffer
+                    unmask $ Mx.run mux bearer
 
               Right (HandshakeQueryResult vMap) -> do
                 atomically $ writePromise (Right HandshakeConnectionQuery)
                 traceWith tracer $ TrHandshakeQuery vMap
+          where
+            failing :: m x -> m x
+            failing io = io `catch` \(err :: SomeException) -> do
+              atomically $ writePromise (Left (HandlerError err))
+              throwIO err
 
 
     inboundConnectionHandler
@@ -444,39 +509,53 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
                 atomically $ writePromise (Left (HandleHandshakeServerError err))
                 traceWith tracer (TrHandshakeServerError err)
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
-               traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
-               controlMessageBundle
-                 <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
-                     <$> newTVarIO Continue
-                     <*> newTVarIO Continue
-                     <*> newTVarIO Continue
+               -- a failure before the handle is given must still answer the
+               -- one waiting for it
+               (mux, handle, release) <- failing $ do
+                traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
+                controlMessageBundle
+                  <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
+                      <$> newTVarIO Continue
+                      <*> newTVarIO Continue
+                      <*> newTVarIO Continue
 
-               countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
-               let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
-                                                   Inbound
-                                                   (dataFlow agreedOptions)
-                                                   app
+                countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
+                let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
+                                                    Inbound
+                                                    (dataFlow agreedOptions)
+                                                    app
 
-               mux <- newMux (Mx.tracersWithBearer connectionId muxTracers {
-                               Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
-                             })
-                             mpInfos
+                (mux, release)
+                  <- newMux (Mx.tracersWithBearer connectionId muxTracers {
+                                Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
+                              })
+                            remoteAddress (dataFlow agreedOptions) app
+                            mpInfos
 
-               let !handle = Handle {
-                       hMux            = mux,
-                       hMuxBundle      = app,
-                       hControlMessage = controlMessageBundle,
-                       hVersionData    = agreedOptions
-                     }
-               atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
-               withBuffer \buffer -> do
-                 bearer <- mkMuxBearer sduTimeout socket buffer
-                 unmask $ Mx.run mux bearer
+                let !handle = Handle {
+                        hMux            = mux,
+                        hMuxBundle      = app,
+                        hControlMessage = controlMessageBundle,
+                        hVersionData    = agreedOptions
+                      }
+                return (mux, handle, release)
+               -- the handler is masked from 'newMux' to here, so the release
+               -- is run whatever ends the connection
+               (`finally` release) $ do
+                 atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
+                 withBuffer \buffer -> do
+                   bearer <- mkMuxBearer sduTimeout socket buffer
+                   unmask $ Mx.run mux bearer
               Right (HandshakeQueryResult vMap) -> do
                 atomically $ writePromise (Right HandshakeConnectionQuery)
                 traceWith tracer $ TrHandshakeQuery vMap
                 -- Wait 20s for client to receive response, who should close the connection.
                 threadDelay handshake_QUERY_SHUTDOWN_DELAY
+          where
+            failing :: m x -> m x
+            failing io = io `catch` \(err :: SomeException) -> do
+              atomically $ writePromise (Left (HandlerError err))
+              throwIO err
 
 
 

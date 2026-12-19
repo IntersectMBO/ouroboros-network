@@ -81,6 +81,9 @@ import Ouroboros.Network.ConnectionId
 import Ouroboros.Network.ConnectionManager.Core qualified as CM
 import Ouroboros.Network.ConnectionManager.State qualified as CM
 import Ouroboros.Network.ConnectionManager.Types
+import Ouroboros.Network.Diffusion.EgressStanding (StandingChange (..),
+           StandingClass, StandingCounts (..), TraceEgressStanding (..),
+           countOf)
 import Ouroboros.Network.Diffusion.Policies qualified as Diffusion
 import Ouroboros.Network.ExitPolicy (RepromoteDelay (..))
 import Ouroboros.Network.InboundGovernor qualified as IG
@@ -90,6 +93,8 @@ import Ouroboros.Network.PeerSelection.Governor qualified as Governor
 import Ouroboros.Network.PeerSelection.Governor.Types
 import Ouroboros.Network.PeerSelection.PublicRootPeers qualified as PublicRootPeers
 import Ouroboros.Network.PeerSelection.RootPeersDNS (DNSorIOError (DNSError))
+import Ouroboros.Network.PeerSelection.RootPeersDNS.LocalRootPeers
+           (TraceLocalRootPeers (..))
 import Ouroboros.Network.PeerSelection.State.EstablishedPeers qualified as EstablishedPeers
 import Ouroboros.Network.PeerSelection.State.KnownPeers qualified as KnownPeers
 import Ouroboros.Network.PeerSelection.State.LocalRootPeers qualified as LocalRootPeers
@@ -270,6 +275,26 @@ tests =
                    prop_only_bootstrap_peers_in_fallback_state_iosim
     , testProperty "bootstrap peers timeout"
                    prop_bootstrap_timeout_iosim
+    , testGroup "Egress scheduling"
+      [ testProperty "tx chain integrity"
+                     prop_egress_txSubmission_chainIntegrity
+      , testProperty "no failure"
+                     prop_egress_diffusion_nofail
+      , testProperty "no livelock"
+                     prop_egress_diffusion_nolivelock
+      , testProperty "connection manager valid transitions"
+                     prop_egress_diffusion_cm_valid_transitions
+      , testProperty "inbound governor valid transitions"
+                     prop_egress_diffusion_ig_valid_transitions
+      , testProperty "shrinking never re-runs the same simulation"
+                     prop_egress_shrink
+      , testProperty "local roots are served first"
+                     prop_egress_local_roots_first
+      , testProperty "the standings swept are of the node's connections"
+                     prop_egress_standings
+      , testProperty "the standings swept are of the node's connections, initiator-only nodes among them"
+                     prop_egress_standings_initiator_only
+      ]
     , testGroup "local root diffusion mode"
         [ testProperty "InitiatorOnly"
           (unit_local_root_diffusion_mode InitiatorOnlyDiffusionMode)
@@ -451,7 +476,7 @@ unit_cm_valid_transitions =
       config = defaultTxSubmissionConfigV2
       policy = unsafeMkTxDecisionPolicy config
       ds = DiffusionScript
-            (SimArgs 1 10 policy maxBound)
+            (SimArgs 1 10 policy maxBound Nothing)
             (Script ((Map.empty, ShortDelay) :| [(Map.empty, LongDelay)]))
             [ ( NodeArgs
                   (-2)
@@ -859,10 +884,10 @@ prop_diffusion_mux_counters (MuxCountersInterval interval) ioSimTrace traceNumbe
     -- The bearer sides' counts, matched by position so a kind added to
     -- 'Mux.Failures' fails to compile here rather than go unchecked.
     bearerCounts :: Mux.Failures -> [Word64]
-    bearerCounts (Mux.Failures writeTimeouts writeErrors readTimeouts overruns protocolErrors
-                               readErrors peerClosed otherErrors _miniProtocols) =
-      [ writeTimeouts, writeErrors, readTimeouts, overruns, protocolErrors, readErrors
-      , peerClosed, otherErrors ]
+    bearerCounts (Mux.Failures writeTimeouts gateTimeouts writeErrors readTimeouts overruns
+                               protocolErrors readErrors peerClosed otherErrors _miniProtocols) =
+      [ writeTimeouts, gateTimeouts, writeErrors, readTimeouts, overruns, protocolErrors
+      , readErrors, peerClosed, otherErrors ]
 
     -- The snapshots on either side of each chain-sync initiator start whose
     -- mux and initiator both outlived the later one: the last before the
@@ -963,7 +988,7 @@ unit_connection_manager_trace_coverage =
 
     script@(DiffusionScript _ _ nodes) =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ -- a relay node
           (NodeArgs {
@@ -1093,7 +1118,7 @@ unit_connection_manager_transitions_coverage =
 
     script@(DiffusionScript _ _ nodes) =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ -- a relay node
           (NodeArgs {
@@ -1280,7 +1305,7 @@ prop_txSubmission_allTransactions (ArbTxDecisionPolicy decisionPolicy)
                           IsNotTrustable
       diffScript =
         DiffusionScript
-          (SimArgs 1 10 decisionPolicy outboundVersion)
+          (SimArgs 1 10 decisionPolicy outboundVersion Nothing)
           (singletonTimedScript Map.empty)
           [(NodeArgs
               (-3)
@@ -1487,7 +1512,7 @@ txChainIntegrityDiffScript (ArbTxDecisionPolicy decisionPolicy)
         }
 
   in DiffusionScript
-       (SimArgs 1 10 decisionPolicy outboundVersion)
+       (SimArgs 1 10 decisionPolicy outboundVersion Nothing)
        (singletonTimedScript Map.empty)
        [ ( NodeArgs
              (-1)
@@ -1825,7 +1850,7 @@ txScoreImpairmentDiffScript ScoreImpairmentInput { siiTxCount, siiBDelayMul, sii
         cImpairment = noImpairment { impairBodyDelay = Just cDelay }
 
     in DiffusionScript
-         (SimArgs 1 10 (txScoreImpairmentPolicy siiVersion) siiVersion)
+         (SimArgs 1 10 (txScoreImpairmentPolicy siiVersion) siiVersion Nothing)
          (singletonTimedScript Map.empty)
          [ ( NodeArgs
                (-1)
@@ -2361,7 +2386,7 @@ unit_4177 = prop_inbound_governor_transitions_coverage absNoAttenuation script
 
     script :: DiffusionScript
     script =
-      DiffusionScript (SimArgs 1 10 policy maxBound)
+      DiffusionScript (SimArgs 1 10 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ ( NodeArgs (-6) InitiatorAndResponderDiffusionMode
               (Map.fromList [(RelayAccessDomain "test2" 65_535, DoAdvertisePeer)])
@@ -2994,7 +3019,7 @@ unit_4191 = testWithIOSim prop_diffusion_dns_can_recover long_trace absInfo scri
     policy = unsafeMkTxDecisionPolicy config
     script =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript $
            Map.fromList
              [ (("test2", DNS.A), Left [ (read "810b:4c8a:b3b5:741:8c0c:b437:64cf:1bd9", 300)
@@ -3126,7 +3151,7 @@ prop_connect_failure (AbsIOError ioerr) =
 
     script =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ (NodeArgs {
             naSeed = 0,
@@ -3261,7 +3286,7 @@ prop_accept_failure (AbsIOError ioerr) =
 
     script =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ (NodeArgs {
             naSeed = 0,
@@ -4392,7 +4417,8 @@ async_demotion_network_script =
         saSlot               = secondsToDiffTime 1,
         saQuota              = 5,  -- 5% chance of producing a block
         saTxDecisionPolicy   = unsafeMkTxDecisionPolicy config,
-        saTxOutboundVersion  = maxBound
+        saTxOutboundVersion  = maxBound,
+        saEgress             = Nothing
       }
     peerTargets = Governor.nullPeerSelectionTargets {
       targetNumberOfKnownPeers = 1,
@@ -4964,7 +4990,7 @@ prop_unit_4258 =
       config = defaultTxSubmissionConfigV2
       policy = unsafeMkTxDecisionPolicy config
       diffScript = DiffusionScript
-        (SimArgs 1 10 policy maxBound)
+        (SimArgs 1 10 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [( NodeArgs (-3) InitiatorAndResponderDiffusionMode
              Map.empty
@@ -5075,7 +5101,7 @@ prop_unit_reconnect =
       policy = unsafeMkTxDecisionPolicy config
       diffScript =
         DiffusionScript
-          (SimArgs 1 10 policy maxBound)
+          (SimArgs 1 10 policy maxBound Nothing)
           (singletonTimedScript Map.empty)
           [(NodeArgs
               (-3)
@@ -6271,7 +6297,7 @@ unit_local_root_diffusion_mode diffusionMode =
 
     script =
       DiffusionScript
-        (SimArgs 1 20 policy maxBound)
+        (SimArgs 1 20 policy maxBound Nothing)
         (singletonTimedScript Map.empty)
         [ -- a relay node
           (NodeArgs {
@@ -6615,6 +6641,7 @@ labelDiffusionScript (DiffusionScript args _ nodes) =
               ++ renderSimArgs args)
     . label ("Nº nodes: "
               ++ show (length nodes))
+    . label ("egress: " ++ maybe "off" (const "on") (saEgress args))
     . label ("Nº nodes in InitiatorOnlyDiffusionMode: "
               ++ show (length $ filter ((== InitiatorOnlyDiffusionMode) . naDiffusionMode . fst) nodes))
     -- todo: add label for GenesisMode syncTargets
@@ -6651,3 +6678,357 @@ showBucket size a | a < size
                            , show (a `div` size * size + size)
                            , ")"
                            ]
+
+
+--
+-- Egress scheduling
+--
+-- Every node runs with scheduled egress ('EgressArgs'): a budget and a bucket
+-- small enough for the simulation's traffic to wait, TxSubmission's initiator
+-- on a slice that borrows the budget's idle capacity, and a within-tier order
+-- re-dealt every few minutes. The oracle is what holds without it: timing
+-- changes, but no invariant may break and nothing may stop arriving. A wedged
+-- queue, a lost wake-up or a starved slice shows up as data that never
+-- arrives.
+
+-- | Every tx still reaches the nodes it should, with TxSubmission's
+-- initiator on the slice: once a tx has reached the receiver, the senders'
+-- slice has granted batches iff the configuration gives the slice a share.
+prop_egress_txSubmission_chainIntegrity :: Egress
+                                        -> ArbTxDecisionPolicy
+                                        -> ArbTxSubmissionConfig
+                                        -> ArbTxOutboundVersion
+                                        -> ChainedPeerTxs
+                                        -> Property
+prop_egress_txSubmission_chainIntegrity egress@(Egress egressArgs) argPolicy argConfig argVersion chainedTxs =
+  let diffScript = withEgress egress (txChainIntegrityDiffScript argPolicy argConfig argVersion
+                                                                 chainedTxs)
+      expected   = txChainIntegrityExpected chainedTxs
+      trace      = runSimTrace (diffusionSimulationWithCounters 7 noAttenuation diffScript)
+      evs        = [ (t, n, ev)
+                   | WithTime t (WithName n ev)
+                       <- Trace.toList (withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+                                                                (Trace.take long_trace trace)) ]
+      receiver   = TestAddress (IPAddr (read "0.0.0.0") 0)
+      firstAdded = case [ t | (t, n, DiffusionTxSubmissionInbound _
+                                       (TraceTxInboundAddedToMempool (_ : _) _)) <- evs
+                            , n == receiver ] of
+                     t : _ -> Just t
+                     []    -> Nothing
+      -- each sender's last snapshot of its slice: batches granted so far
+      lastSlice  = Map.fromList [ (n, (t, Mux.scSliceBatches c))
+                                | (t, n, DiffusionMuxCountersTrace (Mux.TraceEgressCounters c)) <- evs
+                                , n /= receiver ]
+      sliceOn    = maybe False ((> 0) . eaSlicePct) egressArgs
+      judged     = case firstAdded of
+                     Just t0 | Map.size lastSlice == 2
+                             , all ((> t0) . fst) lastSlice
+                             -> Just (sum (snd <$> Map.elems lastSlice))
+                     _       -> Nothing in
+  counterexample (show egress) $
+  counterexample ("senders' last slice snapshots: " ++ show lastSlice) $
+  classify (isJust judged && sliceOn) "slice judged, with a share" $
+  classify (isJust judged && not sliceOn) "slice judged, without a share" $
+  (case judged of
+     Nothing                   -> property True
+     Just batches | sliceOn    -> counterexample "the slice granted nothing" (batches > 0)
+                  | otherwise  -> counterexample "a slice without a share" (batches === 0))
+  .&&.
+  checkTxChainIntegrity
+    chainedTxs
+    expected
+    trace
+    long_trace
+
+-- | Scheduled egress ranks a node's local roots first; anyone else starts in
+-- the residual tier, a pool relay with credit, since a pool's buckets are full
+-- as the list is built, or a stranger at rest, since its own bucket is locked
+-- as its connection begins, under any lock.
+prop_egress_local_roots_first :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_local_roots_first bi es =
+  checkCoverage (egressIOSim prop_local_roots_first long_trace bi es)
+
+-- | A connection's mux is ranked 0 iff its peer is one of the node's resolved
+-- local roots, and 2 or 4 otherwise: at setup no peer runs our hot
+-- mini-protocols yet, so none is a partner, and a stranger's own bucket opens
+-- only after its lock, so it is never credited at setup. The handler reads
+-- the roots from the variable the resolver writes; the resolver traces them a
+-- moment after writing, so a rank is judged by the roots traced last before
+-- it or first after it.
+prop_local_roots_first :: SimTrace DiffSimResult -> Int -> Property
+prop_local_roots_first ioSimTrace traceNumber =
+  let events = fmap (\(WithTime t (WithName name b)) -> WithName name (WithTime t b))
+             . withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+             . Trace.take traceNumber
+             $ ioSimTrace
+      ranks  = concatMap nodeRanks (Trace.toList (splitWithNameTrace events))
+      judged = [ r | r@(_, _, _, roots) <- ranks, not (null roots) ]
+  in cover 15 (any (\(_, _, rank, _) -> rank == Mx.Rank 0) judged) "a local root ranked first"
+   . cover 10 (any (\(_, _, rank, _) -> rank == Mx.Rank 2) judged) "a big-ledger relay ranked as a pool"
+   . cover 20 (any (\(_, _, rank, _) -> rank == Mx.Rank 4) judged) "a stranger at rest behind its lock"
+   . classify (length judged < length ranks) "a rank before any roots were traced"
+   . classify (null ranks) "no scheduled connection"
+   $ conjoin
+       [ counterexample (show (node, addr, rank, roots)) $
+           property (or [ rank `elem` ranksOf (addr `Set.member` rs) | rs <- roots ])
+       | (node, addr, rank, roots) <- judged ]
+  where
+    ranksOf isRoot = if isRoot then [Mx.Rank 0] else [Mx.Rank 2, Mx.Rank 4]
+
+    -- one node's ranks, each with the root sets it may be judged by
+    nodeRanks :: [WithName NtNAddr (WithTime DiffusionTestTrace)]
+              -> [(NtNAddr, NtNAddr, Mx.Rank, [Set NtNAddr])]
+    nodeRanks evs =
+      [ (node, addr, rank, [ rs | (_, rs) <- take 1 (reverse earlier) ++ take 1 later ])
+      | (i, WithName node (WithTime _ (DiffusionMuxTrace
+            (Mx.WithBearer ConnectionId { remoteAddress = addr } (Mx.TraceEgressRank rank)))))
+          <- indexed
+      , let (earlier, later) = span ((< i) . fst) groups ]
+      where
+        indexed = zip [0 :: Int ..] evs
+        groups  = [ (i, LocalRootPeers.keysSet (LocalRootPeers.fromGroups gs))
+                  | (i, WithName _ (WithTime _ (DiffusionLocalRootPeerTrace
+                                                  (TraceLocalRootGroups gs)))) <- indexed ]
+
+-- | A node with scheduled egress reports the standings of its connections.
+prop_egress_standings :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_standings bi es =
+  checkCoverage (egressIOSim (prop_standings Set.empty) long_trace bi es)
+
+-- | So does a node that only initiates connections: one of the script's
+-- nodes, the one picked, runs in initiator-only mode.
+prop_egress_standings_initiator_only :: AbsBearerInfo -> EgressScript -> NonNegative Int -> Property
+prop_egress_standings_initiator_only bi es (NonNegative nth) =
+    checkCoverage (testWithIOSim (prop_standings initiatorOnly) long_trace bi script)
+  where
+    DiffusionScript sa dm nodes = egressRun es
+
+    picked :: [(Bool, (NodeArgs, [Command]))]
+    picked = [ (i == nth `mod` length nodes, node) | (i, node) <- zip [0 ..] nodes ]
+
+    script :: DiffusionScript
+    script = DiffusionScript sa dm
+      [ (if only then na { naDiffusionMode = InitiatorOnlyDiffusionMode } else na, cmds)
+      | (only, (na, cmds)) <- picked ]
+
+    initiatorOnly :: Set NtNAddr
+    initiatorOnly = Set.fromList [ naAddr na | (True, (na, _)) <- picked ]
+
+-- | A sweep of a node's connections as the trace has it: its counts, the
+-- times each class was taken and the counts of the pools' connections, the
+-- times taken as of the sweep before, how many connections the connection
+-- manager had with a handler running at some point of the sweep's instant,
+-- and the classes and pools the changes traced up to this sweep give, when
+-- the trace is known to hold all of them.
+data StandingSweep = StandingSweep {
+    swNode     :: NtNAddr,
+    swTime     :: Time,
+    swCounts   :: StandingCounts,
+    swTaken    :: StandingCounts,
+    swPools    :: StandingCounts,
+    swBefore   :: StandingCounts,
+    swLive     :: Int,
+    swReplayed :: Maybe (IntMap.IntMap (StandingClass, Bool))
+  }
+
+-- | Every sweep counts no more connections than the node's connection manager
+-- had between the start of their handshake and their terminating at that
+-- moment, so no connection is counted before its handler runs or stays
+-- counted after it ends; the changes traced so far, replayed, give the
+-- sweep's counts, those of the pools' connections too; a class was taken at
+-- least as often as it is held; and the times taken never fall. Given the
+-- nodes that run in initiator-only mode, some sweep of theirs is to have a
+-- connection, and none a pool's: such a node keeps no pools.
+prop_standings :: Set NtNAddr -> SimTrace DiffSimResult -> Int -> Property
+prop_standings initiatorOnly ioSimTrace traceNumber =
+  let events = fmap (\(WithTime t (WithName name b)) -> WithName name (WithTime t b))
+             . withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+             . Trace.take traceNumber
+             $ ioSimTrace
+      nodes  = map nodeSweeps (Trace.toList (splitWithNameTrace events))
+      sweeps = concatMap snd nodes
+  in cover (need 30) (any ((> 0) . sum . perClass . swCounts) sweeps) "a sweep with a connection"
+   . cover (need 10) (any ((> 0) . stLocalRoot . swCounts) sweeps) "a local root held"
+   . cover (need 10) (any (\sw -> sum (perClass (swTaken sw)) > sum (perClass (swCounts sw))) sweeps)
+                     "a connection ended or changed its class"
+   . cover (need 10) (any (\sw -> sum (perClass (swPools sw)) > 0) sweeps) "a pool's connection held"
+   . cover (need 10) (any (\sw -> sum (perClass (swPools sw)) < sum (perClass (swCounts sw))) sweeps)
+                     "a connection of no pool held"
+   . (if Set.null initiatorOnly
+         then id
+         else cover 10 (any (\sw -> swNode sw `Set.member` initiatorOnly
+                                  && sum (perClass (swCounts sw)) > 0) sweeps)
+                       "an initiator-only node's sweep with a connection")
+   . classify (null sweeps) "no sweep"
+   $ conjoin
+       ( counterexample "changes traced before any counts" (property (all fst nodes))
+       : [ counterexample (show (swNode, swTime, swCounts, swTaken)) $
+                counterexample ("more than the " ++ show swLive ++ " connections")
+                  (property (sum (perClass swCounts) <= swLive))
+           .&&. counterexample "replayed"
+                  (maybe (property True)
+                         (\classes -> (perClass swCounts, perClass swPools)
+                                        === ( [ length (filter ((== c) . fst) (IntMap.elems classes))
+                                              | c <- [minBound .. maxBound] ]
+                                            , [ length (filter (== (c, True)) (IntMap.elems classes))
+                                              | c <- [minBound .. maxBound] ] ))
+                         swReplayed)
+           .&&. counterexample ("more of a pool than held: " ++ show swPools)
+                  (property (and (zipWith (>=) (perClass swCounts) (perClass swPools))))
+           .&&. counterexample ("an initiator-only node's pools: " ++ show swPools)
+                  (property (swNode `Set.notMember` initiatorOnly || all (== 0) (perClass swPools)))
+           .&&. counterexample "held more often than taken"
+                  (property (and (zipWith (>=) (perClass swTaken) (perClass swCounts))))
+           .&&. counterexample "the times taken fell"
+                  (property (and (zipWith (>=) (perClass swTaken) (perClass swBefore))))
+         | StandingSweep { swNode, swTime, swCounts, swTaken, swPools, swBefore, swLive, swReplayed }
+             <- sweeps ] )
+  where
+    -- with an initiator-only node there are fewer connections, and the
+    -- sweeps of that node are what is asked for
+    need :: Double -> Double
+    need p = if Set.null initiatorOnly then p else p / 2
+
+    perClass :: StandingCounts -> [Int]
+    perClass counts = [ countOf c counts | c <- [minBound .. maxBound] ]
+
+    -- one node's sweeps, and whether its changes all follow counts
+    nodeSweeps :: [WithName NtNAddr (WithTime DiffusionTestTrace)] -> (Bool, [StandingSweep])
+    nodeSweeps evs = (all fst perRun, concatMap snd perRun)
+      where
+        perRun = map runSweeps (runsOf evs)
+
+    -- a node's events by its runs, each from its joining the network to its
+    -- being killed or terminating: a node that joins again starts afresh
+    runsOf :: [WithName NtNAddr (WithTime DiffusionTestTrace)]
+           -> [[WithName NtNAddr (WithTime DiffusionTestTrace)]]
+    runsOf evs = case dropWhile (not . joining) evs of
+      []       -> []
+      _ : rest -> let (inRun, later) = break ending rest
+                  in inRun : runsOf later
+      where
+        joining (WithName _ (WithTime _ (DiffusionSimulationTrace TrJoiningNetwork {}))) = True
+        joining _                                                                       = False
+        ending (WithName _ (WithTime _ (DiffusionSimulationTrace TrKillingNode))) = True
+        ending (WithName _ (WithTime _ (DiffusionSimulationTrace TrTerminated)))  = True
+        ending _                                                                  = False
+
+    runSweeps :: [WithName NtNAddr (WithTime DiffusionTestTrace)] -> (Bool, [StandingSweep])
+    runSweeps evs = go IntMap.empty mempty standings
+      where
+        -- from when to when each connection has a handler: from its
+        -- handshake's start, the first state past the reserved one, to its
+        -- terminating
+        lives :: Map CM.ConnStateId (Time, Maybe Time)
+        lives = List.foldl' step Map.empty
+          [ (t, connStateId, to)
+          | WithName _ (WithTime t (DiffusionConnectionManagerTransitionTrace
+                                      (TransitionTrace connStateId (Transition _ to)))) <- evs ]
+          where
+            step m (t, connStateId, to)
+              | to `elem` [UnknownConnectionSt, ReservedOutboundSt, TerminatingSt, TerminatedSt]
+              = Map.adjust (\(from, end) -> (from, Just (fromMaybe t end))) connStateId m
+              | otherwise
+              = Map.insertWith (\_ old -> old) connStateId (t, Nothing) m
+
+        -- the connections live at some point of the instant
+        liveAt :: Time -> Int
+        liveAt t = length [ () | (from, end) <- Map.elems lives, from <= t, maybe True (>= t) end ]
+
+        standings :: [(NtNAddr, Time, TraceEgressStanding NtNAddr)]
+        standings = [ (node, t, ev)
+                    | WithName node (WithTime t (DiffusionEgressStandingTrace ev)) <- evs ]
+
+        go :: IntMap.IntMap (StandingClass, Bool) -> StandingCounts
+           -> [(NtNAddr, Time, TraceEgressStanding NtNAddr)] -> (Bool, [StandingSweep])
+        go _ _ [] = (True, [])
+        go _ _ ((_, _, EgressStandingChanges _) : _) = (False, [])
+        go classes before ((node, t, EgressStandingCounts counts taken pools) : rest) =
+          let sweep = StandingSweep node t counts taken pools before (liveAt t)
+          in case rest of
+               (_, _, EgressStandingChanges changes) : rest' ->
+                 let classes' = List.foldl' replay classes changes
+                 in (sweep (Just classes') :) <$> go classes' taken rest'
+               -- the last of the run: it may end before the sweep's changes
+               [] -> (True, [sweep Nothing])
+               _  -> (sweep (Just classes) :) <$> go classes taken rest
+
+        replay :: IntMap.IntMap (StandingClass, Bool) -> StandingChange NtNAddr
+               -> IntMap.IntMap (StandingClass, Bool)
+        replay m change =
+          IntMap.alter (const ((\cls -> (cls, scPool change)) <$> scNew change)) (scKey change) m
+
+-- | The governor's state stays valid.
+prop_egress_diffusion_nofail :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_diffusion_nofail =
+  egressIOSim prop_diffusion_nofail long_trace
+
+-- | No burst of events without time advancing: a wake-up storm among bearers
+-- sharing a bucket would show up here.
+prop_egress_diffusion_nolivelock :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_diffusion_nolivelock =
+  egressIOSim prop_diffusion_nolivelock long_trace
+
+-- | Scheduling changes when connections change state, never which states
+-- they pass through.
+prop_egress_diffusion_cm_valid_transitions
+  :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_diffusion_cm_valid_transitions =
+  egressIOSim prop_diffusion_cm_valid_transitions long_trace
+
+-- | Every inbound governor transition is valid, and responders still
+-- terminate: a remote demotion (hot to warm, or established to idle) needs
+-- a responder's job to finish, which it does only once its last batch is
+-- written. A muxer that never releases a batch's hold leaves only
+-- promotions and errors.
+prop_egress_diffusion_ig_valid_transitions
+  :: AbsBearerInfo -> EgressScript -> Property
+prop_egress_diffusion_ig_valid_transitions =
+  egressIOSim prop long_trace
+  where
+    prop tr n =
+      let transitions =
+            [ t | WithTime _ (WithName _ (DiffusionInboundGovernorTransitionTrace
+                                            TransitionTrace { ttTransition = t }))
+                    <- Trace.toList
+                     . withTimeNameTraceEvents @DiffusionTestTrace @NtNAddr
+                     . Trace.take n
+                     $ tr ]
+          demotion (Transition (Just IG.RemoteHotSt) (Just IG.RemoteWarmSt)) = True
+          demotion (Transition (Just RemoteEstSt)    (Just IG.RemoteIdleSt)) = True
+          demotion _                                                         = False
+      in checkCoverage
+       . cover 5 (any demotion transitions) "a responder terminated: a remote demotion"
+       . tabulate "remote transitions" (map (snd . validRemoteTransitionMap) transitions)
+       $ prop_diffusion_ig_valid_transitions tr n
+
+egressIOSim :: (SimTrace DiffSimResult -> Int -> Property)
+            -> Int
+            -> AbsBearerInfo
+            -> EgressScript
+            -> Property
+egressIOSim prop traceNumber bi es =
+  testWithIOSim prop traceNumber bi (egressRun es)
+
+-- | Shrinking an egress script never re-runs the simulation it shrinks: the
+-- first candidate runs with egress off, the rest with it on, and none runs
+-- the original script. Likewise for egress on its own. Only the first
+-- candidates are judged: every egress one comes first, and a script's own
+-- shrinks run to thousands.
+prop_egress_shrink :: EgressScript -> Egress -> Property
+prop_egress_shrink es egress =
+    classify (length runs > 1) "more than egress to shrink" $
+         counterexample "a candidate runs the original"
+           (all ((/= show (egressRun es)) . show) runs)
+    .&&. counterexample "egress not turned off first"
+           (map (not . isJust . egressOf) (take 1 runs) === [True])
+    .&&. counterexample "egress turned off again"
+           (all (isJust . egressOf) (drop 1 runs))
+    .&&. counterexample "an egress candidate runs the original"
+           (all ((/= show (with egress)) . show . with) (shrink egress))
+    .&&. counterexample "egress not turned off first, on its own"
+           (map (not . isJust . egressOf . with) (take 1 (shrink egress)) === [True])
+  where
+    runs = map egressRun (take 16 (shrink es))
+    egressOf (DiffusionScript sa _ _) = saEgress sa
+    with e = withEgress e (egressRun es)
