@@ -24,7 +24,7 @@ import Data.Window.Internal.Measures
 --
 data WindowMeasure v = WindowMeasure
   { wmCount :: {-# UNPACK #-} !Int
-  , wmV     :: v
+  , wmV     :: !v
   }
   deriving (Generic, NFData, Show)
 
@@ -169,7 +169,6 @@ insert val win@Window { windowMaxSize, windowTree } = win { windowTree = ftree' 
                          FT.EmptyR      -> error "impossible"
                          prefix FT.:> _ -> prefix
                   else ftree
-    !_ = wmV $ FT.measure ftree'
 
 
 -- | Insert many samples into the window, evicting as soon
@@ -194,9 +193,7 @@ evictOldest :: FT.Measured v a
 evictOldest win@Window { windowTree } =
   case FT.viewr windowTree of
     FT.EmptyR      -> win
-    prefix FT.:> _ ->
-      let !_ = wmV $ FT.measure prefix
-       in win { windowTree = prefix }
+    prefix FT.:> _ -> win { windowTree = prefix }
 
 
 -- | Discard N oldest samples
@@ -240,10 +237,7 @@ takeUntil :: FT.Measured v a
           => (WindowMeasure v -> Bool)
           -> Window v a
           -> Window v a
-takeUntil p win@Window { windowTree } = win { windowTree = windowTree' }
-  where
-    windowTree' = FT.takeUntil p windowTree
-    !_ = wmV $ FT.measure windowTree'
+takeUntil p win@Window { windowTree } = win { windowTree = FT.takeUntil p windowTree }
 
 
 -- | Trim the window from the oldest end, keeping the longest
@@ -319,7 +313,6 @@ fromListN windowMaxSize as =
       }
   where
     windowTree' = FT.fromList . map (Sample . coerce) . take windowMaxSize $ as
-    !_          = wmV $ FT.measure windowTree'
 
 
 -- | Construct a window from a 'Foldable' collection,

@@ -34,7 +34,7 @@ data TimedMeasure t v = TimedMeasure
     -- ^ oldest timestamp in the window prefix
   , tmCount :: {-# UNPACK #-} !Int
     -- ^ number of samples in the window prefix
-  , tmV     :: v
+  , tmV     :: !v
     -- ^ user supplied measure
   }
   deriving (Generic, NFData, Show)
@@ -238,20 +238,17 @@ insertMany :: (TimeDuration t, FT.Measured v b, Foldable f, Coercible a b)
            => f (t, a)
            -> TimedWindow t v b
            -> TimedWindow t v b
-insertMany as win@TimedWindow { twDuration, twTree } = maybe win (`evictBefore` toWin twTree') cutoff
-  where
-    -- Force the user measure as we go, otherwise it builds an @n@-long
-    -- chain of '<>' thunks which the final trim forces all at once.
-    step (!ft, !finish') (t, a) =
-      let !ft' = TimedSample t (coerce a) FT.<| ft
-          !_   = tmV $ FT.measure ft'
-       in (ft', finish' <> pure t)
-    (!twTree', !finish) = foldl' step (twTree, mempty) as
-    cutoff = do
-      finish' <- getLast finish
-      pure $ negate twDuration `addT` finish'
+insertMany as win@TimedWindow { twDuration } =
+  case foldMap' (Last . Just . fst) as of
+    Last Nothing -> win
+    Last (Just finish) ->
+      let cutoff = negate twDuration `addT` finish
+          initial = twTree (evictBefore cutoff win)
 
-    toWin ft = win { twTree = ft }
+          step !ft (t, a)
+            | t <= cutoff = ft
+            | otherwise = TimedSample t (coerce a) FT.<| ft
+       in win { twTree = foldl' step initial as }
 
 
 -- | Build a 'TimedWindow' from a list of timestamped samples, retaining
@@ -441,7 +438,4 @@ takeUntil :: FT.Measured v a
           => (TimedMeasure t v -> Bool)
           -> TimedWindow t v a
           -> TimedWindow t v a
-takeUntil p win@TimedWindow { twTree } = win { twTree = twTree' }
-  where
-    twTree' = FT.takeUntil p twTree
-    !_ = tmV $ FT.measure twTree'
+takeUntil p win@TimedWindow { twTree } = win { twTree = FT.takeUntil p twTree }

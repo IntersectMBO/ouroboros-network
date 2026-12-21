@@ -192,7 +192,7 @@ evictBefore cutoff win = win { tdwTree = tdwTree'
                        then tdwBucket win
                        else assert (FT.null tdwTree') Nothing
 
-    -- 'FT.dropUntil' always rebuilds the spine, even when nothing is
+    -- 'FT.dropUntil' always rebuilds the root, even when nothing is
     -- evicted, since its predicate holds for the whole tree; forcing the
     -- rebuilt root digest then costs several digest merges. Keep the
     -- tree, and hence its already computed root digest, when the oldest
@@ -200,8 +200,8 @@ evictBefore cutoff win = win { tdwTree = tdwTree'
     tdwTree' = case FT.viewl (tdwTree win) of
       SealedBucket { sbFinish } :< _
         | sbFinish > cutoff -> tdwTree win
-      _otherwise -> FT.dropUntil (maybe False (> cutoff) . bmFinish)
-                        (tdwTree win)
+      _otherwise            -> FT.dropUntil (maybe False (> cutoff) . bmFinish)
+                                           (tdwTree win)
 
     -- Force the post-eviction tree measure. This bounds the tail
     -- latency of the next 'windowDigest' by one '<>' with 'obDigest'.
