@@ -38,7 +38,7 @@ recommends folding `insert` when `n >> w`.
 ### Fast path in `DigestTimeBatched.evictBefore`
 
 `FT.dropUntil p = snd . split p` returns the original tree only when `p`
-is false for the whole tree. Its predicate here, `(> cutoff) . bmFinish`,
+is false for the whole tree. Its predicate here, `maybe False (> cutoff) . getLast . bmFinish`,
 looks at the *newest* bucket and so is practically always true: `split`
 always runs `splitTree` and returns `x <| deepL r m sf`, a rebuilt spine
 whose new root digest `!treeDigest` then forces with several digest

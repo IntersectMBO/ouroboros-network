@@ -16,6 +16,7 @@ import Control.Exception (assert)
 import Control.Monad ((>=>))
 import Data.FingerTree (FingerTree, ViewL (..))
 import Data.FingerTree qualified as FT
+import Data.Monoid (Last (..))
 import Data.TDigest (TDigest)
 import Data.TDigest qualified as TD
 import Data.TDigest.Internal (Mean)
@@ -27,8 +28,8 @@ import Data.Window.TimeDuration
 
 -- | Finger-tree measure over the sealed buckets.
 data BucketMeasure t (comp :: Nat) = BucketMeasure
-  { bmFinish :: !(Maybe t)
-    -- ^ Time at insertion of a sealed bucket
+  { bmFinish :: !(Last t)
+    -- ^ Finish time of the newest (rightmost) bucket in the prefix.
   , bmCount  :: {-# UNPACK #-} !Int
     -- ^ Number of samples in the prefix
     -- the sliding window is bounded and therefore so is space usage,
@@ -51,10 +52,10 @@ data SealedBucket t (comp :: Nat) = SealedBucket
   deriving (Show, Generic, NFData)
 
 instance KnownNat comp => Semigroup (BucketMeasure t comp) where
-  BucketMeasure _f1 c1 d1 <> BucketMeasure f2 c2 d2 = BucketMeasure f2 (c1 + c2) (d1 <> d2)
+  BucketMeasure f1 c1 d1 <> BucketMeasure f2 c2 d2 = BucketMeasure (f1 <> f2) (c1 + c2) (d1 <> d2)
 
 instance KnownNat comp => Monoid (BucketMeasure t comp) where
-  mempty = BucketMeasure Nothing 0 mempty
+  mempty = BucketMeasure mempty 0 mempty
 
 instance KnownNat comp => FT.Measured (BucketMeasure t comp) (SealedBucket t comp) where
   {-# INLINE measure #-}
@@ -199,9 +200,11 @@ evictBefore cutoff win = win { tdwTree = tdwTree'
     -- bucket is within the window.
     tdwTree' = case FT.viewl (tdwTree win) of
       SealedBucket { sbFinish } :< _
-        | sbFinish > cutoff -> tdwTree win
-      _otherwise            -> FT.dropUntil (maybe False (> cutoff) . bmFinish)
-                                           (tdwTree win)
+        | sbFinish > cutoff
+        -> tdwTree win
+      _otherwise
+        -> FT.dropUntil (maybe False (> cutoff) . getLast . bmFinish)
+                        (tdwTree win)
 
     -- Force the post-eviction tree measure. This bounds the tail
     -- latency of the next 'windowDigest' by one '<>' with 'obDigest'.
