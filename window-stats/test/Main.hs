@@ -7,7 +7,7 @@ import Data.Foldable as Foldable
 import Data.FingerTree qualified as FT
 import Data.List (sort, sortBy, tails)
 import Data.Maybe (isNothing)
-import Data.Monoid (Sum (..))
+import Data.Monoid (Last (..), Sum (..))
 import Data.Ord (comparing)
 import Data.Time (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime,
            fromGregorian)
@@ -364,7 +364,7 @@ prop_dtb_evictBefore_eq_dropUntil timedSamples =
 
     refEvict :: UTCTime -> DigestW -> DigestW
     refEvict cutoff tdw =
-      let tree'   = FT.dropUntil (maybe False (> cutoff) . DTBI.bmFinish) (DTBI.tdwTree tdw)
+      let tree'   = FT.dropUntil (maybe False (> cutoff) . getLast . DTBI.bmFinish) (DTBI.tdwTree tdw)
           bucket' = case DTBI.tdwBucket tdw of
             Just b | DTBI.obFinish b > cutoff -> Just b
             _                                 -> Nothing
