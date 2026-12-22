@@ -920,13 +920,13 @@ data Event (muxMode :: Mux.Mode) handle initiatorCtx peerAddr versionData m a b
     --
     | WaitIdleRemote         !(ConnectionId peerAddr)
 
-    -- | A remote @warm → hot@ transition.  It is scheduled as soon as all hot
-    -- mini-protocols are running.
+    -- | A remote @warm → hot@ transition.  It is scheduled as soon as any hot
+    -- mini-protocol is running.
     --
     | RemotePromotedToHot    !(ConnectionId peerAddr)
 
-    -- | A @hot → warm@ transition.  It is scheduled as soon as any hot
-    -- mini-protocol terminates.
+    -- | A @hot → warm@ transition.  It is scheduled as soon as the last running
+    -- hot mini-protocol terminates.
     --
     | RemoteDemotedToWarm    !(ConnectionId peerAddr)
 

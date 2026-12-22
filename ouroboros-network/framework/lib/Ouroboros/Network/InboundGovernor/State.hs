@@ -227,8 +227,7 @@ data RemoteState m
     --
     = RemoteWarm
 
-    -- | In this state all established and hot mini-protocols are running and
-    -- none of the warm mini-protocols is running.
+    -- | In this state at least one hot responder mini-protocol is running.
     --
     | RemoteHot
 
