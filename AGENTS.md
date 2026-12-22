@@ -28,6 +28,22 @@ See CONTRIBUTING.md for test commands and patterns. Example:
 cabal run ouroboros-network:ouroboros-network-sim-tests -- -p "TxSubmission"
 ```
 
+### Writing QuickCheck tests
+
+- Make each test a top-level `prop_<name> :: Property`: not an `IO Property`,
+  and not a function that returns a `Property`. Register it as
+  `testProperty "<description>" prop_<name>`.
+- Generate inputs with `Arbitrary` instances, not `forAll`: give each input a
+  type, a newtype if needed, whose instance defines `arbitrary` and `shrink`,
+  and quantify over it with `property $ \x -> …`.
+- If needed, use QuickCheck's `within` to limit how long a test can run, rather
+  than a hand-written `timeout` helper. Put it inside the quantifier
+  (`property $ \x -> within limit $ …`), so that a test that times out still
+  shows its inputs. `within` takes microseconds as an `Int`, unlike si-timers'
+  `DiffTime` seconds.
+- Many existing tests take their inputs as arguments. Follow these rules in new
+  tests and in modules you rework; existing tests don't need rewriting.
+
 ## Code Formatting
 
 The script runs `stylish-haskell` in-place and then shows a `git diff` of what changed. Only run it on files relevant to your current work — reformatting unrelated files creates noise in your diff.

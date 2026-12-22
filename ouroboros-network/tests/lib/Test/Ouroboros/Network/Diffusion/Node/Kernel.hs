@@ -63,6 +63,7 @@ import Ouroboros.Network.AnchoredFragment (Anchor (..))
 import Ouroboros.Network.Block (HasFullHeader, SlotNo)
 import Ouroboros.Network.Block qualified as Block
 import Ouroboros.Network.BlockFetch
+import Ouroboros.Network.ConnectionId (ConnectionId)
 import Ouroboros.Network.DiffusionMode
 import Ouroboros.Network.Handshake.Acceptable (Accept (..), Acceptable (..))
 import Ouroboros.Network.Mock.Chain (Chain (..))
@@ -286,17 +287,17 @@ randomBlockGenerationArgs bgaSlotDuration bgaSeed quota =
 data NodeKernel header block s txid m = NodeKernel {
       -- | upstream chains
       nkClientChains
-        :: StrictTVar m (Map NtNAddr (StrictTVar m (Chain header))),
+        :: StrictTVar m (Map (ConnectionId NtNAddr) (StrictTVar m (Chain header))),
 
       -- | chain producer state
       nkChainProducerState
         :: StrictTVar m (ChainProducerState block),
 
       nkFetchClientRegistry
-        :: FetchClientRegistry NtNAddr header block block m,
+        :: FetchClientRegistry (ConnectionId NtNAddr) header block block m,
 
       nkKeepAliveRegistry
-        :: KeepAliveRegistry NtNAddr m,
+        :: KeepAliveRegistry (ConnectionId NtNAddr) m,
 
       nkPeerSharingRegistry
         :: PeerSharingRegistry NtNAddr m,
@@ -358,11 +359,11 @@ newNodeKernel psRng txSeed txs = do
 --
 registerClientChains :: MonadSTM m
                      => NodeKernel header block s txid m
-                     -> NtNAddr
+                     -> ConnectionId NtNAddr
                      -> m (StrictTVar m (Chain header))
-registerClientChains NodeKernel { nkClientChains } peerAddr = atomically $ do
+registerClientChains NodeKernel { nkClientChains } connId = atomically $ do
     chainVar <- newTVar Genesis
-    modifyTVar nkClientChains (Map.insert peerAddr chainVar)
+    modifyTVar nkClientChains (Map.insert connId chainVar)
     return chainVar
 
 
@@ -370,10 +371,10 @@ registerClientChains NodeKernel { nkClientChains } peerAddr = atomically $ do
 --
 unregisterClientChains :: MonadSTM m
                        => NodeKernel header block s txid m
-                       -> NtNAddr
+                       -> ConnectionId NtNAddr
                        -> m ()
-unregisterClientChains NodeKernel { nkClientChains } peerAddr = atomically $
-    modifyTVar nkClientChains (Map.delete peerAddr)
+unregisterClientChains NodeKernel { nkClientChains } connId = atomically $
+    modifyTVar nkClientChains (Map.delete connId)
 
 withSlotTime :: forall m a.
                 ( MonadAsync         m
