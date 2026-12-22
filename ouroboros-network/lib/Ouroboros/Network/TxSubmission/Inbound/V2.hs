@@ -450,9 +450,11 @@ txSubmissionInboundV2
         continueWithStateM (continueAfterReplies n) peerState''
 
     -- Validate a txid reply: the peer must not send more txids than we asked
-    -- for, nor advertise a tx above `max_TX_SIZE`.  The latter guarantees
-    -- that the reply to a body batch with a single tx, which may exceed
-    -- `txsSizePerBatch`, fits within the `StTxs` size limit.
+    -- for, nor advertise a tx above `max_TX_SIZE` or of size zero. The
+    -- upper bound guarantees that the reply to a body batch with a single
+    -- tx, which may exceed `txsSizePerBatch`, fits within the `StTxs` size
+    -- limit. No tx has size zero, and a body request for one would cost
+    -- the peer nothing of its size budget.
     checkReceivedTxIds :: NumTxIdsToReq
                        -> [(txid, SizeInBytes)]
                        -> m ()
@@ -462,6 +464,11 @@ txSubmissionInboundV2
       let tooLarge = filter ((> max_TX_SIZE) . snd) txids
       unless (null tooLarge) $ do
         let protocolError = ProtocolErrorTxSizeTooLarge tooLarge
+        traceWith tracer (TraceTxInboundError protocolError)
+        throwIO protocolError
+      let zeroSized = [ txid | (txid, 0) <- txids ]
+      unless (null zeroSized) $ do
+        let protocolError = ProtocolErrorTxSizeZero zeroSized
         traceWith tracer (TraceTxInboundError protocolError)
         throwIO protocolError
 

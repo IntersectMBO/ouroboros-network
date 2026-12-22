@@ -86,6 +86,9 @@ read :: MonadSTM m => Mempool m txid tx -> m [tx]
 read (Mempool mempool) = map getTx . toList . mempoolSeq <$> readTVarIO mempool
 
 
+-- | A reader of the mempool. The size function gives the size advertised
+-- for a transaction, which must be at least 1 ('mempoolTxIdsAfter').
+--
 getReader :: forall tx txid m.
              ( MonadSTM m
              , Ord txid

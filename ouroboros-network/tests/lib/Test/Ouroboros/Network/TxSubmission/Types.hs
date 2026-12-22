@@ -124,8 +124,9 @@ instance Arbitrary txid => Arbitrary (Tx txid) where
       -- generating small tx sizes avoids overflow error when semigroup
       -- instance of `SizeInBytes` is used (summing up all inflight tx
       -- sizes).
-      (size, advSize) <- frequency [ (90, (\a -> (a,a)) <$> chooseEnum (0, maxTxSize))
-                                   , (10, (,) <$> chooseEnum (0, maxTxSize) <*> chooseEnum (0, maxTxSize))
+      -- an advertised size of zero is a protocol error
+      (size, advSize) <- frequency [ (90, (\a -> (a,a)) <$> chooseEnum (1, maxTxSize))
+                                   , (10, (,) <$> chooseEnum (1, maxTxSize) <*> chooseEnum (1, maxTxSize))
                                    ]
       Tx <$> arbitrary
          <*> pure size
