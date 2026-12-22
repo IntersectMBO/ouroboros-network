@@ -1,23 +1,23 @@
-{-# LANGUAGE CPP              #-}
-{-# LANGUAGE DataKinds        #-}
+{-# LANGUAGE DataKinds           #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Main (main) where
 
-#if !MIN_VERSION_base(4,20,0)
-import Data.Foldable
-#endif
+import Data.Foldable as Foldable
+import Data.FingerTree qualified as FT
 import Data.List (sort, sortBy, tails)
 import Data.Maybe (isNothing)
 import Data.Monoid (Sum (..))
 import Data.Ord (comparing)
 import Data.Time (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime,
-                  fromGregorian)
+           fromGregorian)
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
 
 import Data.Window.Count qualified as C
 import Data.Window.DigestTimeBatched qualified as DTB
+import Data.Window.Internal.DigestTimeBatched qualified as DTBI
 import Data.Window.Timed qualified as T
 
 
@@ -35,6 +35,30 @@ instance Arbitrary Cap where
 newtype Duration = Duration NominalDiffTime deriving Show
 instance Arbitrary Duration where
   arbitrary = Duration . fromInteger <$> choose (1, 60)
+
+data TimedSamples = TimedSamples
+  { tsGetSamples :: [(UTCTime, Double)]
+  , tsSpanSec    :: Double
+  }
+  deriving Show
+
+-- Sorted timestamps uniformly within [0, spanSec], sample values in
+-- [-100, 100].
+instance Arbitrary TimedSamples where
+  arbitrary = do
+    n       <- choose (10, 200)
+    Positive (Small (spanSec :: Int)) <- arbitrary
+    offsets <- sort <$> vectorOf n (choose (0, fromIntegral spanSec))
+    values  <- vectorOf n (choose (-100, 100))
+    return $ TimedSamples [(mkT t, v) | (t, v) <- zip offsets values ] (fromIntegral spanSec)
+
+  shrink (TimedSamples samples spanSec) =
+    [TimedSamples samples' spanSec
+    | samples' <- shrinkList (\(t, v) -> map ((,) t) $ shrink v) samples]
+    ++
+    [TimedSamples samples' ss'
+    | ss' <- shrink spanSec
+    , let samples' = filter (\(t, _v) -> t < mkT ss') samples]
 
 
 -- Count ---------------------------------------------------------------------
@@ -121,6 +145,30 @@ prop_windowDuration (Duration d) ts0 =
       let toS (UTCTime _ d') = realToFrac d' :: Double
       in  toS a - toS b
 
+-- The bulk constructors agree with repeated 'insert' on a
+-- non-decreasing timestamp list ('fromListN' takes it newest-first).
+prop_timed_bulk_eq_foldl :: Duration -> [(NonNegative Int, Int)] -> Property
+prop_timed_bulk_eq_foldl (Duration d) tvs =
+  let pairs = [ (mkT (fromIntegral s), v)
+              | (NonNegative s, v) <- sortBy (comparing fst) tvs ]
+      ref   = toL (foldl' (flip T.insert) (T.empty d :: TimedW) pairs)
+  in  conjoin
+        [ counterexample "insertMany"   $ toL (T.insertMany pairs (T.empty d)) === ref
+        , counterexample "fromFoldable" $ toL (T.fromFoldable d pairs) === ref
+        , counterexample "fromListN"    $ toL (T.fromListN d (reverse pairs)) === ref
+        ]
+  where
+    toL :: TimedW -> [(UTCTime, Int)]
+    toL = T.toTimedNewestFirst
+
+-- 'fromListN' consumes only the samples within the duration, so it
+-- terminates on an infinite newest-first input.
+unit_timed_fromListN_lazy :: Positive (Small Int) -> Property
+unit_timed_fromListN_lazy (Positive (Small size)) =
+  within 1000000 $
+    let w = T.fromListN (fromIntegral size) [ (mkT (negate (fromIntegral i)), i) | i <- [0 :: Int ..] ] :: TimedW
+    in  T.size w === size
+
 
 -- DigestTimeBatched ---------------------------------------------------------
 
@@ -132,18 +180,6 @@ digestBase = UTCTime (fromGregorian 2024 1 1) 0
 
 mkT :: Double -> UTCTime
 mkT s = realToFrac s `addUTCTime` digestBase
-
--- Sorted timestamps uniformly within [0, spanSec], sample values in
--- [-100, 100].
-genTimedSamplesIn
-  :: Double            -- ^ maximum offset in seconds
-  -> Gen [(UTCTime, Double)]
-genTimedSamplesIn spanSec = do
-  n       <- choose (10, 200)
-  offsets <- sort <$> vectorOf n (choose (0, spanSec))
-  values  <- vectorOf n (choose (-100, 100))
-  return
-    [ (mkT t, v) | (t, v) <- zip offsets values ]
 
 -- Same, but all sample values in [0, 100] for the accuracy tests.
 genPositiveSamplesIn
@@ -212,41 +248,43 @@ unit_dtb_emptySemantics = once $
 
 
 -- reset returns an empty window.
-prop_dtb_resetEmpties :: Property
-prop_dtb_resetEmpties =
-  forAll (genTimedSamplesIn 100.0) $ \samples ->
-    let w  = buildDigestW 1 60 samples
-        w' = DTB.reset w
-    in     DTB.sampleCount w'  === 0
-      .&&. counterexample "windowDigest after reset"
-             (isNothing (DTB.windowDigest w'))
+prop_dtb_resetEmpties :: TimedSamples -> Property
+prop_dtb_resetEmpties timedSamples =
+  let w  = buildDigestW 1 60 (tsGetSamples timedSamples)
+      w' = DTB.reset w
+  in     DTB.sampleCount w'  === 0
+    .&&. counterexample "windowDigest after reset"
+           (isNothing (DTB.windowDigest w'))
 
 
 -- sampleCount counts every inserted sample when nothing has been
 -- evicted (all samples fit within the window duration).
-prop_dtb_sampleCountConservation :: Property
-prop_dtb_sampleCountConservation =
-  forAll (genTimedSamplesIn 3.0) $ \samples ->
-    -- bucket_dur = 1s, retention = 5 → window = 5s ; all samples ≤ 3s
-    let w = buildDigestW 1.0 5 samples
-    in DTB.sampleCount w === length samples
+prop_dtb_sampleCountConservation :: TimedSamples -> Property
+prop_dtb_sampleCountConservation timedSamples =
+  -- bucket_dur = 1s, retention = 5 → window = 5s ; all samples ≤ 3s
+  let samples = tsGetSamples timedSamples
+      spanSec = ceiling $ 1 + tsSpanSec timedSamples
+      w = buildDigestW 1.0 spanSec samples
+  in DTB.sampleCount w === length samples
 
 
 -- A quantile query lies within [min, max] of the input samples that
 -- are still in the window.
-prop_dtb_quantileInRange :: Property
-prop_dtb_quantileInRange =
-  forAll (genTimedSamplesIn 3.0) $ \samples ->
+prop_dtb_quantileInRange :: TimedSamples -> Property
+prop_dtb_quantileInRange timedSamples =
     not (null samples) ==>
-      let w      = buildDigestW 1.0 5 samples
-          values = map snd samples
-          lo     = minimum values
-          hi     = maximum values
+      let spanSec = ceiling $ 1 + tsSpanSec timedSamples
+          w       = buildDigestW 1.0 spanSec samples
+          values  = map snd samples
+          lo      = minimum values
+          hi      = maximum values
       in case DTB.windowMedian w of
            Nothing -> counterexample "no median for non-empty window" False
            Just m  -> counterexample
                         (show m ++ " outside [" ++ show lo ++ ", " ++ show hi ++ "]")
                         (m >= lo && m <= hi)
+  where
+    samples = tsGetSamples timedSamples
 
 
 -- The batched digest's median is within a tolerance of the exact
@@ -298,6 +336,44 @@ prop_dtb_evictionRetainsOnlyRecent =
       return [ (mkT t, v) | (t, v) <- zip offsets values ]
 
 
+-- evictBefore agrees with a reference which always uses 'FT.dropUntil'
+-- (the fast path keeps the tree when nothing is evicted). Digests are
+-- compared by presence only: the two trees may combine bucket digests
+-- in a different order, which perturbs t-digest results slightly.
+prop_dtb_evictBefore_eq_dropUntil :: TimedSamples -> Property
+prop_dtb_evictBefore_eq_dropUntil timedSamples =
+  forAll (choose (-5, spanSecWiden)) $ \offset ->
+    let spanSec = ceiling $ 2 * tsSpanSec timedSamples
+        w      = buildDigestW 1.0 spanSec (tsGetSamples timedSamples)   -- window = 60s, nothing evicted yet
+        cutoff = mkT offset
+        w'     = DTB.evictBefore cutoff w
+        ref    = refEvict cutoff w
+    in      shape w' === shape ref
+       .&&. timeRangeAndCount w' === timeRangeAndCount ref
+       .&&. DTB.sampleCount w'    === DTB.sampleCount ref
+       .&&. DTB.windowDuration w' === DTB.windowDuration ref
+       .&&. isNothing (DTB.windowDigest w') === isNothing (DTB.windowDigest ref)
+  where
+    spanSecWiden = 5 + tsSpanSec timedSamples
+
+    shape :: DigestW -> [(UTCTime, Int)]
+    shape tdw = [ (DTBI.sbFinish b, DTBI.sbCount b) | b <- Foldable.toList (DTBI.tdwTree tdw) ]
+
+    timeRangeAndCount :: DigestW -> Maybe (UTCTime, UTCTime, Int)
+    timeRangeAndCount = fmap (\b -> (DTBI.obStart b, DTBI.obFinish b, DTBI.obCount b)) . DTBI.tdwBucket
+
+    refEvict :: UTCTime -> DigestW -> DigestW
+    refEvict cutoff tdw =
+      let tree'   = FT.dropUntil (maybe False (> cutoff) . DTBI.bmFinish) (DTBI.tdwTree tdw)
+          bucket' = case DTBI.tdwBucket tdw of
+            Just b | DTBI.obFinish b > cutoff -> Just b
+            _                                 -> Nothing
+      in tdw { DTBI.tdwTree        = tree'
+             , DTBI.tdwBucket      = bucket'
+             , DTBI.tdwCacheDigest = (\b -> DTBI.bmDigest (FT.measure tree') <> DTBI.obDigest b) <$> bucket'
+             }
+
+
 -- windowDuration reports a value bounded below by the actual sample
 -- duration (newest - oldest) and above by that duration plus one
 -- bucket period, per its haddock. The upper slack is the range of
@@ -305,12 +381,12 @@ prop_dtb_evictionRetainsOnlyRecent =
 -- obStart is not tracked; the implementation approximates it as
 -- sbFinish - bucketDur). Samples span less than the window so no
 -- eviction narrows the "actual" duration.
-prop_dtb_windowDurationApproximate :: Property
-prop_dtb_windowDurationApproximate =
-  forAll (genTimedSamplesIn 30.0) $ \samples ->
+prop_dtb_windowDurationApproximate :: TimedSamples -> Property
+prop_dtb_windowDurationApproximate timedSamples =
     not (null samples) ==>
       let bucketDur = 1.0 :: NominalDiffTime
-          retention = 60          -- window = 60s > spanSec = 30s
+          spanSec   = ceiling $ 2 * tsSpanSec timedSamples
+          retention = spanSec
           w         = buildDigestW bucketDur retention samples
           times     = map fst samples
           actual    = maximum times `diffUTCTime` minimum times
@@ -321,6 +397,8 @@ prop_dtb_windowDurationApproximate =
                (show d ++ " outside [" ++ show actual ++
                 ", " ++ show (actual + bucketDur) ++ "]")
                (d >= actual .&&. d <= actual + bucketDur)
+  where
+    samples = tsGetSamples timedSamples
 
 
 -- The cascade generator produces at least one bucket-sized window with
@@ -379,6 +457,8 @@ tests =
     , testGroup "Timed"
         [ testProperty "evictBefore keeps t >= cutoff" prop_evictBefore
         , testProperty "windowDuration = newest - oldest" prop_windowDuration
+        , testProperty "bulk constructors ≡ foldl' insert" prop_timed_bulk_eq_foldl
+        , testProperty "fromListN stops at the cutoff"     unit_timed_fromListN_lazy
         ]
     , testGroup "DigestTimeBatched"
         [ testProperty "open bucket resets on seal (bug #1 regression)"
@@ -395,6 +475,8 @@ tests =
                        prop_dtb_quantileAccuracy
         , testProperty "eviction retains only recent samples"
                        prop_dtb_evictionRetainsOnlyRecent
+        , testProperty "evictBefore ≡ dropUntil reference"
+                       prop_dtb_evictBefore_eq_dropUntil
         , testProperty "windowDuration is bounded [actual, actual + bucketDur]"
                        prop_dtb_windowDurationApproximate
         , testProperty "cascade generator has dense stretches"
