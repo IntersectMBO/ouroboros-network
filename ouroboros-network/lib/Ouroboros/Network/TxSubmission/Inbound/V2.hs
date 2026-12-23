@@ -459,7 +459,8 @@ txSubmissionInboundV2
                        -> [(txid, SizeInBytes)]
                        -> m ()
     checkReceivedTxIds txIdsToReq txids = do
-      unless (length txids <= fromIntegral txIdsToReq) $
+      unless (length txids <= fromIntegral txIdsToReq) $ do
+        traceWith tracer (TraceTxInboundError ProtocolErrorTxIdsNotRequested)
         throwIO ProtocolErrorTxIdsNotRequested
       let tooLarge = filter ((> max_TX_SIZE) . snd) txids
       unless (null tooLarge) $ do
