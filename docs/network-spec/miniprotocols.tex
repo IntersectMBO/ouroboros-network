@@ -1371,8 +1371,8 @@ Version 2 is used since \texttt{NodeToNode\_V6} of the node-to-node protocol.
 \item [\MsgReplyTxIds{} {\boldmath ($\langle (id, size) \rangle$) }]
       The client replies with a list of available transactions.
       The list contains pairs of transaction ids and the corresponding size of the transaction in bytes.
-      The size of a transaction MUST be at most \texttt{65540} bytes
-      (section~\ref{tx-submission-max-tx-size}).
+      The size of a transaction MUST be at least \texttt{1} byte and at most
+      \texttt{65540} bytes (section~\ref{tx-submission-max-tx-size}).
       In the blocking case, the reply MUST contain at least one transaction identifier.
       In the non-blocking case, the reply may contain an empty list.
 
@@ -1479,7 +1479,9 @@ transaction ids encoded in at most \texttt{44} bytes.
 
 On every node-to-node version, the size of a transaction announced in
 \MsgReplyTxIds{} MUST be at most \texttt{65540} bytes.  If a client announces
-a larger transaction, the server SHOULD tear down the connection.
+a larger transaction, the server SHOULD tear down the connection. The
+announced size MUST also be at least \texttt{1} byte: if a client announces a
+transaction of size zero, the server SHOULD tear down the connection.
 
 The bound is far above the maximal size of a valid transaction. On every
 version, the responder's ingress buffer limit also depends on this bound

@@ -165,6 +165,7 @@ tests =
     , testProperty "handleSubmittedTxs records novelty only off the fast tier" prop_handleSubmittedTxs_novelOffFastOnly
     , testProperty "nextPeerAction respects the inflight size budget" prop_nextPeerAction_picksTxsRespectingBudget
     , testProperty "nextPeerAction caps each body batch independently of the inflight window" prop_nextPeerAction_capsBodyBatches
+    , testProperty "nextPeerAction applies the size budget to the txs it can claim only" prop_nextPeerAction_budgetsClaimableTxsOnly
     , testProperty "nextPeerAction submits buffered owned txs before acking" prop_nextPeerAction_ownerSubmitsBuffered
     , testCase     "nextPeerAction claims a duplicated advertised txid only once" unit_nextPeerAction_dedupsBodyRequestOnDuplicateTxIds
     , testCase     "nextPeerAction submits a duplicated buffered txid only once"  unit_nextPeerAction_dedupsSubmitOnDuplicateTxIds
@@ -2774,28 +2775,35 @@ prop_handleSubmittedTxs_retainsAcceptedAndDropsRejected
 -- nextPeerAction
 --
 
+-- | An advertised tx size of up to twice the inflight budget of
+-- 'prop_nextPeerAction_picksTxsRespectingBudget'.
+newtype ArbBudgetTxSize = ArbBudgetTxSize SizeInBytes
+  deriving Show
+
+instance Arbitrary ArbBudgetTxSize where
+  arbitrary = ArbBudgetTxSize . SizeInBytes <$> choose (1, 512)
+  shrink (ArbBudgetTxSize size) =
+    [ ArbBudgetTxSize size' | size' <- shrinkIntegral size, size' > 0 ]
+
 -- | When advertised candidates exceed the per-peer size budget,
--- 'pickRequestTxs' picks a contiguous prefix of the unacked queue
--- whose total size fits the budget (with the soft single-tx allowance
+-- 'pickRequestTxsAction' picks a prefix of the selectable txs in the unacked
+-- queue whose total size fits the budget (with the soft single-tx allowance
 -- documented in 'pickRequestTxsAction').
-prop_nextPeerAction_picksTxsRespectingBudget
-  :: ArbTxDecisionPolicy
-  -> ArbTxSubmissionConfig
-  -> NonEmptyList (TxId, Positive Int)
-  -> Property
-prop_nextPeerAction_picksTxsRespectingBudget (ArbTxDecisionPolicy policy0)
-                                             (ArbTxSubmissionConfig config)
-                                             (NonEmpty rawInput) =
+prop_nextPeerAction_picksTxsRespectingBudget :: Property
+prop_nextPeerAction_picksTxsRespectingBudget =
+  property $ \(ArbTxDecisionPolicy policy0)
+              (ArbTxSubmissionConfig config)
+              (NonEmpty (rawInput :: [(TxId, ArbBudgetTxSize)])) ->
   let
     -- Tighten the budget so the test exercises the truncation path.
-    policy = policy0 { txsSizeInflightPerPeer = SizeInBytes 4096
+    policy = policy0 { txsSizeInflightPerPeer = SizeInBytes 256
                      , maxOutstandingTxBatchesPerPeer = 4 }
 
     txidsAndSizes :: [(TxId, SizeInBytes)]
     txidsAndSizes =
       nubBy ((==) `on` fst)
-        [ (abs txid + 1, SizeInBytes (1 + (fromIntegral n `mod` 2048)))
-        | (txid, Positive n) <- rawInput
+        [ (abs txid + 1, size)
+        | (txid, ArbBudgetTxSize size) <- rawInput
         ]
 
     requestedToReply = fromIntegral (length txidsAndSizes)
@@ -2820,17 +2828,22 @@ prop_nextPeerAction_picksTxsRespectingBudget (ArbTxDecisionPolicy policy0)
       PeerRequestTxs picked ->
         let pickedKeys = fmap unTxKey picked
             pickedSize = sum (fmap sizeOf pickedKeys)
-            -- The first picked tx may exceed the budget on its own
-            -- (soft budget); subsequent picks must keep the running
-            -- total at or below the budget.
-            tailSize = pickedSize - maybe 0 sizeOf (listToMaybe pickedKeys)
-        in conjoin
+            -- A tx may exceed the budget on its own (soft budget); a
+            -- request of more than one keeps its total at or below the
+            -- budget.
+            withinBudget = length pickedKeys == 1 || pickedSize <= budget
+        in checkCoverage $
+           cover 20 (length pickedKeys < length keyOrder)
+             "the request is cut short of the advertisement" $
+           cover 10 (length pickedKeys == 1 && pickedSize > budget)
+             "a tx above the budget is requested alone" $
+           conjoin
              [ peerActionInvariant peerState1 action peerState'
              , counterexample "picked is not a prefix of the unacked queue"
                  (pickedKeys `isPrefixOf` keyOrder)
              , counterexample
-                 ("tail of picked exceeds budget: " ++ show pickedSize)
-                 (tailSize <= budget)
+                 ("picked exceeds budget: " ++ show pickedSize)
+                 withinBudget
              , counterexample "picked keys not added to pifLeased"
                  (IntSet.fromList pickedKeys
                     `IntSet.isSubsetOf` pifLeased peerInFlight')
@@ -2847,12 +2860,228 @@ prop_nextPeerAction_picksTxsRespectingBudget (ArbTxDecisionPolicy policy0)
                    ])
              ]
       _ ->
-        -- If the candidates were empty (e.g. all sizes happened to be
-        -- the same and dedupe stripped them) the scheduler may pick
-        -- something else; just check the action type isn't junk.
-        counterexample (show action) True
+        -- every advertised tx is claimable, so a body request is due
+        counterexample ("expected a body request: " ++ show action) False
   where
     peerAddr = 1 :: PeerAddr
+
+-- | Whether the peer under test can claim an advertised tx.
+--
+data TxPickable
+    = TxPickable
+    -- ^ claimable by the peer
+    | TxSubmitting
+    -- ^ another peer is submitting the body
+    | TxResolved
+    -- ^ the entry is gone from 'sharedTxTable'
+  deriving (Eq, Show)
+
+-- | An advertisement, in the peer's order, and the size limits and
+-- inflight bytes a body request is picked under. A txid may repeat; a
+-- repeat carries the size and the state of its first occurrence.
+--
+data ArbPickScenario = ArbPickScenario {
+      psTxs           :: [(TxId, SizeInBytes, TxPickable)],
+      psBatchLimit    :: SizeInBytes,
+      psInflightLimit :: SizeInBytes,
+      psInflight      :: SizeInBytes
+    }
+  deriving Show
+
+-- | Give a repeated txid the size and the state of its first occurrence.
+--
+normalisePickTxs :: [(TxId, SizeInBytes, TxPickable)]
+                 -> [(TxId, SizeInBytes, TxPickable)]
+normalisePickTxs txs =
+    [ (txid, size, pickable)
+    | (txid, _, _) <- txs
+    , Just (size, pickable) <- [Map.lookup txid firsts]
+    ]
+  where
+    firsts = Map.fromListWith (\_new old -> old)
+               [ (txid, (size, pickable)) | (txid, size, pickable) <- txs ]
+
+instance Arbitrary ArbPickScenario where
+    arbitrary = do
+      count <- choose (1, 30)
+      txs <- fmap normalisePickTxs . vectorOf count $
+               (,,) <$> choose (1, 2 * count)
+                    <*> (SizeInBytes <$> frequency [ (1, pure 0)
+                                                   , (9, choose (1, 1000))
+                                                   ])
+                    <*> frequency [ (5, pure TxPickable)
+                                  , (4, pure TxSubmitting)
+                                  , (1, pure TxResolved)
+                                  ]
+      -- a limit is often the size of a prefix of the claimable txs, for
+      -- a request which fits it exactly
+      let prefixSizes =
+            filter (> 0) . scanl1 (+) $
+              [ size
+              | (_, size, pickable) <-
+                  nubBy ((==) `on` (\(txid, _, _) -> txid)) txs
+              , pickable == TxPickable
+              ]
+          genLimit upper = frequency $
+               (4, SizeInBytes <$> choose (1, upper))
+             : (1, SizeInBytes <$> choose (1, 50))
+             : [ (2, elements prefixSizes) | not (null prefixSizes) ]
+      psBatchLimit    <- genLimit 3000
+      psInflightLimit <- genLimit 6000
+      psInflight      <- frequency
+        [ (6, pure 0)
+        , (1, pure psInflightLimit)
+        , (2, SizeInBytes <$> choose (0, 2 * getSizeInBytes psInflightLimit))
+        ]
+      pure ArbPickScenario { psTxs = txs
+                           , psBatchLimit, psInflightLimit, psInflight }
+
+    shrink scenario@ArbPickScenario { psTxs, psBatchLimit, psInflightLimit
+                                    , psInflight } =
+         [ scenario { psTxs = txs' }
+         | txs <- shrinkList shrinkTx psTxs
+         , not (null txs)
+         , let txs' = normalisePickTxs txs
+         , txs' /= psTxs
+         ]
+      ++ [ scenario { psBatchLimit = limit }
+         | limit <- shrinkIntegral psBatchLimit, limit > 0 ]
+      ++ [ scenario { psInflightLimit = limit }
+         | limit <- shrinkIntegral psInflightLimit, limit > 0 ]
+      ++ [ scenario { psInflight = inflight }
+         | inflight <- shrinkIntegral psInflight ]
+      where
+        shrinkTx (txid, size, pickable) =
+             [ (txid, size', pickable) | size' <- shrinkIntegral size ]
+          ++ [ (txid, size, TxPickable) | pickable /= TxPickable ]
+
+-- | A body request holds the longest prefix, within the size budget, of
+-- the txs the peer can claim, in advertisement order: a tx the peer
+-- cannot claim is passed over whatever its size, and the first claimable
+-- tx which does not fit ends the request.
+--
+prop_nextPeerAction_budgetsClaimableTxsOnly :: Property
+prop_nextPeerAction_budgetsClaimableTxsOnly =
+  property $ \ArbPickScenario { psTxs, psBatchLimit, psInflightLimit
+                              , psInflight } ->
+  let
+    peerAddr = 1 :: PeerAddr
+
+    txCount = length psTxs
+    policy = (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2)
+      { txsSizePerBatch                = psBatchLimit
+      , txsSizeInflightPerPeer         = psInflightLimit
+      , maxOutstandingTxBatchesPerPeer = 1
+      }
+    config = defaultTxSubmissionConfigV2
+      { maxNumUnacknowledgedTxIds = fromIntegral txCount
+      , maxNumTxIdsToRequest      = fromIntegral txCount
+      }
+    leaseUntil = addTime (interTxSpace policy) now
+
+    (peerState1, peerInFlight1, sharedState1) =
+      handleReceivedTxIds (const False) now policy
+        (fromIntegral txCount)
+        [ (txid, size) | (txid, size, _) <- psTxs ]
+        (emptyPeerTxLocalState { peerRequestedTxIds = fromIntegral txCount })
+        emptyPeerTxInFlight emptySharedTxState
+
+    keyed :: [(TxKey, SizeInBytes, TxPickable)]
+    keyed = [ (lookupKeyOrFail txid sharedState1, size, pickable)
+            | (txid, size, pickable) <- psTxs ]
+
+    sizeOf :: TxKey -> SizeInBytes
+    sizeOf key = peerAvailableTxIds peerState1 IntMap.! unTxKey key
+
+    peerState2   = peerState1 { peerRequestedTxsSize = psInflight }
+    sharedState2 = sharedState1 {
+        sharedTxTable =
+          List.foldl' block (sharedTxTable sharedState1) keyed
+      }
+    block tbl (TxKey k, _, pickable) =
+      case pickable of
+        TxPickable   -> tbl
+        TxSubmitting -> IntMap.adjust (\e -> e { txInSubmission = True }) k tbl
+        TxResolved   -> IntMap.delete k tbl
+
+    (action, peerState', _, sharedState') =
+      nextPeerAction now policy config peerAddr
+                     peerState2 peerInFlight1 sharedState2
+
+    -- The model: nothing at the inflight limit, else walk the
+    -- advertisement once per key. Returns the request, and whether a tx
+    -- passed over ahead of a requested one would not have fit.
+    (expected, passedOver) =
+      if psInflight >= psInflightLimit
+         then ([], False)
+         else walk IntSet.empty True 0 keyed
+    expectedSet = IntSet.fromList (fmap unTxKey expected)
+
+    -- The number of txs the peer can claim.
+    claimable :: Int
+    claimable = IntSet.size $ IntSet.fromList
+      [ k | (TxKey k, _, TxPickable) <- keyed ]
+
+    -- The request's size as of each tx after its first.
+    laterSizes :: [SizeInBytes]
+    laterSizes = drop 1 (scanl1 (+) (fmap sizeOf expected))
+
+    walk :: IntSet.IntSet -> Bool -> SizeInBytes
+         -> [(TxKey, SizeInBytes, TxPickable)]
+         -> ([TxKey], Bool)
+    walk _ _ _ [] = ([], False)
+    walk seen first acc ((key@(TxKey k), size, pickable) : rest)
+      | IntSet.member k seen = walk seen first acc rest
+      | pickable /= TxPickable =
+          let (picked, passed) = walk seen first acc rest in
+          (picked, passed || not (fits first acc size) && not (null picked))
+      | fits first acc size =
+          let (picked, passed) =
+                walk (IntSet.insert k seen) False (acc + size) rest in
+          (key : picked, passed)
+      | otherwise = ([], False)
+
+    -- The first tx of a request fits whatever its size; a later one must
+    -- keep the request within both limits.
+    fits :: Bool -> SizeInBytes -> SizeInBytes -> Bool
+    fits first acc size =
+         first
+      || (   acc + size <= psBatchLimit
+          && psInflight + acc + size <= psInflightLimit) in
+    checkCoverage $
+    cover 5 passedOver
+      "a tx the peer cannot claim, and which would not fit, is passed over" $
+    cover 5 (null expected) "nothing to request" $
+    cover 5 (psInflight == psInflightLimit) "inflight at the limit" $
+    cover 2 (not (null expected) && all ((== 0) . sizeOf) expected
+                                 && length expected < claimable)
+      "only txs of size zero ahead of a claimable tx which does not fit" $
+    cover 5 (any ((== 0) . sizeOf) expected) "a tx of size zero is requested" $
+    cover 2 (psBatchLimit `elem` laterSizes)
+      "a later tx fits the batch limit exactly" $
+    cover 2 (any ((== psInflightLimit) . (+ psInflight)) laterSizes)
+      "a later tx fits the inflight limit exactly" $
+    counterexample ("expected: " ++ show expected) $
+    counterexample ("action: " ++ show action) $
+    case action of
+      PeerRequestTxs picked ->
+        conjoin
+          [ picked === expected
+          , counterexample "inflight size" $
+              peerRequestedTxsSize peerState'
+                === psInflight + sum (fmap sizeOf expected)
+          , counterexample "an entry was not claimed exactly once" $
+              conjoin
+                [ fmap (\e -> (txLease e, txAttempt e))
+                       (IntMap.lookup k (sharedTxTable sharedState'))
+                    === Just (TxLeased peerAddr leaseUntil, 1)
+                | TxKey k <- expected
+                ]
+          , counterexample "an entry outside the request changed" $
+              IntMap.withoutKeys (sharedTxTable sharedState') expectedSet
+                === IntMap.withoutKeys (sharedTxTable sharedState2) expectedSet
+          ]
+      _ -> counterexample "a request was expected" (null expected)
 
 -- | Advertised transaction sizes and a policy covering either a large
 -- inflight window, or a first transaction at the hard batch limit with

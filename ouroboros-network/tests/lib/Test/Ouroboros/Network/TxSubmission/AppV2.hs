@@ -126,6 +126,8 @@ tests = testGroup "AppV2"
                                          prop_txSubmission_fastTierWired
   , testProperty "txSubmission/sizeTolerance"
                                          prop_txSubmission_sizeTolerance
+  , testProperty "txSubmission/zeroSizeAdvertised"
+                                         prop_txSubmission_zeroSizeAdvertised
   , testProperty "inflight"              prop_txSubmission_inflight
   , testProperty "windowMismatch"        prop_txSubmission_windowMismatch
   , testProperty "resilientToImpairment" prop_txSubmission_resilientToImpairment
@@ -1187,6 +1189,108 @@ prop_txSubmission_sizeTolerance (SizeSlack slack larger) =
       , outboundWindows = Map.empty
       , decisionPolicy = unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2
       }
+
+-- | For each tx of a lone peer, in advertisement order, whether it is
+-- advertised with a size of zero: none, or any mix.
+newtype ZeroSized = ZeroSized [Bool]
+  deriving Show
+
+instance Arbitrary ZeroSized where
+  arbitrary = do
+    n <- choose (1, 30)
+    ZeroSized <$> frequency
+      [ (1, pure (replicate n False))
+      , (3, vectorOf n (frequency [(1, pure True), (9, pure False)]))
+      ]
+  shrink (ZeroSized zs) = [ ZeroSized zs' | zs' <- shrink zs, not (null zs') ]
+
+-- | The inbound ends a peer which advertises a txid with a size of zero,
+-- at the txid reply which carries it, with an error naming that reply's
+-- txids of size zero. No txid of that reply or a later one is requested.
+-- A blocking request is sent with nothing left unacknowledged, so when
+-- its reply carries the zero, exactly the txs of the replies before it
+-- were requested and are in the mempool; a zero in a pipelined reply may
+-- overtake bodies still to request or submit, which leaves a prefix.
+-- Without a zero every tx is requested and delivered. The bodies are
+-- within the size tolerance of zero, so no size check on a body would end
+-- the peer; three txs fill a body batch, so txid requests are pipelined.
+prop_txSubmission_zeroSizeAdvertised :: Property
+prop_txSubmission_zeroSizeAdvertised = property $ \(ZeroSized zeros) ->
+  let
+    txs = [ Tx { getTxId = txid
+               , getTxSize = if zero then 10 else 1000
+               , getTxAdvSize = if zero then 0 else 1000
+               , getTxValid = True, getTxParent = Nothing }
+          | (txid, zero) <- zip [1 ..] zeros ]
+    isZero tx = getTxAdvSize tx == 0
+
+    -- the exchanges are over in seconds; settled ten seconds after them
+    tr = runSimTrace (txSubmissionSimulationSettling 10 Set.empty 0 st)
+    events = selectTraceEventsDynamic tr :: [PeerInboundTraceType]
+    errors = [ e | PeerInboundTrace _ (TraceTxInboundError e) <- events ]
+    requested =
+      concat [ txids
+             | PeerInboundTrace _ (TraceTxInboundRequestTxs txids) <- events ]
+
+    -- The txid replies the outbound sent, in order: whether the request
+    -- was blocking, and the txs advertised.
+    replies :: [(Bool, [Tx Int])]
+    replies = go txs
+      [ (blocking, n)
+      | PeerOutboundRequest _ (RequestTxIds blocking _ _ _ n)
+          <- selectTraceEventsDynamic tr :: [PeerOutboundRequest Int]
+      ]
+      where
+        go _    []                      = []
+        go rest ((blocking, n) : more) =
+          let (reply, rest') = splitAt n rest in
+          (blocking, reply) : go rest' more
+
+    (clean, dirty) = break (any isZero . snd) replies
+    before    = map getTxId (concatMap snd clean)
+    zeroReply = case dirty of { r : _ -> Just r; [] -> Nothing }
+    expectedErrors =
+      [ ProtocolErrorTxSizeZero [ getTxId tx | tx <- reply, isZero tx ]
+      | (_, reply) <- take 1 dirty ]
+
+    st = TxSubmissionState
+      { peerMap = Map.singleton 1 (txs, Nothing, Nothing)
+      , peerImpairment = Map.empty
+      , outboundVersion = maxBound
+      , submissionConfig = defaultTxSubmissionConfigV2
+      , outboundWindows = Map.empty
+      , decisionPolicy =
+          (unsafeMkTxDecisionPolicy defaultTxSubmissionConfigV2)
+            { txsSizePerBatch = 3000 }
+      } in
+    checkCoverage $
+    cover 20 (null zeroReply) "no txid of size zero" $
+    cover 10 (fmap fst zeroReply == Just True)
+      "a txid of size zero in a blocking reply" $
+    cover 5 (fmap fst zeroReply == Just False)
+      "a txid of size zero in a pipelined reply" $
+    case traceResult True tr of
+      Left e -> counterexample (show e) $ counterexample (ppSayTrace tr) False
+      Right (inmp, _, _) ->
+        let inIds = map getTxId inmp in
+        counterexample (ppSayTrace tr) $
+        counterexample
+          ("replies: " ++ show (map (fmap (map getTxId)) replies)) $
+        counterexample ("requested: " ++ show requested) $
+        counterexample ("in the mempool: " ++ show inIds) $
+             counterexample "errors" (errors === expectedErrors)
+        .&&. case zeroReply of
+               Nothing ->
+                      requested === map getTxId txs
+                 .&&. inIds === map getTxId txs
+               Just (True, _) ->
+                      requested === before
+                 .&&. inIds === before
+               Just (False, _) ->
+                      counterexample "requested past the reply with a zero"
+                        (requested `List.isPrefixOf` before)
+                 .&&. counterexample "in the mempool, never requested"
+                        (inIds `List.isPrefixOf` requested)
 
 -- | The validity of a lone peer's txs, up to three batches' worth: all
 -- valid, all invalid, a burst of invalid ones then valid ones, or any

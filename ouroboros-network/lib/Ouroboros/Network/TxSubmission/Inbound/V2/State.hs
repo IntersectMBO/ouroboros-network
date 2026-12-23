@@ -546,6 +546,13 @@ pickRequestTxsAction ctx@PeerActionContext { pacNow, pacPolicy, pacPeerState, pa
            maxOutstandingTxBatchesPerPeer pacPolicy
          -> ([], 0, sharedTxTable pacSharedState)
 
+         -- At the inflight size limit nothing is requested, whatever its
+         -- size.
+         | peerRequestedTxsSize pacPeerState
+           >=
+           txsSizeInflightPerPeer pacPolicy
+         -> ([], 0, sharedTxTable pacSharedState)
+
          | otherwise
          -> go IntSet.empty [] 0 (sharedTxTable pacSharedState) candidates
       where
@@ -565,7 +572,10 @@ pickRequestTxsAction ctx@PeerActionContext { pacNow, pacPolicy, pacPeerState, pa
           ]
 
         -- Select transactions to request by iterating through candidates in
-        -- peer advertisement order until the size budget is consumed.
+        -- peer advertisement order until the size budget is consumed. The
+        -- budget applies to selectable txs only: a tx this peer cannot
+        -- claim is skipped whatever its size, and the first selectable tx
+        -- which does not fit ends the batch.
         --
         -- The same key may legitimately appear more than once in the
         -- queue (see 'pickBufferedTxsToSubmit' for the fork-switch
@@ -586,48 +596,44 @@ pickRequestTxsAction ctx@PeerActionContext { pacNow, pacPolicy, pacPeerState, pa
         go _    selectedRev selectedSize txTable [] = (reverse selectedRev, selectedSize, txTable)
         go seen selectedRev selectedSize txTable ((k, txSize) : rest)
           | IntSet.member k seen = go seen selectedRev selectedSize txTable rest
-          | exceedsBudget selectedSize txSize =
-              (reverse selectedRev, selectedSize, txTable)
-          | otherwise =
-              case IntMap.lookup k txTable of
-                  Just txEntry ->
-                    if txSelectable ctx (TxKey k) txEntry
-                       then
-                         go (IntSet.insert k seen)
-                            (TxKey k : selectedRev)
-                            (selectedSize + txSize)
-                            (IntMap.insert k (claimTx (pacPeerAddr ctx) leaseUntil txEntry)
-                                           txTable)
-                            rest
-                       else go seen selectedRev selectedSize txTable rest
-                  -- Entry resolved or swept since this peer's local state last synced; skip.
-                  Nothing -> go seen selectedRev selectedSize txTable rest
+          | Just txEntry <- IntMap.lookup k txTable
+          , txSelectable ctx (TxKey k) txEntry =
+              if exceedsBudget selectedRev selectedSize txSize
+                 then (reverse selectedRev, selectedSize, txTable)
+                 else
+                   go (IntSet.insert k seen)
+                      (TxKey k : selectedRev)
+                      (selectedSize + txSize)
+                      (IntMap.insert
+                         k (claimTx (pacPeerAddr ctx) leaseUntil txEntry)
+                         txTable)
+                      rest
+          -- Not selectable, or the entry was resolved or swept since this
+          -- peer's local state last synced; skip.
+          | otherwise = go seen selectedRev selectedSize txTable rest
 
         -- Check if the size is within the budget.
         --
-        -- The inflight size limit is soft by up to one tx size, so a peer with
-        -- spare capacity may still request its first tx in a batch even when
-        -- that single tx exceeds the remaining byte budget.  The per-batch
-        -- limit is hard, except for the first transaction in a batch, so
-        -- that a tx larger than `txsSizePerBatch` does not block the peer.
+        -- The inflight size limit is soft by up to one tx size: the walk
+        -- starts only with spare capacity, and the first tx of a batch is
+        -- then requested even when it exceeds the remaining byte budget.
+        -- The per-batch limit is hard, except for the first transaction in
+        -- a batch, so that a tx larger than `txsSizePerBatch` does not
+        -- block the peer.
         --
         -- An advertised txid with size above `max_TX_SIZE` is a protocol
         -- error, so a batch which exceeds `txsSizePerBatch` holds a single tx
         -- of at most `max_TX_SIZE`.  `saneTxDecisionPolicy` accounts for it
         -- when checking that a reply fits within the `StTxs` size limit.
-        exceedsBudget selectedSize txSize
-            | selectedSize /= 0
-            , selectedSize + txSize > txsSizePerBatch pacPolicy = True
-            | selectedSize + txSize <= sizeBudget = False
-            | selectedSize /= 0 = True
-            | otherwise = peerRequestedTxsSize pacPeerState >= txsSizeInflightPerPeer pacPolicy
+        exceedsBudget selectedRev selectedSize txSize =
+             not (null selectedRev)
+          && (   selectedSize + txSize > txsSizePerBatch pacPolicy
+              || selectedSize + txSize > sizeBudget)
 
         -- Remaining bytes available for requesting new tx, based on the
-        -- per-peer inflight size limit.
+        -- per-peer inflight size limit, which the walk starts below.
         sizeBudget =
-          if peerRequestedTxsSize pacPeerState >= txsSizeInflightPerPeer pacPolicy
-             then 0
-             else txsSizeInflightPerPeer pacPolicy - peerRequestedTxsSize pacPeerState
+          txsSizeInflightPerPeer pacPolicy - peerRequestedTxsSize pacPeerState
 
 
 -- | Determine txid acknowledgment and request counts, if any work is available.

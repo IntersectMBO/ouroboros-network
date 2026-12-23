@@ -97,7 +97,8 @@ genChainedTxs n = go 0 Map.empty []
                              , (3, Just . (baseId +) <$> choose (0, i - 1))
                              ]
           ownValid <- frequency [ (3, return True), (1, return False) ]
-          size     <- chooseEnum (0, 1024)
+          -- an advertised size of zero is a protocol error
+          size     <- chooseEnum (1, 1024)
           let parentValid    = maybe True (validMap Map.!) parent
               effectiveValid = ownValid && parentValid
               tx = Tx

@@ -1197,6 +1197,9 @@ data TxSubmissionProtocolError =
      | forall txid. (Typeable txid, Show txid, Eq txid)
        => ProtocolErrorTxSizeTooLarge [(txid, SizeInBytes)]
      -- ^ a list of txids advertised with a size above `max_TX_SIZE`.
+     | forall txid. (Typeable txid, Show txid, Eq txid)
+       => ProtocolErrorTxSizeZero [txid]
+     -- ^ a list of txids advertised with a size of zero.
 
 instance Eq   TxSubmissionProtocolError where
     ProtocolErrorTxNotRequested    == ProtocolErrorTxNotRequested      = True
@@ -1215,6 +1218,12 @@ instance Eq   TxSubmissionProtocolError where
           Nothing   -> False
           Just Refl -> as == as'
     ProtocolErrorTxSizeTooLarge {} == _ = False
+    ProtocolErrorTxSizeZero (as :: [a])
+      == ProtocolErrorTxSizeZero (as' :: [a']) =
+        case eqT @a @a' of
+          Nothing   -> False
+          Just Refl -> as == as'
+    ProtocolErrorTxSizeZero {} == _ = False
 
 deriving instance Show TxSubmissionProtocolError
 
@@ -1227,6 +1236,8 @@ instance Exception TxSubmissionProtocolError where
       "The peer received txs with wrong sizes " ++ show txids
   displayException (ProtocolErrorTxSizeTooLarge txids) =
       "The peer advertised txs above the maximum tx size " ++ show txids
+  displayException (ProtocolErrorTxSizeZero txids) =
+      "The peer advertised txs with a size of zero " ++ show txids
 
 data TxSubmissionInitDelay =
      TxSubmissionInitDelay DiffTime

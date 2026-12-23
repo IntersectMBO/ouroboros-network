@@ -50,6 +50,11 @@ mapTxSubmissionMempoolReader f rdr =
 -- even for tx sequence numbers returned in previous snapshots. This happens
 -- when the transaction has been removed from the mempool between snapshots.
 --
+-- The size 'mempoolTxIdsAfter' gives for a transaction is the one advertised
+-- to the peer. It must be at least 1 and at most `max_TX_SIZE`: the V2
+-- inbound side disconnects from a peer which advertises a size outside that
+-- range.
+--
 data MempoolSnapshot txid tx idx =
      MempoolSnapshot {
        mempoolTxIdsAfter :: idx -> [(txid, idx, SizeInBytes)],
