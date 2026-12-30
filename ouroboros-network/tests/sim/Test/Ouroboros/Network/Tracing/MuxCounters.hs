@@ -34,7 +34,7 @@ events =
     , Mux.TraceEgressCounters scheduling
     ]
   where
-    scheduling = Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0 [] 0 0 0 0 0 0 [] [] []
+    scheduling = Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0 [] 0 0 0 0 0 0 []
 
 -- | A new constructor fails to compile here: 'events' is then to list it.
 _covered :: Mux.CountersTrace -> ()
@@ -70,8 +70,6 @@ prop_counters_namespaces =
     full    = Mux.TraceEgressCounters $
       Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0
         [ (b, 0) | b <- Mux.egressWaitBounds ] 0 0 0 0 0 0
-        [ (b, 0) | b <- Mux.egressBurstBounds ]
-        [ (w, 0) | w <- Mux.egressBurstWidths ]
         [ (t, Mux.TierCounts 0 0 0 0 [ (f, 0) | f <- Mux.egressSlowdownBounds ])
         | t <- map Mux.tierNumber [minBound .. maxBound] ++ [maxBound] ]
     traced     = map metricName (asMetrics full)

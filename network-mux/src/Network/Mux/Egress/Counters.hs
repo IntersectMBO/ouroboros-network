@@ -8,8 +8,6 @@ module Network.Mux.Egress.Counters
   , TierCounts (..)
   , schedulingCounts
   , egressWaitBounds
-  , egressBurstBounds
-  , egressBurstWidths
   , egressServedWindow
   , egressSlowdownBounds
   ) where
@@ -22,9 +20,8 @@ import Data.Word (Word64, Word8)
 import GHC.Generics (Generic)
 
 import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), TierGrants (..),
-           bucketSnapshot, burstBounds, burstWidths, emptyBucketStats,
-           servedByTier, servedWindow, servedWithin, slowdownBounds,
-           slowedByTier, waitBounds)
+           bucketSnapshot, emptyBucketStats, servedByTier, servedWindow,
+           servedWithin, slowdownBounds, slowedByTier, waitBounds)
 import Network.Mux.Types (tierNumber, unrankedNumber)
 
 -- | Scheduled egress. Counters are cumulative; the level and the queue
@@ -49,10 +46,6 @@ data SchedulingCounts = SchedulingCounts {
                                        --   from a first credited bearer queued to none
   scBusyTime           :: !DiffTime,   -- ^ time with a credited bearer queued on the budget
   scContendedTime      :: !DiffTime,   -- ^ time with two or more, when the order decides
-  scBurstsOver         :: ![(DiffTime, Word64)],
-    -- ^ busy periods longer than each bound
-  scBurstsWider        :: ![(Int, Word64)],
-    -- ^ busy periods with at least this many credited bearers queued at once
   scTiers              :: ![(Word8, TierCounts)]
     -- ^ by tier: what was granted its bearers, the fast path's grants
     --   included, and how many wait now
@@ -77,14 +70,6 @@ data TierCounts = TierCounts {
 -- | The token-wait bounds 'scWaitsOver' counts against.
 egressWaitBounds :: [DiffTime]
 egressWaitBounds = waitBounds
-
--- | The busy-period lengths 'scBurstsOver' counts against.
-egressBurstBounds :: [DiffTime]
-egressBurstBounds = burstBounds
-
--- | The queue widths 'scBurstsWider' counts against.
-egressBurstWidths :: [Int]
-egressBurstWidths = burstWidths
 
 -- | How long a grant keeps its bearer in 'tcServed', and over how long its
 -- slowdown is weighted.
@@ -134,8 +119,6 @@ schedulingCounts now (budget, slice_m) = do
     scBursts             = bsBursts b,
     scBusyTime           = bsBusyTime b,
     scContendedTime      = bsContendedTime b,
-    scBurstsOver         = zip burstBounds (bsBurstsOver b),
-    scBurstsWider        = zip burstWidths (bsBurstsWider b),
     scTiers              = tiers
   }
   where

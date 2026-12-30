@@ -78,8 +78,6 @@ module Network.Mux
   , TierGrants (..)
   , countersInterval
   , egressWaitBounds
-  , egressBurstBounds
-  , egressBurstWidths
   , egressServedWindow
   , egressSlowdownBounds
     -- * Errors
@@ -128,8 +126,7 @@ import Network.Mux.Egress.Bucket (Bucket, BucketHandle, Rotation (..),
            TierGrants (..), attachFloor, newBucket, registerBearer,
            setBucketRate, setRank, setRankSource)
 import Network.Mux.Egress.Counters (SchedulingCounts (..), TierCounts (..),
-           egressBurstBounds, egressBurstWidths, egressServedWindow,
-           egressSlowdownBounds, egressWaitBounds)
+           egressServedWindow, egressSlowdownBounds, egressWaitBounds)
 import Network.Mux.Ingress as Ingress
 import Network.Mux.Timeout
 import Network.Mux.Trace

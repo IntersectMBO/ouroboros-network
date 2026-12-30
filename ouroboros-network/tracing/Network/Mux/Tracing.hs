@@ -741,7 +741,6 @@ instance LogFormatting Mux.CountersTrace where
                                               , Mux.scBudgetLevel, Mux.scBudgetQueued
                                               , Mux.scSliceQueued, Mux.scBursts
                                               , Mux.scBusyTime, Mux.scContendedTime
-                                              , Mux.scBurstsOver, Mux.scBurstsWider
                                               , Mux.scTiers } =
           object
             [ "directBytes" .= scDirectBytes
@@ -761,8 +760,6 @@ instance LogFormatting Mux.CountersTrace where
             , "bursts" .= scBursts
             , "busyTime" .= (realToFrac scBusyTime :: Double)
             , "contendedTime" .= (realToFrac scContendedTime :: Double)
-            , "burstsOver" .= [ (realToFrac b :: Double, n) | (b, n) <- scBurstsOver ]
-            , "burstsWider" .= scBurstsWider
             , "tiers" .= [ object [ "tier" .= t, "name" .= tierName t
                                   , "bytes" .= Mux.tcBytes c, "batches" .= Mux.tcBatches c
                                   , "queued" .= Mux.tcQueued c
@@ -827,8 +824,6 @@ instance LogFormatting Mux.CountersTrace where
                                                       , Mux.scSliceQueued, Mux.scBursts
                                                       , Mux.scBusyTime
                                                       , Mux.scContendedTime
-                                                      , Mux.scBurstsOver
-                                                      , Mux.scBurstsWider
                                                       , Mux.scTiers } =
           [ IntM    (prefix <> ".direct.bytes")           (fromIntegral scDirectBytes)
           , IntM    (prefix <> ".slice.bytes")            (fromIntegral scSliceBytes)
@@ -847,10 +842,6 @@ instance LogFormatting Mux.CountersTrace where
           , DoubleM (prefix <> ".budget.busyTime")        (realToFrac scBusyTime)
           , DoubleM (prefix <> ".budget.contendedTime")   (realToFrac scContendedTime)
           ] ++
-          [ IntM (prefix <> burstsOverSuffix (realToFrac b)) (fromIntegral n)
-          | (b, n) <- scBurstsOver ] ++
-          [ IntM (prefix <> ".budget.burstsWider." <> showT w) (fromIntegral n)
-          | (w, n) <- scBurstsWider ] ++
           concat [ [ IntM (tier <> ".bytes")   (fromIntegral (Mux.tcBytes c))
                    , IntM (tier <> ".batches") (fromIntegral (Mux.tcBatches c))
                    , IntM (tier <> ".queued")  (fromIntegral (Mux.tcQueued c))
@@ -929,11 +920,6 @@ egressMetricsDoc =
       , (".budget.contendedTime",
          "Seconds with two or more credited bearers queued, strict priority deciding.")
       ] ++
-      [ (burstsOverSuffix (realToFrac b), "Busy periods longer than this bound.")
-      | b <- Mux.egressBurstBounds ] ++
-      [ (".budget.burstsWider." <> showT w,
-         "Busy periods with at least this many credited bearers queued at once.")
-      | w <- Mux.egressBurstWidths ] ++
       concat [ [ (".tier." <> name <> ".bytes",   "Bytes granted " <> who <> ", the fast path included.")
                , (".tier." <> name <> ".batches", "Batches granted " <> who <> ", the fast path included.")
                , (".tier." <> name <> ".queued",
@@ -960,12 +946,6 @@ waitsOverSuffix b
 -- | @.slowed.4x@ and so on, one per bound, after a tier's prefix.
 slowedSuffix :: Double -> Text
 slowedSuffix f = ".slowed." <> showT (round f :: Integer) <> "x"
-
--- | @.budget.burstsOver.100ms@ and so on, one per bound.
-burstsOverSuffix :: Double -> Text
-burstsOverSuffix b
-  | b < 1     = ".budget.burstsOver." <> showT (round (b * 1000) :: Integer) <> "ms"
-  | otherwise = ".budget.burstsOver." <> showT (round b :: Integer) <> "s"
 
 -- | The tiers diffusion assigns; any other number is shown as such. 2 and 3
 -- are the residual tier's credit classes; until the buckets exist every

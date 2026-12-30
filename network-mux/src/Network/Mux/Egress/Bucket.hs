@@ -62,8 +62,6 @@ module Network.Mux.Egress.Bucket
   , TierGrants (..)
   , Served (..)
   , waitBounds
-  , burstBounds
-  , burstWidths
   , slowdownBounds
   , emptyBucketStats
   , bucketSnapshot
@@ -168,15 +166,14 @@ data GrantSource = FromBucket | FromBorrow | FromFloor
   deriving (Eq, Show)
 
 -- | How many credited bearers are queued now, and the busy period in
--- progress, if any: since when credited bearers have been queued, since when
--- two or more, and the most at once. Bearers at rest rank or unranked wait
--- for what the credited leave, so they are not counted: a queue of them
--- alone is not contention.
+-- progress, if any: since when credited bearers have been queued, and since
+-- when two or more. Bearers at rest rank or unranked wait for what the
+-- credited leave, so they are not counted: a queue of them alone is not
+-- contention.
 data BurstState = BurstState {
   buQueued         :: !Int,
   buSince          :: !(Maybe Time),
   buContendedSince :: !(Maybe Time),
-  buPeak           :: !Int,
   buSeen           :: !Time
     -- ^ the latest instant a snapshot counted the open periods to; a
     -- period closes no earlier, so what a snapshot published stands
@@ -185,7 +182,7 @@ data BurstState = BurstState {
 
 -- | Nobody queued, no period open, nothing seen.
 emptyBurstState :: BurstState
-emptyBurstState = BurstState 0 Nothing Nothing 0 (Time 0)
+emptyBurstState = BurstState 0 Nothing Nothing (Time 0)
 
 -- | What a bucket has handed out since it was created.
 data BucketStats = BucketStats {
@@ -200,9 +197,6 @@ data BucketStats = BucketStats {
                                  --   queued to none
   bsBusyTime      :: !DiffTime,  -- ^ time with a credited bearer queued
   bsContendedTime :: !DiffTime,  -- ^ time with two or more queued, when the order decides
-  bsBurstsOver    :: ![Word64],  -- ^ busy periods longer than each of 'burstBounds'
-  bsBurstsWider   :: ![Word64],  -- ^ busy periods with at least each of 'burstWidths'
-                                 --   credited bearers queued at once
   bsTiers         :: !(Map Word8 TierGrants),
                                  -- ^ what was granted, by the tier it was granted
                                  --   at, the fast path's grants included
@@ -280,15 +274,6 @@ slowedByTier m = Map.fromListWith (zipWith (+))
 tierOfKey :: WaitKey -> Word8
 tierOfKey (rank, _) = fromIntegral (rank `shiftR` 24)
 
--- | The busy-period lengths 'bsBurstsOver' counts against: a fan-out at a
--- high budget is tens of milliseconds, at a low one seconds.
-burstBounds :: [DiffTime]
-burstBounds = [0.01, 0.03, 0.1, 0.3, 1]
-
--- | The queue widths 'bsBurstsWider' counts against.
-burstWidths :: [Int]
-burstWidths = [2, 4, 8, 16, 32]
-
 -- | The token-wait bounds 'bsWaitsOver' counts against.
 waitBounds :: [DiffTime]
 waitBounds = [0.001, 0.01, 0.1, 1, 10]
@@ -308,8 +293,7 @@ strictZipWith _ _ _ = []
 
 emptyBucketStats :: BucketStats
 emptyBucketStats = BucketStats 0 0 0 0 0 0 (zeros waitBounds)
-                               0 0 0 (zeros burstBounds) (zeros burstWidths)
-                               Map.empty Map.empty (Time 0)
+                               0 0 0 Map.empty Map.empty (Time 0)
 
 -- | The credited bearers queued went from @n0@ to @n1@ at @now@. The clock
 -- is read before the transaction, so @now@ can trail the step before this
@@ -327,9 +311,8 @@ burstStep !now n0 n1 (bu0, st0) =
     !at     = max now (buSeen bu0)
     closeAt = at
     started (bu, st)
-      | n0 == 0 && n1 >= 1 = (bu { buSince = Just at, buPeak = n1 },
-                              st { bsBursts = bsBursts st + 1 })
-      | otherwise          = (bu { buPeak = max (buPeak bu) n1 }, st)
+      | n0 == 0 && n1 >= 1 = (bu { buSince = Just at }, st { bsBursts = bsBursts st + 1 })
+      | otherwise          = (bu, st)
     contended (bu, st)
       | n0 < 2 && n1 >= 2
       = (bu { buContendedSince = Just at }, st)
@@ -339,13 +322,8 @@ burstStep !now n0 n1 (bu0, st0) =
       | otherwise = (bu, st)
     ended (bu, st)
       | n0 >= 1 && n1 == 0, Just since <- buSince bu
-      = let len = max 0 (closeAt `diffTime` since)
-        in ( bu { buSince = Nothing, buContendedSince = Nothing, buPeak = 0 }
-           , st { bsBusyTime    = bsBusyTime st + len
-                , bsBurstsOver  = strictZipWith (\b c -> if len > b then c + 1 else c)
-                                          burstBounds (bsBurstsOver st)
-                , bsBurstsWider = strictZipWith (\w c -> if buPeak bu >= w then c + 1 else c)
-                                          burstWidths (bsBurstsWider st) } )
+      = ( bu { buSince = Nothing, buContendedSince = Nothing }
+        , st { bsBusyTime = bsBusyTime st + max 0 (closeAt `diffTime` since) } )
       | otherwise = (bu, st)
 
 recordGrant :: Word8  -- ^ the tier it was granted at

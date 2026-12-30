@@ -7665,18 +7665,17 @@ replayStats sch@BucketSched { schSlice, schBearers } =
 
     -- busy periods from the credited queue's lengths, in the order they
     -- changed: a bearer at rest rank or beyond joins and leaves unseen
-    withBursts rk q st = go 0 Nothing Nothing 0 st (creditedLengths 0 q)
+    withBursts rk q st = go (0 :: Int) Nothing Nothing st (creditedLengths 0 q)
       where
         creditedLengths _ [] = []
         creditedLengths c ((t, _, k, joined) : rest)
           | rk k < 4     = let c' = if joined then c + 1 else c - 1
                            in (t, c') : creditedLengths c' rest
           | otherwise    = creditedLengths c rest
-        go _ _ _ _ acc [] = acc
-        go n0 since cSince peak acc ((t, n1) : rest) =
+        go _ _ _ acc [] = acc
+        go n0 since cSince acc ((t, n1) : rest) =
           let started = n0 == 0 && n1 >= 1
               since'  = if started then Just t else since
-              peak'   = if started then n1 else max peak n1
               acc1    = if started then acc { Bucket.bsBursts = Bucket.bsBursts acc + 1 } else acc
               (cSince', acc2)
                 | n0 < 2 && n1 >= 2, Nothing <- cSince = (Just t, acc1)
@@ -7687,18 +7686,11 @@ replayStats sch@BucketSched { schSlice, schBearers } =
           in if n0 >= 1 && n1 == 0
                 then case since' of
                        Just s0 ->
-                         let len = t `diffTime` s0
-                             acc3 = acc2 {
-                               Bucket.bsBusyTime    = Bucket.bsBusyTime acc2 + len,
-                               Bucket.bsBurstsOver  =
-                                 zipWith (\b c -> if len > b then c + 1 else c)
-                                         Bucket.burstBounds (Bucket.bsBurstsOver acc2),
-                               Bucket.bsBurstsWider =
-                                 zipWith (\w c -> if peak' >= w then c + 1 else c)
-                                         Bucket.burstWidths (Bucket.bsBurstsWider acc2) }
-                         in go n1 Nothing cSince' 0 acc3 rest
-                       Nothing -> go n1 Nothing cSince' 0 acc2 rest
-                else go n1 since' cSince' peak' acc2 rest
+                         let acc3 = acc2 { Bucket.bsBusyTime =
+                                             Bucket.bsBusyTime acc2 + (t `diffTime` s0) }
+                         in go n1 Nothing cSince' acc3 rest
+                       Nothing -> go n1 Nothing cSince' acc2 rest
+                else go n1 since' cSince' acc2 rest
 
     -- bytes and rank of take @k@ of bearer @b@
     bytesOf (b, k) = let bb = schBearers !! b
@@ -7721,8 +7713,6 @@ replayStats sch@BucketSched { schSlice, schBearers } =
            Bucket.bsBursts        = 0,
            Bucket.bsBusyTime      = 0,
            Bucket.bsContendedTime = 0,
-           Bucket.bsBurstsOver    = map (const 0) Bucket.burstBounds,
-           Bucket.bsBurstsWider   = map (const 0) Bucket.burstWidths,
            -- every grant at its rank, the fast path's included
            Bucket.bsTiers         = M.fromListWith (<>)
                                       [ (rk k, Bucket.TierGrants (fromIntegral (bytesOf k)) 1)
@@ -8138,41 +8128,13 @@ prop_busy_time_monotone (BusyTrace ops) =
     cover 10 (or [ o | (_, o, _) <- model 1 ]) "a snapshot inside a busy period" $
     cover 5  (or [ o | (_, o, _) <- model 2 ]) "a snapshot inside a contended period" $
     cover 5  (or [ c | (_, _, c) <- model 1 ]) "a busy period closed at a snapshot's instant" $
-    cover 2  (or (snd (lengths ops))) "a period over a bound only by a snapshot's instant" $
     counterexample (show snaps) $
          counterexample "busy fell" (nonDecreasing (map fst snaps))
     .&&. counterexample "contended fell" (nonDecreasing (map snd snaps))
     .&&. counterexample "contended beyond busy" (all (\(b, c) -> c <= b) snaps)
     .&&. counterexample "busy" (map fst snaps === [ v | (v, _, _) <- model 1 ])
     .&&. counterexample "contended" (map snd snaps === [ v | (v, _, _) <- model 2 ])
-    .&&. counterexample "bursts over" (overs === fst (lengths ops))
   where
-    -- the histogram counts each closed period at the length busy time
-    -- counted it: every step at its clock or the latest clock before it,
-    -- if later
-    lengths :: [BusyOp] -> ([[Word64]], [Bool])
-    lengths = walkL (0 :: Int) Nothing (Time 0) []
-      where
-        walkL _ _ _ _ [] = ([], [])
-        walkL q open seen ls (BusyJoin t : rest) =
-          walkL (q + 1) (if q == 0 then Just (max t seen) else open) (max t seen) ls rest
-        walkL q open seen ls (BusyLeave t : rest)
-          | q == 1, Just s <- open
-          = let len = max t seen `diffTime` s
-                raw = max 0 (t `diffTime` s)
-                (hs, ms) = walkL 0 Nothing (max t seen) (len : ls) rest
-            in (hs, or [ len > b && not (raw > b) | b <- Bucket.burstBounds ] : ms)
-          | otherwise = walkL (q - 1) open (max t seen) ls rest
-        walkL q open seen ls (BusySnap t : rest) =
-          let (hs, ms) = walkL q open (max t seen) ls rest
-          in ([ fromIntegral (length (filter (> b) ls)) | b <- Bucket.burstBounds ] : hs, ms)
-    overs = goO (0 :: Int) (Bucket.emptyBurstState, Bucket.emptyBucketStats) ops
-    goO _ _ [] = []
-    goO q s (BusyJoin t  : rest) = goO (q + 1) (Bucket.burstStep t q (q + 1) s) rest
-    goO q s (BusyLeave t : rest) = goO (q - 1) (Bucket.burstStep t q (q - 1) s) rest
-    goO q (bu, st) (BusySnap t : rest) =
-      let (bu', st') = Bucket.countedTo t (bu, st)
-      in Bucket.bsBurstsOver st' : goO q (bu', st) rest
     -- the oracle, per snapshot: the periods with @k@ or more queued, each
     -- from its opening to its closing, either at its own clock or, if
     -- later, the latest clock of a step or snapshot before it; an open one
