@@ -18,7 +18,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Typeable
-import Data.Word (Word64)
+import Data.Word (Word64, Word8)
 import Formatting
 import Formatting qualified as F
 
@@ -126,6 +126,15 @@ instance LogFormatting Mux.BearerTrace where
       , "msg"  .= String "Timed out writing SDU"
       ]
     forMachine _dtal Mux.TraceEmitDeltaQ = mempty
+    forMachine _dtal (Mux.TraceEgressGrant len waitedWritable waitedTokens fromFloor (Mux.Rank rank)) = mconcat
+      [ "kind" .= String "Mux.TraceEgressGrant"
+      , "msg"  .= String "Egress grant"
+      , "length" .= String (showT len)
+      , "waitedWritable" .= String (showT waitedWritable)
+      , "waitedTokens" .= String (showT waitedTokens)
+      , "floor" .= fromFloor
+      , "rank" .= rank
+      ]
 #ifdef linux_HOST_OS
     forMachine _dtal (Mux.TraceTCPInfo StructTCPInfo
             { tcpi_snd_mss, tcpi_rcv_mss, tcpi_lost, tcpi_retrans
@@ -179,6 +188,10 @@ instance LogFormatting Mux.BearerTrace where
     forHuman Mux.TraceSDUWriteTimeoutException =
       "Timed out writing SDU"
     forHuman Mux.TraceEmitDeltaQ = mempty
+    forHuman (Mux.TraceEgressGrant len waitedWritable waitedTokens fromFloor (Mux.Rank rank)) =
+      sformat ("Egress grant: bytes " % int % " waited writable " % shown
+               % " waited tokens " % shown % " rank " % int % stext)
+        len waitedWritable waitedTokens rank (if fromFloor then " from the floor" else "")
 #ifdef linux_HOST_OS
     forHuman (Mux.TraceTCPInfo StructTCPInfo
             { tcpi_snd_mss, tcpi_rcv_mss, tcpi_lost, tcpi_retrans
@@ -226,6 +239,8 @@ instance MetaTrace Mux.BearerTrace where
       Namespace [] ["TraceEmitDeltaQ"]
     namespaceFor Mux.TraceTCPInfo {}               =
       Namespace [] ["TCPInfo"]
+    namespaceFor Mux.TraceEgressGrant {}           =
+      Namespace [] ["EgressGrant"]
 
     severityFor (Namespace _ ["RecvHeaderStart"]) _          = Just Debug
     severityFor (Namespace _ ["RecvRaw"]) _                  = Just Debug
@@ -239,6 +254,7 @@ instance MetaTrace Mux.BearerTrace where
     severityFor (Namespace _ ["SDUReadTimeoutException"]) _  = Just Notice
     severityFor (Namespace _ ["SDUWriteTimeoutException"]) _ = Just Notice
     severityFor (Namespace _ ["TCPInfo"]) _                  = Just Debug
+    severityFor (Namespace _ ["EgressGrant"]) _              = Just Debug
     severityFor (Namespace _ ["TraceEmitDeltaQ"]) _          = Nothing
     severityFor _ _                                          = Nothing
 
@@ -267,6 +283,9 @@ instance MetaTrace Mux.BearerTrace where
     documentFor (Namespace _ ["TraceEmitDeltaQ"])       = Nothing
     documentFor (Namespace _ ["TCPInfo"])               = Just
       "TCPInfo."
+    documentFor (Namespace _ ["EgressGrant"])           = Just
+      "Egress scheduler granted a batch: bytes, time waited for the bearer to \
+      \become writable, and time waited for tokens."
     documentFor _                                       = Nothing
 
     allNamespaces = [
@@ -283,6 +302,7 @@ instance MetaTrace Mux.BearerTrace where
       , Namespace [] ["SDUWriteTimeoutException"]
       , Namespace [] ["TraceEmitDeltaQ"]
       , Namespace [] ["TCPInfo"]
+      , Namespace [] ["EgressGrant"]
       ]
 
 instance LogFormatting Mux.ChannelTrace where
@@ -439,6 +459,10 @@ instance LogFormatting Mux.Trace where
       , "miniProtocolDir" .= String (showT dir)
       , "error" .= String (Text.pack $ displayException err)
       ]
+    forMachine _dtal (Mux.TraceEgressRank (Mux.Rank rank)) = mconcat
+      [ "kind" .= String "Mux.TraceEgressRank"
+      , "rank" .= rank
+      ]
 
     forHuman (Mux.TraceState new) =
       sformat ("State: " % shown) new
@@ -465,6 +489,7 @@ instance LogFormatting Mux.Trace where
     forHuman (Mux.TraceMiniProtocolKilled mid dir err) =
       sformat ("Killed" %+ F.parenthesised F.shown %+ "in" %+ F.shown %+ "by" %+ F.angled F.string)
               mid dir (displayException err)
+    forHuman (Mux.TraceEgressRank (Mux.Rank rank)) = "Egress rank " <> showT rank
 
     asMetrics = \case
       Mux.TraceState{} -> []
@@ -486,6 +511,7 @@ instance LogFormatting Mux.Trace where
       Mux.TraceStopping{} -> []
       Mux.TraceStopped{} -> []
       Mux.TraceMiniProtocolKilled{} -> []
+      Mux.TraceEgressRank{} -> []
 
 instance MetaTrace Mux.Trace where
     namespaceFor Mux.TraceState {}                 =
@@ -514,6 +540,8 @@ instance MetaTrace Mux.Trace where
       Namespace [] ["Stopped"]
     namespaceFor Mux.TraceMiniProtocolKilled {}    =
       Namespace [] ["MiniProtocolKilled"]
+    namespaceFor Mux.TraceEgressRank {}            =
+      Namespace [] ["EgressRank"]
 
     severityFor (Namespace _ ["State"]) _            = Just Info
     severityFor (Namespace _ ["CleanExit"]) _        = Just Notice
@@ -529,6 +557,7 @@ instance MetaTrace Mux.Trace where
     severityFor (Namespace _ ["Stopped"]) _          = Just Debug
     severityFor (Namespace _ ["MiniProtocolKilled"]) _
                                                      = Just Info
+    severityFor (Namespace _ ["EgressRank"]) _       = Just Debug
     severityFor _ _                                  = Nothing
 
     documentFor (Namespace _ ["State"])                 = Just
@@ -557,6 +586,8 @@ instance MetaTrace Mux.Trace where
       "Mux shutdown."
     documentFor (Namespace _ ["MiniProtocolKilled"])    = Just
       "Mini-protocol killed by an asynchronous exception"
+    documentFor (Namespace _ ["EgressRank"])            = Just
+      "The rank the connection's egress rule first answers, as the connection is set up: 0 for a local root, else the pool tier or the rest; each batch's rank is in the grant trace."
     documentFor _ = Nothing
 
     metricsDocFor (Namespace _ ["State"])               = []
@@ -574,6 +605,7 @@ instance MetaTrace Mux.Trace where
     metricsDocFor (Namespace _ ["Stopping"])            = []
     metricsDocFor (Namespace _ ["Stopped"])             = []
     metricsDocFor (Namespace _ ["MiniProtocolKilled"])  = []
+    metricsDocFor (Namespace _ ["EgressRank"])          = []
     metricsDocFor _                                     = []
 
     allNamespaces = [
@@ -590,6 +622,7 @@ instance MetaTrace Mux.Trace where
       , Namespace [] ["Stopping"]
       , Namespace [] ["Stopped"]
       , Namespace [] ["MiniProtocolKilled"]
+      , Namespace [] ["EgressRank"]
       ]
 
 --------------------------------------------------------------------------------
@@ -627,11 +660,14 @@ fcKey = Key.fromText . Text.takeWhileEnd (/= '.') . fcName
 -- protocol, apart. Matched by position, so a kind added to 'Mux.Failures'
 -- fails to compile here rather than go unreported.
 failureCounts :: Mux.Failures -> [FailureCount]
-failureCounts (Mux.Failures mfWriteTimeouts mfWriteErrors mfReadTimeouts mfOverruns
-                            mfProtocolErrors mfReadErrors mfPeerClosed mfOtherErrors
-                            _miniProtocols) =
+failureCounts (Mux.Failures mfWriteTimeouts mfGateTimeouts mfWriteErrors mfReadTimeouts
+                            mfOverruns mfProtocolErrors mfReadErrors mfPeerClosed
+                            mfOtherErrors _miniProtocols) =
   [ FailureCount "mux.egress.writeTimeouts" "write timeouts" mfWriteTimeouts
       "Muxes dropped because the peer took nothing within the SDU timeout."
+  , FailureCount "mux.egress.gateTimeouts" "gate timeouts" mfGateTimeouts
+      ("Lanes timed out at the writability gate of scheduled egress, before the "
+         <> "write; counted per lane, so not a subset of the write timeouts.")
   , FailureCount "mux.egress.writeErrors" "write errors" mfWriteErrors
       ("Muxes dropped because a write failed otherwise than by the peer closing; on "
          <> "Windows a reset counts here.")
@@ -670,6 +706,9 @@ instance LogFormatting Mux.CountersTrace where
     forMachine _dtal = \case
       Mux.TraceRemoteCounters c -> countsObject "Mux.TraceRemoteCounters" c
       Mux.TraceLocalCounters  c -> countsObject "Mux.TraceLocalCounters" c
+      Mux.TraceEgressCounters c -> mconcat
+        [ "kind" .= String "Mux.TraceEgressCounters"
+        , "scheduling" .= schedulingObject c ]
       where
         countsObject :: Text -> Mux.Counts -> Object
         countsObject kind
@@ -692,9 +731,42 @@ instance LogFormatting Mux.CountersTrace where
           [ object [ "protocol" .= n, "direction" .= String (showT d), what .= b ]
           | ((Mux.MiniProtocolNum n, d), b) <- Map.toList counts
           ]
+        schedulingObject :: Mux.SchedulingCounts -> Value
+        schedulingObject Mux.SchedulingCounts { Mux.scDirectBytes, Mux.scSliceBytes
+                                              , Mux.scSliceBorrowedBytes, Mux.scSliceBatches
+                                              , Mux.scSliceWaitTokens, Mux.scSliceWaitWritable
+                                              , Mux.scScheduledBytes
+                                              , Mux.scScheduledBatches, Mux.scWaitTokens
+                                              , Mux.scWaitWritable, Mux.scWaitsOver
+                                              , Mux.scBursts
+                                              , Mux.scBusyTime, Mux.scContendedTime
+                                              , Mux.scTiers } =
+          object
+            [ "directBytes" .= scDirectBytes
+            , "sliceBytes" .= scSliceBytes
+            , "sliceBorrowedBytes" .= scSliceBorrowedBytes
+            , "sliceBatches" .= scSliceBatches
+            , "sliceWaitTokens" .= (realToFrac scSliceWaitTokens :: Double)
+            , "sliceWaitWritable" .= (realToFrac scSliceWaitWritable :: Double)
+            , "scheduledBytes" .= scScheduledBytes
+            , "scheduledBatches" .= scScheduledBatches
+            , "waitTokens" .= (realToFrac scWaitTokens :: Double)
+            , "waitWritable" .= (realToFrac scWaitWritable :: Double)
+            , "waitsOver" .= [ (realToFrac b :: Double, n) | (b, n) <- scWaitsOver ]
+            , "bursts" .= scBursts
+            , "busyTime" .= (realToFrac scBusyTime :: Double)
+            , "contendedTime" .= (realToFrac scContendedTime :: Double)
+            , "tiers" .= [ object [ "tier" .= t, "name" .= tierName t
+                                  , "bytes" .= Mux.tcBytes c
+                                  , "queued" .= Mux.tcQueued c
+                                  , "served" .= Mux.tcServed c
+                                  , "slowed" .= Mux.tcSlowed c ]
+                         | (t, c) <- scTiers ]
+            ]
     forHuman = \case
       Mux.TraceRemoteCounters c -> "Node-to-node mux counters: " <> countsLine c
       Mux.TraceLocalCounters  c -> "Node-to-client mux counters: " <> countsLine c
+      Mux.TraceEgressCounters c -> "Scheduled egress counters: " <> showT c
       where
         -- The byte totals, and the failure counts that are not zero.
         countsLine :: Mux.Counts -> Text
@@ -713,6 +785,7 @@ instance LogFormatting Mux.CountersTrace where
     asMetrics = \case
       Mux.TraceRemoteCounters c -> countsMetrics Remote c
       Mux.TraceLocalCounters  c -> countsMetrics Local c
+      Mux.TraceEgressCounters c -> schedulingMetrics egressPrefix c
       where
         countsMetrics :: Side -> Mux.Counts -> [Metric]
         countsMetrics side
@@ -733,29 +806,145 @@ instance LogFormatting Mux.CountersTrace where
             | ((Mux.MiniProtocolNum n, d), b) <- Map.toList counts
             ]
 
+        schedulingMetrics :: Text -> Mux.SchedulingCounts -> [Metric]
+        schedulingMetrics prefix Mux.SchedulingCounts { Mux.scDirectBytes, Mux.scSliceBytes
+                                                      , Mux.scSliceBorrowedBytes
+                                                      , Mux.scSliceBatches
+                                                      , Mux.scSliceWaitTokens
+                                                      , Mux.scSliceWaitWritable
+                                                      , Mux.scScheduledBytes
+                                                      , Mux.scScheduledBatches
+                                                      , Mux.scWaitTokens, Mux.scWaitWritable
+                                                      , Mux.scWaitsOver, Mux.scBursts
+                                                      , Mux.scBusyTime
+                                                      , Mux.scContendedTime
+                                                      , Mux.scTiers } =
+          [ IntM    (prefix <> ".direct.bytes")           (fromIntegral scDirectBytes)
+          , IntM    (prefix <> ".slice.bytes")            (fromIntegral scSliceBytes)
+          , IntM    (prefix <> ".slice.borrowedBytes")    (fromIntegral scSliceBorrowedBytes)
+          , IntM    (prefix <> ".slice.batches")          (fromIntegral scSliceBatches)
+          , DoubleM (prefix <> ".slice.waitTokens")       (realToFrac scSliceWaitTokens)
+          , DoubleM (prefix <> ".slice.waitWritable")     (realToFrac scSliceWaitWritable)
+          , IntM    (prefix <> ".scheduled.bytes")        (fromIntegral scScheduledBytes)
+          , IntM    (prefix <> ".scheduled.batches")      (fromIntegral scScheduledBatches)
+          , DoubleM (prefix <> ".scheduled.waitTokens")   (realToFrac scWaitTokens)
+          , DoubleM (prefix <> ".scheduled.waitWritable") (realToFrac scWaitWritable)
+          , IntM    (prefix <> ".budget.bursts")          (fromIntegral scBursts)
+          , DoubleM (prefix <> ".budget.busyTime")        (realToFrac scBusyTime)
+          , DoubleM (prefix <> ".budget.contendedTime")   (realToFrac scContendedTime)
+          ] ++
+          concat [ [ IntM (tier <> ".bytes")  (fromIntegral (Mux.tcBytes c))
+                   , IntM (tier <> ".queued") (fromIntegral (Mux.tcQueued c))
+                   , IntM (tier <> ".served") (fromIntegral (Mux.tcServed c)) ]
+                   ++ [ IntM (tier <> slowedSuffix f) (fromIntegral n) | (f, n) <- Mux.tcSlowed c ]
+                 | (t, c) <- scTiers, let tier = prefix <> ".tier." <> tierName t ] ++
+          [ IntM (prefix <> waitsOverSuffix (realToFrac b)) (fromIntegral n)
+          | (b, n) <- scWaitsOver ]
+
 instance MetaTrace Mux.CountersTrace where
     namespaceFor Mux.TraceRemoteCounters {} = Namespace [] ["Remote"]
     namespaceFor Mux.TraceLocalCounters {}  = Namespace [] ["Local"]
+    namespaceFor Mux.TraceEgressCounters {} = Namespace [] ["Egress"]
 
     severityFor (Namespace _ ["Remote"]) _ = Just Info
     severityFor (Namespace _ ["Local"])  _ = Just Info
+    severityFor (Namespace _ ["Egress"]) _ = Just Info
     severityFor _ _                        = Nothing
 
     documentFor (Namespace _ ["Remote"]) = Just (countersDoc Remote)
     documentFor (Namespace _ ["Local"])  = Just (countersDoc Local)
+    documentFor (Namespace _ ["Egress"]) = Just egressCountersDoc
     documentFor _                        = Nothing
 
     metricsDocFor (Namespace _ ["Remote"]) = metricsDoc Remote
     metricsDocFor (Namespace _ ["Local"])  = metricsDoc Local
+    metricsDocFor (Namespace _ ["Egress"]) = egressMetricsDoc
     metricsDocFor _                        = []
 
-    allNamespaces = [ Namespace [] ["Remote"], Namespace [] ["Local"] ]
+    allNamespaces = [ Namespace [] ["Remote"], Namespace [] ["Local"], Namespace [] ["Egress"] ]
 
 -- | What a side's snapshots are.
 countersDoc :: Side -> Text
 countersDoc side =
   "Node-wide counters of the " <> sideDoc side <> " muxes, every counters "
     <> "interval: how they have failed, and the bytes they sent and read."
+
+
+-- | What the egress snapshots are.
+egressCountersDoc :: Text
+egressCountersDoc =
+  "Counters of scheduled egress, every counters interval: the bytes each lane "
+    <> "sent, the waits for tokens and for the socket, the budget's busy periods "
+    <> "and, by tier, the bearers queued, served and slowed."
+
+-- | The prefix of the scheduled-egress metrics.
+egressPrefix :: Text
+egressPrefix = "egress"
+
+-- | The metrics of scheduled egress.
+egressMetricsDoc :: [(Text, Text)]
+egressMetricsDoc =
+  [ (egressPrefix <> name, doc)
+  | (name, doc) <-
+      [ (".direct.bytes",           "Bytes of the node's own requests, charged on credit.")
+      , (".slice.bytes",            "Bytes the slice sent from its own share.")
+      , (".slice.borrowedBytes",    "Bytes the slice sent on the budget's idle capacity.")
+      , (".slice.batches",          "Batches the slice sent.")
+      , (".slice.waitTokens",       "Seconds the slice's batches waited for tokens, summed.")
+      , (".slice.waitWritable",     "Seconds the slice's batches waited for the socket, summed.")
+      , (".scheduled.bytes",        "Bytes the scheduled lane sent, the fast path included.")
+      , (".scheduled.batches",      "Batches the scheduled lane sent.")
+      , (".scheduled.waitTokens",   "Seconds the scheduled lane's batches waited for tokens, summed.")
+      , (".scheduled.waitWritable", "Seconds the scheduled lane's batches waited for the socket, summed.")
+      ] ++
+      [ (waitsOverSuffix (realToFrac b), "Ranked batches whose token wait exceeded this bound.")
+      | b <- Mux.egressWaitBounds ] ++
+      [ (".budget.bursts",
+         "Busy periods of the budget: from a first credited bearer queued to none.")
+      , (".budget.busyTime",
+         "Seconds with a credited bearer queued on the budget, the budget binding.")
+      , (".budget.contendedTime",
+         "Seconds with two or more credited bearers queued, strict priority deciding.")
+      ] ++
+      concat [ [ (".tier." <> name <> ".bytes",  "Bytes granted " <> who <> ", the fast path included.")
+               , (".tier." <> name <> ".queued",
+                  "Bearers of " <> who <> " waiting on the budget.")
+               , (".tier." <> name <> ".served",
+                  "Bearers of " <> who <> " granted a batch within the last "
+                    <> showT (realToFrac Mux.egressServedWindow :: Double)
+                    <> " s, the fast path included.") ]
+               ++ [ (".tier." <> name <> slowedSuffix f,
+                     "Of those, the bearers whose batches have lately taken at least "
+                       <> showT (round f :: Integer)
+                       <> " times their own time at the socket, waiting for tokens the rest.")
+                  | f <- Mux.egressSlowdownBounds ]
+             | (name, who) <- [ (Text.pack (Mux.tierName t), tierWho t) | t <- [minBound .. maxBound] ]
+                              ++ [ (Text.pack (Mux.numberName maxBound), "unranked bearers") ] ]
+  ]
+
+-- | @.scheduled.waitsOver.1ms@ and so on, one per bound.
+waitsOverSuffix :: Double -> Text
+waitsOverSuffix b
+  | b < 1     = ".scheduled.waitsOver." <> showT (round (b * 1000) :: Integer) <> "ms"
+  | otherwise = ".scheduled.waitsOver." <> showT (round b :: Integer) <> "s"
+
+-- | @.slowed.4x@ and so on, one per bound, after a tier's prefix.
+slowedSuffix :: Double -> Text
+slowedSuffix f = ".slowed." <> showT (round f :: Integer) <> "x"
+
+-- | The tiers diffusion assigns; any other number is shown as such. 2 and 3
+-- are the residual tier's credit classes; until the buckets exist every
+-- residual peer is at 4.
+tierName :: Word8 -> Text
+tierName = Text.pack . Mux.numberName
+
+-- | Who a tier's metrics count, for their descriptions.
+tierWho :: Mux.Tier -> Text
+tierWho Mux.LocalRootTier = "local roots"
+tierWho Mux.PartnerTier   = "partners"
+tierWho Mux.PoolTier      = "big-ledger pool relays with credit"
+tierWho Mux.StrangerTier  = "other peers with credit"
+tierWho Mux.RestTier      = "peers at zero credit"
 
 -- | The metrics of one side. The per-protocol ones, named by the
 -- application's numbers, are described with their totals.

@@ -1,0 +1,117 @@
+{-# LANGUAGE DeriveGeneric  #-}
+{-# LANGUAGE NamedFieldPuns #-}
+
+-- | Counters of scheduled egress: a snapshot of the node's buckets, taken by
+-- the counters loop beside the mux counters.
+module Network.Mux.Egress.Counters
+  ( SchedulingCounts (..)
+  , TierCounts (..)
+  , schedulingCounts
+  , egressWaitBounds
+  , egressServedWindow
+  , egressSlowdownBounds
+  ) where
+
+import Control.Concurrent.Class.MonadSTM.Strict
+import Control.Monad.Class.MonadTime.SI
+
+import Data.Map.Strict qualified as Map
+import Data.Word (Word64, Word8)
+import GHC.Generics (Generic)
+
+import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), bucketSnapshot,
+           emptyBucketStats, servedByTier, servedWindow, servedWithin,
+           slowdownBounds, slowedByTier, waitBounds)
+import Network.Mux.Types (tierNumber, unrankedNumber)
+
+-- | Scheduled egress. Counters are cumulative; what a tier has queued,
+-- served and slowed are values at the snapshot.
+data SchedulingCounts = SchedulingCounts {
+  scDirectBytes        :: !Word64,     -- ^ the node's own requests, on credit
+  scSliceBytes         :: !Word64,     -- ^ the slice, from its own share
+  scSliceBorrowedBytes :: !Word64,     -- ^ the slice, on the budget's idle capacity
+  scSliceBatches       :: !Word64,
+  scSliceWaitTokens    :: !DiffTime,   -- ^ summed over the slice's grants
+  scSliceWaitWritable  :: !DiffTime,
+  scScheduledBytes     :: !Word64,
+  scScheduledBatches   :: !Word64,
+  scWaitTokens         :: !DiffTime,   -- ^ summed over the scheduled lane's grants
+  scWaitWritable       :: !DiffTime,
+  scWaitsOver          :: ![(DiffTime, Word64)],
+    -- ^ the scheduled lane's grants whose token wait exceeded each bound
+  scBursts             :: !Word64,     -- ^ busy periods of the budget's queue:
+                                       --   from a first credited bearer queued to none
+  scBusyTime           :: !DiffTime,   -- ^ time with a credited bearer queued on the budget
+  scContendedTime      :: !DiffTime,   -- ^ time with two or more, when the order decides
+  scTiers              :: ![(Word8, TierCounts)]
+    -- ^ by tier: what was granted its bearers, the fast path's grants
+    --   included, and how many wait now
+  }
+  deriving (Eq, Show, Generic)
+
+-- | The budget's queue seen from one tier: 0 local roots, 1 partners, 2 pool
+-- relays, 3 strangers, 4 the rest, 255 unranked bearers. A fast-path grant
+-- counts at the rank it was charged, like the queue's.
+data TierCounts = TierCounts {
+  tcBytes  :: !Word64,
+  tcQueued :: !Int,
+  tcServed :: !Int,    -- ^ bearers granted within 'egressServedWindow'
+  tcSlowed :: ![(Double, Int)]
+    -- ^ of those, the bearers whose batches have lately taken at least this
+    -- many times their own time, waiting for tokens the rest: one count per
+    -- bound of 'egressSlowdownBounds'
+  }
+  deriving (Eq, Show, Generic)
+
+-- | The token-wait bounds 'scWaitsOver' counts against.
+egressWaitBounds :: [DiffTime]
+egressWaitBounds = waitBounds
+
+-- | How long a grant keeps its bearer in 'tcServed', and over how long its
+-- slowdown is weighted.
+egressServedWindow :: DiffTime
+egressServedWindow = servedWindow
+
+-- | The slowdowns 'tcSlowed' counts bearers against.
+egressSlowdownBounds :: [Double]
+egressSlowdownBounds = slowdownBounds
+
+-- | The budget's bucket and the slice's, if any, at an instant.
+schedulingCounts :: MonadSTM m => Time -> (Bucket m, Maybe (Bucket m)) -> STM m SchedulingCounts
+schedulingCounts now (budget, slice_m) = do
+  (b, _, _, queuedByTier) <- bucketSnapshot budget now
+  s_m <- traverse (`bucketSnapshot` now) slice_m
+  let slice       = maybe emptyStats (\(st, _, _, _) -> st) s_m
+      served      = servedWithin servedWindow now (bsServed b)
+      none        = map (\f -> (f, 0)) slowdownBounds
+      everyTier   = map tierNumber [minBound .. maxBound] ++ [unrankedNumber]
+      -- every tier is listed, an idle one at zero, so a gauge that showed a
+      -- tier once reads zero when the tier empties
+      tiers       = Map.toList $ Map.unionsWith plus
+                      [ Map.fromList [ (t, TierCounts 0 0 0 none) | t <- everyTier ]
+                      , (\n -> TierCounts n 0 0 none) <$> bsTiers b
+                      , (\q -> TierCounts 0 q 0 none) <$> queuedByTier
+                      , (\s -> TierCounts 0 0 s none) <$> servedByTier served
+                      , TierCounts 0 0 0 . zip slowdownBounds <$> slowedByTier served ]
+      plus (TierCounts n q s sl) (TierCounts n' q' s' sl') =
+        TierCounts (n + n') (q + q') (s + s')
+                   (zipWith (\(f, c) (_, c') -> (f, c + c')) sl sl')
+  return SchedulingCounts {
+    scDirectBytes        = bsCredited b,
+    scSliceBytes         = bsBytes slice - bsBorrowed slice,
+    scSliceBorrowedBytes = bsBorrowed slice,
+    scSliceBatches       = bsBatches slice,
+    scSliceWaitTokens    = bsWaitTokens slice,
+    scSliceWaitWritable  = bsWaitWritable slice,
+    scScheduledBytes     = bsBytes b,
+    scScheduledBatches   = bsBatches b,
+    scWaitTokens         = bsWaitTokens b,
+    scWaitWritable       = bsWaitWritable b,
+    scWaitsOver          = zip waitBounds (bsWaitsOver b),
+    scBursts             = bsBursts b,
+    scBusyTime           = bsBusyTime b,
+    scContendedTime      = bsContendedTime b,
+    scTiers              = tiers
+  }
+  where
+    emptyStats = emptyBucketStats

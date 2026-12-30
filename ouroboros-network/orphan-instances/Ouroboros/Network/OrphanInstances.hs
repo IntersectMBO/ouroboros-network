@@ -639,6 +639,10 @@ instance ToJSON Mux.Trace where
              , "miniProtocolDir" .= miniProtocolDir
              , "error"           .= String (pack . displayException $ err)
              ]
+    Mux.TraceEgressRank (Mux.Rank rank) ->
+      object [ "type" .= String "EgressRank"
+             , "rank" .= rank
+             ]
 
 
 instance ToJSON Mux.ChannelTrace where
