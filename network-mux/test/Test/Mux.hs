@@ -94,7 +94,6 @@ import Network.Mux.Counters qualified as Counters
 import Network.Mux.Egress (egressSoftBufferLimit)
 import Network.Mux.Egress qualified as Egress
 import Network.Mux.Egress.Bucket qualified as Bucket
-import Network.Mux.Egress.Burst qualified as Burst
 import Network.Mux.Egress.Counters qualified as Counters
 import Network.Mux.Egress.Floor (floorClass, floorClasses)
 import Network.Mux.Timeout (TimeoutFn)
@@ -233,8 +232,6 @@ tests =
                    (BaseQC.withNumTests 30 prop_mux_direct_gate)
     , testProperty "counters are snapshotted every interval"
                    prop_egress_counters_loop
-    , testProperty "no burst is traced as ending in the future"
-                   prop_bursts_never_future
     ]
   , testGroup "Generators"
     [ testProperty "genByteString"              prop_arbitrary_genByteString
@@ -7434,17 +7431,7 @@ runBucketSched = fst . runBucketSchedStats
 -- | 'runBucketSched', with the budget's and the slice's counters at the end.
 runBucketSchedStats :: BucketSched
                     -> ([((Int, Int), Time)], (Bucket.BucketStats, Maybe Bucket.BucketStats))
-runBucketSchedStats sch = (gs, stats)
-  where
-    (gs, (stats, _)) = runBucketSchedDrain False sch
-
--- | 'runBucketSchedStats', and if @drain@, the bursts the budget's detector
--- holds at the end, the one in progress closed as it stands.
-runBucketSchedDrain :: Bool -> BucketSched
-                    -> ( [((Int, Int), Time)]
-                       , ((Bucket.BucketStats, Maybe Bucket.BucketStats), [Bucket.Burst]) )
-runBucketSchedDrain drain
-                    sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor,
+runBucketSchedStats sch@BucketSched { schRate, schCapacity, schRotation, schSlice, schFloor,
                                       schBearers } =
     runSimOrThrow $ do
       bucket <- Bucket.newBucket schRate schCapacity schRotation
@@ -7480,8 +7467,7 @@ runBucketSchedDrain drain
       stats <- atomically $ do
         (b, _, _, _) <- Bucket.bucketSnapshot bucket now
         s' <- traverse (\sl -> (\(st, _, _, _) -> st) <$> Bucket.bucketSnapshot sl now) slice
-        bursts <- if drain then Bucket.drainBurstsAt bucket now else return []
-        return ((b, s'), bursts)
+        return (b, s')
       return (concat grants, stats)
   where
     n = length schBearers
@@ -7742,8 +7728,7 @@ replayStats sch@BucketSched { schSlice, schBearers } =
                                       [ (rk k, Bucket.TierGrants (fromIntegral (bytesOf k)) 1)
                                       | (k, _) <- gs ],
            Bucket.bsServed        = served,
-           Bucket.bsServedPruned  = pruned,
-           Bucket.bsBurstsDropped = 0
+           Bucket.bsServedPruned  = pruned
          }
       where
         -- the harness reports no gate waits or writes, so a standing is the
@@ -7769,38 +7754,19 @@ instantGrants sch@BucketSched { schBearers } = concatMap chain (arrivals sch)
             : maybe [] chain (nextArrival n a (arAt a))
 
 -- | Whatever the schedule, the counters the budget and the slice keep hold no
--- thunks: one left behind per grant would grow with every batch sent. Nor do
--- the burst records the budget's detector keeps until the sweep.
+-- thunks: one left behind per grant would grow with every batch sent.
 prop_bucket_stats_no_thunks :: BucketSched -> Property
 prop_bucket_stats_no_thunks sch =
     checkCoverage $
     labelBucket sch $
-    case runBucketSchedDrain True sch of
-      (gs, ((!budget, slice_m), !bursts)) ->
-        -- the detector as the run's grants leave it, before any drain closes
-        -- the burst in progress: checked before anything else forces it
-        let !open        = List.foldl' replayGrant Burst.emptyDetector (List.sortOn snd gs)
-            !openThunks  = unsafeNoThunks open
-            leftOpen     = length (fst (Burst.takeBursts (Burst.closeOpen open)))
-                         > length (fst (Burst.takeBursts open))
-        in
-        cover 50 (not (null bursts)) "bursts drained" $
-        cover 30 (isJust slice_m)    "slice checked" $
-        cover 30 leftOpen            "a burst left open" $
+    case snd (runBucketSchedStats sch) of
+      (!budget, slice_m) ->
+        cover 30 (isJust slice_m) "slice checked" $
              noThunksIn "budget" budget
-        .&&. noThunksIn "bursts" bursts
-        .&&. counterexample ("open detector: " ++ show openThunks) (isNothing openThunks)
         .&&. case slice_m of
                Just !slice -> noThunksIn "slice" slice
                Nothing     -> property True
   where
-    takes = M.fromList
-      [ ((i, k), rs)
-      | (i, b) <- zip [0 :: Int ..] (schBearers sch)
-      , (k, rs) <- zip [0 :: Int ..] ((bbRank b, bbFirst b) : [ (r, sz) | (_, sz, r) <- bbMore b ]) ]
-    replayGrant d ((i, k), t) = case M.lookup (i, k) takes of
-      Just (r, sz) -> Burst.burstGrant Burst.burstGap t r (fromIntegral i) sz 0 0 d
-      Nothing      -> d
     noThunksIn what st = counterexample (what ++ ": " ++ show (unsafeNoThunks st))
                                         (isNothing (unsafeNoThunks st))
 
@@ -9151,72 +9117,6 @@ headKillClient n chan = do
 --
 -- Egress counters
 --
-
--- | No burst is traced as ending in the future, however long the tracer
--- blocks on a snapshot: the tracer sleeps on every snapshot, and a credited
--- bearer's burst opens and, a gap later, closes while it sleeps; it belongs
--- to the next snapshot and is aged from after it was taken.
-data BlockingTracer = BlockingTracer {
-    btInterval :: !Integer,   -- ^ seconds
-    btSleep    :: !Integer,   -- ^ the tracer's sleep per snapshot, ms, under an interval
-    btAt       :: !Integer,   -- ^ the first grant, ms into the sleep
-    btRate     :: !Double     -- ^ bytes/s
-  }
-  deriving Show
-
-instance Arbitrary BlockingTracer where
-  arbitrary = do
-    interval <- choose (2, 10)
-    sleep    <- choose (500, 1000 * (interval - 1))
-    at       <- choose (1, sleep `div` 2)
-    rate     <- (* 1e5) <$> choose (1, 10)
-    return (BlockingTracer interval sleep at rate)
-  shrink BlockingTracer { btInterval, btSleep, btAt, btRate } =
-       [ BlockingTracer i btSleep btAt btRate | i <- shrink btInterval, i >= 2, btSleep <= 1000 * (i - 1) ]
-    ++ [ BlockingTracer btInterval s btAt btRate | s <- shrink btSleep, s >= 500, btAt <= s `div` 2 ]
-    ++ [ BlockingTracer btInterval btSleep a btRate | a <- shrink btAt, a >= 1 ]
-
-prop_bursts_never_future :: BlockingTracer -> Property
-prop_bursts_never_future bt@BlockingTracer { btInterval, btSleep, btAt, btRate } =
-    counterexample (show (bt, ages))
-  $      counterexample "no burst traced" (not (null ages))
-    .&&. conjoin [ counterexample (show age) (age >= 0) | age <- ages ]
-         -- both bursts close during the first snapshot's sleep, so the
-         -- second snapshot carries them, aged from after its own sleep
-    .&&. counterexample "ages" (ages === [carried - firstEnd, carried - second])
-  where
-    first    = interval + ms btAt                     -- the first grant
-    apart    = gap / 2                                -- under the gap: extends the first burst
-    firstEnd = first + apart                          -- the first burst's last grant
-    second   = firstEnd + gap + 0.001                 -- the second burst's only grant
-    carried  = 2 * interval + 2 * ms btSleep          -- the second snapshot, after its sleep
-    interval = fromIntegral btInterval :: DiffTime
-    ms n     = fromIntegral n / 1000 :: DiffTime
-    cap      = 16384
-    gap      = Burst.gapFor btRate cap
-    ages :: [DiffTime]
-    ages = runSimOrThrow $ do
-      budget <- Bucket.newBucket btRate cap Nothing
-      h      <- Bucket.registerBearer budget
-      atomically $ Bucket.setRank h (Bucket.Rank 1)
-      seen   <- newTVarIO []
-      remote <- Counters.newCounters
-      let tracer = mkTracer $ \ev -> case ev of
-            Mx.TraceEgressCounters _  -> threadDelay (ms btSleep)
-            Mx.TraceEgressBurst age _ -> atomically $ modifyTVar seen (age :)
-            _                         -> return ()
-      _ <- async (Counters.countersLoop (Just remote) Nothing (Just (budget, Nothing)) interval tracer)
-      _ <- async $ do
-             -- into the first snapshot's sleep: a burst of two grants, so
-             -- its start and end differ, closed by the next grant a gap later
-             threadDelay (interval + ms btAt)
-             Bucket.awaitGrant h Burst.burstGrantFloor
-             threadDelay apart
-             Bucket.awaitGrant h Burst.burstGrantFloor
-             threadDelay (gap + 0.001)
-             Bucket.awaitGrant h Burst.burstGrantFloor
-      threadDelay (4 * interval)
-      reverse <$> readTVarIO seen
 
 -- | A snapshot loop over a budget that one bearer takes from and the direct
 -- lane charges on credit.

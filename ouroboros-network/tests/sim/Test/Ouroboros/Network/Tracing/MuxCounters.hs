@@ -7,7 +7,6 @@ module Test.Ouroboros.Network.Tracing.MuxCounters (tests) where
 
 import Cardano.Logging (LogFormatting (..), MetaTrace (..), Metric (..),
            Namespace)
-import Control.Monad.Class.MonadTime.SI (Time (..))
 import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.String (fromString)
@@ -33,11 +32,9 @@ events =
     [ Mux.TraceRemoteCounters Mux.noCounts
     , Mux.TraceLocalCounters Mux.noCounts
     , Mux.TraceEgressCounters scheduling
-    , Mux.TraceEgressBurst 0 burst
     ]
   where
-    scheduling = Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0 [] 0 0 0 0 0 0 [] [] 0 []
-    burst      = Mux.Burst (Time 0) (Time 0) False 0 0 Map.empty 0 0 0 0 0
+    scheduling = Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0 [] 0 0 0 0 0 0 [] [] []
 
 -- | A new constructor fails to compile here: 'events' is then to list it.
 _covered :: Mux.CountersTrace -> ()
@@ -45,7 +42,6 @@ _covered = \case
     Mux.TraceRemoteCounters {} -> ()
     Mux.TraceLocalCounters {}  -> ()
     Mux.TraceEgressCounters {} -> ()
-    Mux.TraceEgressBurst {}    -> ()
 
 prop_counters_namespaces :: Property
 prop_counters_namespaces =
@@ -75,7 +71,7 @@ prop_counters_namespaces =
       Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0
         [ (b, 0) | b <- Mux.egressWaitBounds ] 0 0 0 0 0 0
         [ (b, 0) | b <- Mux.egressBurstBounds ]
-        [ (w, 0) | w <- Mux.egressBurstWidths ] 0
+        [ (w, 0) | w <- Mux.egressBurstWidths ]
         [ (t, Mux.TierCounts 0 0 0 0 [ (f, 0) | f <- Mux.egressSlowdownBounds ])
         | t <- map Mux.tierNumber [minBound .. maxBound] ++ [maxBound] ]
     traced     = map metricName (asMetrics full)

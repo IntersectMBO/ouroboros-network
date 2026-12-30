@@ -36,7 +36,6 @@ import Data.Word (Word64, Word8)
 
 import Network.Mux.Egress.Bucket (GrantSource (..))
 import Network.Mux.Egress.Bucket qualified as Bucket
-import Network.Mux.Egress.Burst qualified as Burst
 import Network.Mux.Egress.Counters qualified as Counters
 import Network.Mux.Egress.Floor (FloorClass, FloorState, floorClass)
 import Network.Mux.Types (EgressState, MiniProtocolDir, MiniProtocolNum)
@@ -71,13 +70,12 @@ tests =
     , testProperty "no timer outlives its request"           prop_timers_follow_requests
     , testProperty "a shared credit is spent once, by whole batches" prop_shared_credit_spent_once
     , testProperty "the fast path charges the rank its rule answers now" prop_fast_path_charges_current_rank
-    , testProperty "the bursts are the fold of the grants" prop_bursts_match_grants
-    , testProperty "rest bearers alone open no burst"      prop_rest_alone_no_burst
+    , testProperty "a rule switched while queued leaves no busy time behind" prop_rank_switch_not_busy
+    , testProperty "rest bearers alone open no busy period" prop_rest_alone_not_busy
     , testProperty "a cancellation after the grant leaves the counts whole" prop_cancel_after_grant
     , testProperty "a waiting bearer follows the deal"       prop_waiting_follows_deal
     , testProperty "local roots take turns"                   prop_local_root_turns
     , testProperty "a local root's small reply is not held behind a sibling's backlog" prop_local_root_small_reply
-    , testProperty "the drain sweeps the burst in progress" prop_drain_sweeps
     ]
 
 --
@@ -156,9 +154,8 @@ genRun tierOK = do
                     frRotation = Nothing, frBearers = bearers, frDirect = [] }
 
 -- | Stalls: direct traffic keeps the budget in debt, so the credited
--- bearers are served by the floor alone, and one alone in the credited queue
--- waits past the burst gap with nothing counted meanwhile. Rest-tier bearers
--- add filler.
+-- bearers are served by the floor alone and their requests wait long, the
+-- rest-tier bearers' longer.
 genStallRun :: Gen FloorRun
 genStallRun = do
   rate    <- choose (1e5, 2e6)
@@ -167,7 +164,7 @@ genStallRun = do
   dur     <- fromIntegral <$> choose (1, 4 :: Int)
   nCred   <- choose (1, 3)
   nRest   <- choose (0, 2)
-  creds   <- vectorOf nCred ((,) <$> choose (1, 3) <*> choose (Burst.burstGrantFloor, cap))
+  creds   <- vectorOf nCred ((,) <$> choose (1, 3) <*> choose (4096, cap))
   rests   <- vectorOf nRest (genBatch cap)
   starts  <- genStarts (nCred + nRest)
   let bearers = zipWith ($) ([ FBearer t b | (t, b) <- creds ] ++ [ FBearer 4 b | b <- rests ]) starts
@@ -946,9 +943,6 @@ instance NoThunks (Bucket.Bucket IO)
 instance NoThunks (Bucket.Floor IO)
 instance NoThunks (Bucket.BucketHandle IO)
 instance NoThunks Bucket.BurstState
-instance NoThunks Bucket.Detector
-instance NoThunks Bucket.Open
-instance NoThunks Bucket.Burst
 instance NoThunks Bucket.Rotation
 instance NoThunks Bucket.Ticket
 instance NoThunks FloorState
@@ -1032,53 +1026,33 @@ prop_state_no_thunks_io fr0 = withNumTests 20 $ ioProperty $ do
       mapM_ cancel (v : bs)
       return r
 
--- | A run, with the bursts the budget closed over it, drained at the end
--- before the bearers are cancelled, the one in progress closed as it
--- stands: the cancellation instant interleaves leaves and grants in the
--- scheduler's order, which decides what a lapsed burst held open by the
--- queue counts, so it is kept out.
-runFloorBursts :: FloorRun -> ([Grant], [(Int, Time)], [Bucket.Burst])
-runFloorBursts fr = runSimOrThrow $ do
-    calls  <- newTVarIO (0 :: Int)
-    bursts <- newTVarIO []
-    let drain budget _ = do
-          n <- atomically $ stateTVar calls (\c -> (c, c + 1))
-          -- the second call is the one at the end, before the cancellation
-          when (n == 1) $ do
-            now <- getMonotonicTime
-            atomically (Bucket.drainBurstsAt budget now >>= writeTVar bursts)
-    (gs, _, waiting) <- runFloorOwnM (\i -> (burstGate i, 0)) (Just drain) True fr
-    (,,) gs waiting <$> readTVarIO bursts
+-- | Saturated runs and stalled ones. Any bearers are kept when shrinking:
+-- none of the saturated runs' premises is needed.
+newtype SwitchRun = SwitchRun FloorRun
+  deriving Show
 
--- | Bearer @i@'s writability wait in 'runFloorBursts': distinct per bearer and
--- never zero, so the detector's sum of them is pinned.
-burstGate :: Int -> DiffTime
-burstGate i = fromIntegral (i + 1) / 1e6
+instance Arbitrary SwitchRun where
+  arbitrary = SwitchRun <$> oneof [arbitrary, genStallRun]
+  shrink (SwitchRun fr@FloorRun { frBearers, frDuration }) =
+       [ SwitchRun fr { frBearers = bs } | bs <- shrinkList (const []) frBearers, not (null bs) ]
+    ++ [ SwitchRun fr { frDuration = d } | d <- [1, 2], d < frDuration ]
+    ++ [ SwitchRun fr { frDirect = ds } | ds <- shrinkList (const []) (frDirect fr) ]
 
--- | What the budget holds at the end of a run is the fold of the grants the
--- harness saw before it over the detector's own rules, each queued request
--- of a credited bearer counted in the credited queue from its request to
--- its grant, or to the end if it is still waiting then: a grant is noted
--- while its request is still queued, so a request queued across a gap is a
--- stall inside the burst. The peak queue is compared within one: two queue
--- changes in the same simulated instant are ordered by the scheduler, not
--- by the clock, and a request granted the instant it queued is a fast-path
--- grant to the harness. Saturated runs and stalled ones.
-prop_bursts_match_grants :: Property
-prop_bursts_match_grants = checkCoverage $
-  forAllShrink (oneof [arbitrary, genStallRun]) shrinkBursts $ \fr ->
-    let (gs, waiting, got) = runFloorBursts fr
-        (crossed, left)    = runRankSwitch fr
-    in cover 20 crossed "a credited request queued across the switch" $
-       burstsMatch fr gs waiting got
-       .&&. counterexample ("busy time after the run " ++ show left)
-              (maybe False (uncurry (==)) left)
-
--- | The same run with every bearer's rule switched halfway, credited to rest
+-- | Every bearer's rule is switched halfway through the run, credited to rest
 -- and the rest to credited, so a queued request moves across with its
--- bearer: once all are cancelled the credited count is back at zero and no
--- busy time accrues. Whether a credited request was queued across the switch,
--- and the busy time just after the cancellation and a second later.
+-- bearer. Once all are cancelled the count of credited bearers queued is
+-- back at zero: no busy period is left open, and the busy time stands still.
+prop_rank_switch_not_busy :: Property
+prop_rank_switch_not_busy = checkCoverage $
+  property $ \(SwitchRun fr) ->
+    let (crossed, left) = runRankSwitch fr
+    in cover 20 crossed "a credited request queued across the switch" $
+       counterexample ("busy time after the run " ++ show left)
+         (maybe False (uncurry (==)) left)
+
+-- | The run with every bearer's rule switched halfway. Whether a credited
+-- request was queued across the switch, and the busy time just after the
+-- cancellation and a second later.
 runRankSwitch :: FloorRun -> (Bool, Maybe (DiffTime, DiffTime))
 runRankSwitch fr = runSimOrThrow $ do
     calls <- newTVarIO (0 :: Int)
@@ -1103,110 +1077,27 @@ runRankSwitch fr = runSimOrThrow $ do
     return ( any (\g -> credited (gTier g) && gAsked g < half && half < gAt g) gs
            , left )
 
--- | Any bearers kept, none of the saturated runs' premises needed.
-shrinkBursts :: FloorRun -> [FloorRun]
-shrinkBursts fr@FloorRun { frBearers, frDuration } =
-     [ fr { frBearers = bs } | bs <- shrinkList (const []) frBearers, not (null bs) ]
-  ++ [ fr { frDuration = d } | d <- [1, 2], d < frDuration ]
-  ++ [ fr { frDirect = ds } | ds <- shrinkList (const []) (frDirect fr) ]
+-- | Bearers of one tier, at rest rank or unranked.
+newtype RestRun = RestRun FloorRun
+  deriving Show
 
-burstsMatch :: FloorRun -> [Grant] -> [(Int, Time)] -> [Bucket.Burst] -> Property
-burstsMatch fr gs waiting got =
-    classify (length got > 1) "more than one burst" $
-    classify (any ((> 0) . Bucket.bFiller) got) "filler counted" $
-    classify (any stall gs) "a floor grant ends a stall" $
-    cover 50 (any ((> 0) . Bucket.bWaitWritable) got) "a writability wait recorded" $
-    counterexample (show (got, want)) $
-         counterexample "records" (map strip got === map strip want)
-    .&&. counterexample "peaks" (and (zipWith (\a b -> abs (Bucket.bPeakQueued a - Bucket.bPeakQueued b) <= 1) got want))
-  where
-    gap  = Burst.gapFor (frRate fr) (frCapacity fr)
-    end  = endTime fr
-    strip b = b { Bucket.bPeakQueued = 0 }
-    -- the events the bucket told the detector before the end, as (instant,
-    -- order, event); a request still waiting at the end stays queued
-    before = [ g | g <- gs, gAt g < end ]
-    events = sortOn (\(t, o, _) -> (t, o)) $
-         [ (gAt g, 0 :: Int, Left g) | g <- before ]
-      ++ concat [ [ (gAsked g, 2, Right 1), (gAt g, 1, Right (-1)) ]
-                | g <- before, gAsked g < gAt g, Burst.creditedTier (gTier g) ]
-      ++ [ (asked, 2, Right 1)
-         | (i, asked) <- waiting, Burst.creditedTier (fbTier (frBearers fr !! i)) ]
-    step (q, d) (t, _, ev) = case ev of
-      Left g  -> (q, Burst.burstGrant gap t (gTier g) (fromIntegral (gBearer g)) (gBytes g)
-                                      (gAt g `diffTime` gAsked g) (burstGate (gBearer g)) d)
-      Right k -> let q' = q + k in (q', Burst.burstQueued gap t q' d)
-    want = fst $ Burst.takeBursts $ Burst.closeOpen $ Burst.burstSweep gap end
-                                  $ snd $ List.foldl' step (0, Burst.emptyDetector) events
-    -- a counting floor grant, queued since before the last counting grant,
-    -- which was more than the gap ago
-    counts g = Burst.countsAsBurst (gTier g) (gBytes g)
-    stall g  = gSource g == FromFloor && counts g
-            && case [ gAt h | h <- before, counts h, gAt h < gAt g ] of
-                 [] -> False
-                 ts -> let prev = maximum ts
-                       in gAsked g <= prev && gAt g `diffTime` prev > gap
+instance Arbitrary RestRun where
+  arbitrary = RestRun <$> (elements [4, 255] >>= genOneTier)
+  shrink (RestRun fr) = map RestRun (shrinkOneTier fr)
 
--- | A bearer catching up at rest rank or unranked, or several: no burst, no
--- busy period.
-prop_rest_alone_no_burst :: Property
-prop_rest_alone_no_burst =
+-- | A bearer catching up at rest rank or unranked, or several: no busy
+-- period.
+prop_rest_alone_not_busy :: Property
+prop_rest_alone_not_busy =
   checkCoverage $
-  forAllShrink (elements [4, 255] >>= genOneTier) shrinkOneTier $ \fr ->
-    let (gs, _, got) = runFloorBursts fr
-        (_, st) = runFloor False fr
+  property $ \(RestRun fr) ->
+    let (gs, st) = runFloor False fr
         tiers = map fbTier (take 1 (frBearers fr))
     in cover 40 (tiers == [4]) "rest" $
        cover 40 (tiers == [255]) "unranked" $
-       cover 50 (any ((>= Burst.burstGrantFloor) . gBytes) gs) "a grant at least the burst floor" $
        classify (length gs > 10) "many grants" $
-       counterexample (show (got, Bucket.bsBursts st, Bucket.bsBusyTime st)) $
-         got === [] .&&. Bucket.bsBursts st === 0 .&&. Bucket.bsBusyTime st === 0
-
--- | One credited grant, then silence: the counters' drain returns its burst
--- once the gap has passed, and nothing before.
-prop_drain_sweeps :: Property
-prop_drain_sweeps =
-  checkCoverage $
-  forAllShrink gen (const []) $ \(rate, cap, delay) ->
-    let gap = specGap rate cap
-        (t0, early, late) = runSimOrThrow $ do
-          budget <- Bucket.newBucket rate cap Nothing
-          h <- Bucket.registerBearer budget
-          atomically $ Bucket.setRank h (Bucket.Rank 2)
-          Bucket.awaitGrant h cap
-          t <- getMonotonicTime
-          e <- atomically $ Bucket.takeBurstsAt budget (delay `addTime` t)
-          l <- atomically $ Bucket.takeBurstsAt budget ((gap + 1) `addTime` t)
-          return (t, e, l)
-        -- the one grant, granted at once, closed by the gap at that grant
-        n = fromIntegral cap
-        want = Burst.Burst { Burst.bStart = t0, Burst.bEnd = t0, Burst.bCapped = False
-                           , Burst.bBytes = n, Burst.bBatches = 1
-                           , Burst.bTiers = Map.singleton 2 (Burst.TierGrants n 1)
-                           , Burst.bFiller = 0, Burst.bWidth = 1, Burst.bPeakQueued = 0
-                           , Burst.bWaitTokens = 0, Burst.bWaitWritable = 0 }
-    in cover 30 (delay > gap) "drained after the gap" $
-       cover 20 (delay < gap) "drained before the gap" $
-       cover 5 (delay == gap) "drained at the gap exactly" $
-       cover 15 (gap > Burst.burstGap) "the refill sets the gap" $
-       cover 15 (gap == Burst.burstGap) "the floor sets the gap" $
-       counterexample (show (gap, delay, early, late)) $
-         if delay > gap
-            then early === [want] .&&. late === []
-            else early === [] .&&. late === [want]
-  where
-    -- the gap from its specification, not from 'Burst.gapFor': the round
-    -- trip, or the time to refill the capacity from empty if longer
-    specGap :: Double -> Int -> DiffTime
-    specGap rate cap = max 0.1 (realToFrac (fromIntegral cap / rate :: Double))
-    -- the delay straddles the gap, lands on it now and then, and the gap
-    -- is set by either term
-    gen = do
-      rate <- choose (1e5, 2e6)
-      cap  <- elements [16384, 65536, 131072]
-      f    <- frequency [(1, pure 1), (6, choose (0.05, 3 :: Double))]
-      return (rate, cap, realToFrac f * specGap rate cap)
+       counterexample (show (Bucket.bsBursts st, Bucket.bsBusyTime st)) $
+         Bucket.bsBursts st === 0 .&&. Bucket.bsBusyTime st === 0
 
 -- | A bearer cancelled in the instant its queued grant commits: the
 -- exception lands after the grant's transaction and before the mask is
@@ -1217,8 +1108,8 @@ prop_drain_sweeps =
 -- Explored with IOSimPOR, whose default schedule lands the throw in the
 -- window. A rank-0 bearer empties the bucket, a rank-2 bearer queues for a
 -- second and is cancelled as it is granted, a third then queues for a
--- second. Busy time is the seconds a credited bearer was queued, and the
--- one burst closes after the gap only if the count is back at zero.
+-- second. Busy time is the seconds a credited bearer was queued, and it
+-- stands still afterwards only if the count is back at zero.
 prop_cancel_after_grant :: Property
 prop_cancel_after_grant =
   conjoin [ counterexample ("floor " ++ show fl) (explore fl) | fl <- [False, True] ]
@@ -1230,12 +1121,12 @@ prop_cancel_after_grant =
       IOSim.exploreSimTrace id (sim fl) $ \_ trace ->
         case IOSim.traceResult False trace of
           Left e -> counterexample (show e) False
-          Right (survived, busy, bursts) ->
+          Right (survived, busy, later) ->
             classify survived "the bearer returned before the throw" $
-            counterexample (show (survived, busy, bursts)) $
-              busy === (if fl then 3 else 2) .&&. bursts === 1
+            counterexample (show (survived, busy, later)) $
+              busy === (if fl then 3 else 2) .&&. later === busy
 
-    sim :: forall s. Bool -> IOSim s (Bool, DiffTime, Int)
+    sim :: forall s. Bool -> IOSim s (Bool, DiffTime, DiffTime)
     sim fl = do
       exploreRaces
       budget <- Bucket.newBucket 4096 4096 Nothing
@@ -1267,8 +1158,9 @@ prop_cancel_after_grant =
       wait dt
       now <- getMonotonicTime
       (st, _, _, _) <- atomically $ Bucket.bucketSnapshot budget now
-      bursts <- atomically $ Bucket.takeBurstsAt budget (3 `addTime` now)
-      return (survived, Bucket.bsBusyTime st, length bursts)
+      -- a period left open would be counted up to the later instant
+      (st', _, _, _) <- atomically $ Bucket.bucketSnapshot budget (3 `addTime` now)
+      return (survived, Bucket.bsBusyTime st, Bucket.bsBusyTime st')
 
 -- | Two partners, both backlogged a capacity at a time, under a rotation
 -- of nine to twelve seconds with the floor off: the strict cascade serves

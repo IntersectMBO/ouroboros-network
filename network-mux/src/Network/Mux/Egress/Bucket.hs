@@ -69,16 +69,9 @@ module Network.Mux.Egress.Bucket
   , bucketSnapshot
   , servedWindow
   , tierRefresh
-    -- * Bursts
-  , Burst (..)
-  , burstDuration
-  , takeBurstsAt
-  , drainBurstsAt
     -- * State, named for the tests' instances
   , Ticket
   , BurstState
-  , Detector
-  , Open
     -- * Pure core
   , emptyBurstState
   , burstStep
@@ -113,7 +106,6 @@ import Data.Word (Word32, Word64, Word8)
 import GHC.Generics (Generic)
 import System.Random.SplitMix qualified as SM
 
-import Network.Mux.Egress.Burst
 import Network.Mux.Egress.Floor
 import Network.Mux.Types (Rank (..), Tier (..), tierNumber, unrankedNumber)
 
@@ -155,7 +147,6 @@ data Bucket m = Bucket {
   bBearers  :: !(StrictTVar m Word64),   -- ^ next bearer id
   bStats    :: !(StrictTVar m BucketStats),
   bBurst    :: !(StrictTVar m BurstState),
-  bDetector :: !(StrictTVar m Detector),  -- ^ the bursts of credited demand
   bFloor    :: !(StrictTVar m (Maybe (Floor m)))
     -- ^ the floor for the credited bearers the order does not reach, if any
   }
@@ -176,12 +167,13 @@ data Floor m = Floor {
 data GrantSource = FromBucket | FromBorrow | FromFloor
   deriving (Eq, Show)
 
--- | The busy period in progress, if any: since when credited bearers have
--- been queued, since when two or more, and the most at once; how many now
--- is the detector's count. Bearers at rest rank or unranked wait for what
--- the credited leave, so they are not counted: a queue of them alone is not
--- contention.
+-- | How many credited bearers are queued now, and the busy period in
+-- progress, if any: since when credited bearers have been queued, since when
+-- two or more, and the most at once. Bearers at rest rank or unranked wait
+-- for what the credited leave, so they are not counted: a queue of them
+-- alone is not contention.
 data BurstState = BurstState {
+  buQueued         :: !Int,
   buSince          :: !(Maybe Time),
   buContendedSince :: !(Maybe Time),
   buPeak           :: !Int,
@@ -191,9 +183,9 @@ data BurstState = BurstState {
   }
   deriving Generic
 
--- | No period open, nothing seen.
+-- | Nobody queued, no period open, nothing seen.
 emptyBurstState :: BurstState
-emptyBurstState = BurstState Nothing Nothing 0 (Time 0)
+emptyBurstState = BurstState 0 Nothing Nothing 0 (Time 0)
 
 -- | What a bucket has handed out since it was created.
 data BucketStats = BucketStats {
@@ -220,12 +212,23 @@ data BucketStats = BucketStats {
                                  --   tier its rule answers at the grant; pruned
                                  --   by 'recordServed', so no last grant is
                                  --   older than two 'servedWindow's
-  bsServedPruned  :: !Time,      -- ^ when 'bsServed' was last pruned
-  bsBurstsDropped :: !Word64     -- ^ burst records closed with no room to keep
-                                 --   them; held by the detector, filled in by
-                                 --   'bucketSnapshot'
+  bsServedPruned  :: !Time       -- ^ when 'bsServed' was last pruned
   }
   deriving (Eq, Show, Generic)
+
+-- | Grants to bearers of one tier.
+data TierGrants = TierGrants {
+  tgBytes   :: !Word64,
+  tgBatches :: !Word64
+  }
+  deriving (Eq, Show, Generic)
+
+instance Semigroup TierGrants where
+  TierGrants b1 n1 <> TierGrants b2 n2 = TierGrants (b1 + b2) (n1 + n2)
+
+-- | A tier whose bearers hold credit: everything before the rest tier.
+creditedTier :: Word8 -> Bool
+creditedTier tier = tier < tierNumber RestTier
 
 -- | A bearer's standing at a tier, as 'bsServed' keeps it: its last grant
 -- there and, decayed by @e@ over a 'servedWindow', how long its batches
@@ -306,7 +309,7 @@ strictZipWith _ _ _ = []
 emptyBucketStats :: BucketStats
 emptyBucketStats = BucketStats 0 0 0 0 0 0 (zeros waitBounds)
                                0 0 0 (zeros burstBounds) (zeros burstWidths)
-                               Map.empty Map.empty (Time 0) 0
+                               Map.empty Map.empty (Time 0)
 
 -- | The credited bearers queued went from @n0@ to @n1@ at @now@. The clock
 -- is read before the transaction, so @now@ can trail the step before this
@@ -315,9 +318,11 @@ emptyBucketStats = BucketStats 0 0 0 0 0 0 (zeros waitBounds)
 -- step or snapshot was made at, if that is later, and notes its own: a
 -- period neither starts nor closes before a step made earlier, so no length
 -- goes negative, the contended time lies within the busy time, and what a
--- snapshot published is never taken back.
+-- snapshot published is never taken back. The state keeps @n1@ for the
+-- next step.
 burstStep :: Time -> Int -> Int -> (BurstState, BucketStats) -> (BurstState, BucketStats)
-burstStep !now n0 n1 (bu0, st0) = ended (contended (started (bu0 { buSeen = at }, st0)))
+burstStep !now n0 n1 (bu0, st0) =
+    ended (contended (started (bu0 { buQueued = n1, buSeen = at }, st0)))
   where
     !at     = max now (buSeen bu0)
     closeAt = at
@@ -410,17 +415,15 @@ servedByTier m = Map.fromListWith (+) [ (tier, 1) | (tier, _) <- Map.keys m ]
 -- of them at each tier, at @now@.
 bucketSnapshot :: MonadSTM m => Bucket m -> Time
                -> STM m (BucketStats, Double, Int, Map Word8 Int)
-bucketSnapshot Bucket { bRate, bCapacity, bFull, bWaiters, bStats, bBurst, bDetector } now = do
+bucketSnapshot Bucket { bRate, bCapacity, bFull, bWaiters, bStats, bBurst } now = do
   rate    <- readTVar bRate
   full    <- readTVar bFull
   waiters <- readTVar bWaiters
   st      <- readTVar bStats
   bu      <- readTVar bBurst
-  det     <- readTVar bDetector
   -- the open periods count up to now, and the state remembers it, so the
   -- times only ever grow
-  let (bu', counted) = countedTo now (bu, st)
-      st' = counted { bsBurstsDropped = burstsDropped det }
+  let (bu', st') = countedTo now (bu, st)
       queuedByTier = Map.fromListWith (+) [ (tierOfKey k, 1) | k <- Map.keys waiters ]
   writeTVar bBurst bu'
   return (st', tokenLevel rate bCapacity full now, Map.size waiters, queuedByTier)
@@ -453,28 +456,9 @@ newBucket rate capacity bRotation = do
   bBearers <- newTVarIO 0
   bStats   <- newTVarIO emptyBucketStats
   bBurst   <- newTVarIO emptyBurstState
-  bDetector <- newTVarIO emptyDetector
   bFloor   <- newTVarIO Nothing
   return Bucket { bRate, bRateSet, bCapacity = capacity, bRotation, bFull, bWaiters, bTickets, bBearers,
-                  bStats, bBurst, bDetector, bFloor }
-
--- | The bursts closed since the last call, oldest first, the one in
--- progress closed first if it is over by @now@.
-takeBurstsAt :: MonadSTM m => Bucket m -> Time -> STM m [Burst]
-takeBurstsAt = takeBurstsWith id
-
--- | The same, the one in progress closed as it stands whether or not it is
--- over: for a test that ends before the queue drains.
-drainBurstsAt :: MonadSTM m => Bucket m -> Time -> STM m [Burst]
-drainBurstsAt = takeBurstsWith closeOpen
-
-takeBurstsWith :: MonadSTM m => (Detector -> Detector) -> Bucket m -> Time -> STM m [Burst]
-takeBurstsWith finish Bucket { bRate, bCapacity, bDetector } now = do
-  rate <- readTVar bRate
-  det  <- readTVar bDetector
-  let (bursts, det') = takeBursts (finish (burstSweep (gapFor rate bCapacity) now det))
-  writeTVar bDetector det'
-  return bursts
+                  bStats, bBurst, bFloor }
 
 -- | Hang a floor on a budget: its own bucket at @share@ of the budget's
 -- rate, following it through 'setBucketRate', with the budget's capacity,
@@ -760,8 +744,7 @@ awaitGrantWith :: forall m. (MonadTimer m, MonadMask m)
                -> BucketHandle m -> Int -> m (GrantSource, Rank)
 awaitGrantWith borrow_m waitedWritable wrote charge_m
                BucketHandle { bhBucket = bucket@Bucket { bWaiters, bTickets, bRotation, bStats
-                                                       , bBurst, bDetector, bRate, bCapacity
-                                                       , bFloor }
+                                                       , bBurst, bFloor }
                             , bhId, bhRank, bhWake }
                need =
   -- masked until the exception handler is in place: a bearer killed on its
@@ -826,7 +809,6 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
     floorGrant asked now key fl fkey c waiters fw st = do
       chargeCredit bucket now need
       charge now (tierOfKey key)
-      noteGrant asked now (tierOfKey key)
       leaveBudget now key waiters
       let fw' = Map.delete fkey fw
       writeTVar (flWaiters fl) fw'
@@ -877,29 +859,15 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
                                . recordWrote (tierOf rank) bhId w
 
     -- a bearer of @tier@ joined (+1) or left (-1) the queue at @now@: when
-    -- it is credited, account for the busy period and tell the detector
+    -- it is credited, count it and account for the busy period
     queueChanged :: Time -> Word8 -> Int -> STM m ()
     queueChanged now tier delta = when (creditedTier tier) $ do
-      bu  <- readTVar bBurst
-      st  <- readTVar bStats
-      det <- readTVar bDetector
-      let n0 = dQueued det
-          n1 = n0 + delta
-          (bu', st') = burstStep now n0 n1 (bu, st)
+      bu <- readTVar bBurst
+      st <- readTVar bStats
+      let n0 = buQueued bu
+          (bu', st') = burstStep now n0 (n0 + delta) (bu, st)
       writeTVar bBurst bu'
       writeTVar bStats st'
-      gap <- gapNow
-      writeTVar bDetector (burstQueued gap now n1 det)
-
-    -- a grant at @now@ to this bearer at @tier@, asked for at @asked@
-    noteGrant :: Time -> Time -> Word8 -> STM m ()
-    noteGrant asked now tier = do
-      gap <- gapNow
-      modifyTVar bDetector
-        (burstGrant gap now tier bhId need (now `diffTime` asked) waitedWritable)
-
-    gapNow :: STM m DiffTime
-    gapNow = (`gapFor` bCapacity) <$> readTVar bRate
 
     -- take from our bucket; failing that, from the budget if it is idle:
     -- nobody waiting and the bytes there. Idle but short, the wait is until
@@ -922,7 +890,6 @@ awaitGrantWith borrow_m waitedWritable wrote charge_m
              modifyTVar bStats
                ( served tier now (now `diffTime` asked)
                . recordGrant tier source need waitedWritable (now `diffTime` asked))
-             noteGrant asked now tier
              return (Right (source, tier))
            Left ready -> return (Left ready)
 

@@ -10,9 +10,6 @@ module Network.Mux.Egress.Counters
   , egressWaitBounds
   , egressBurstBounds
   , egressBurstWidths
-  , egressBurstGap
-  , egressBurstCap
-  , egressBurstGrantFloor
   , egressServedWindow
   , egressSlowdownBounds
   ) where
@@ -28,7 +25,6 @@ import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), TierGrants (..),
            bucketSnapshot, burstBounds, burstWidths, emptyBucketStats,
            servedByTier, servedWindow, servedWithin, slowdownBounds,
            slowedByTier, waitBounds)
-import Network.Mux.Egress.Burst (burstCap, burstGap, burstGrantFloor)
 import Network.Mux.Types (tierNumber, unrankedNumber)
 
 -- | Scheduled egress. Counters are cumulative; the level and the queue
@@ -57,8 +53,6 @@ data SchedulingCounts = SchedulingCounts {
     -- ^ busy periods longer than each bound
   scBurstsWider        :: ![(Int, Word64)],
     -- ^ busy periods with at least this many credited bearers queued at once
-  scBurstsDropped      :: !Word64,
-    -- ^ burst records closed with no room to keep them until the next trace
   scTiers              :: ![(Word8, TierCounts)]
     -- ^ by tier: what was granted its bearers, the fast path's grants
     --   included, and how many wait now
@@ -91,18 +85,6 @@ egressBurstBounds = burstBounds
 -- | The queue widths 'scBurstsWider' counts against.
 egressBurstWidths :: [Int]
 egressBurstWidths = burstWidths
-
--- | The least idle time that ends a burst of credited demand.
-egressBurstGap :: DiffTime
-egressBurstGap = burstGap
-
--- | The longest burst record; a longer burst is closed and the next opened.
-egressBurstCap :: DiffTime
-egressBurstCap = burstCap
-
--- | The least grant that opens or extends a burst; smaller ones are filler.
-egressBurstGrantFloor :: Int
-egressBurstGrantFloor = burstGrantFloor
 
 -- | How long a grant keeps its bearer in 'tcServed', and over how long its
 -- slowdown is weighted.
@@ -154,7 +136,6 @@ schedulingCounts now (budget, slice_m) = do
     scContendedTime      = bsContendedTime b,
     scBurstsOver         = zip burstBounds (bsBurstsOver b),
     scBurstsWider        = zip burstWidths (bsBurstsWider b),
-    scBurstsDropped      = bsBurstsDropped b,
     scTiers              = tiers
   }
   where

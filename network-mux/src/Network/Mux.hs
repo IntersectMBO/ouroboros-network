@@ -75,16 +75,11 @@ module Network.Mux
   , SchedulingCounts (..)
   , TierCounts (..)
   , CountersTrace (..)
-  , Burst (..)
-  , burstDuration
   , TierGrants (..)
   , countersInterval
   , egressWaitBounds
   , egressBurstBounds
   , egressBurstWidths
-  , egressBurstGap
-  , egressBurstCap
-  , egressBurstGrantFloor
   , egressServedWindow
   , egressSlowdownBounds
     -- * Errors
@@ -129,12 +124,11 @@ import Network.Mux.Bearer
 import Network.Mux.Channel
 import Network.Mux.Counters
 import Network.Mux.Egress as Egress
-import Network.Mux.Egress.Bucket (Bucket, BucketHandle, Burst (..),
-           Rotation (..), TierGrants (..), attachFloor, burstDuration,
-           newBucket, registerBearer, setBucketRate, setRank, setRankSource)
+import Network.Mux.Egress.Bucket (Bucket, BucketHandle, Rotation (..),
+           TierGrants (..), attachFloor, newBucket, registerBearer,
+           setBucketRate, setRank, setRankSource)
 import Network.Mux.Egress.Counters (SchedulingCounts (..), TierCounts (..),
-           egressBurstBounds, egressBurstCap, egressBurstGap,
-           egressBurstGrantFloor, egressBurstWidths, egressServedWindow,
+           egressBurstBounds, egressBurstWidths, egressServedWindow,
            egressSlowdownBounds, egressWaitBounds)
 import Network.Mux.Ingress as Ingress
 import Network.Mux.Timeout
