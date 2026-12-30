@@ -63,7 +63,9 @@ import Ouroboros.Network.TxSubmission.Inbound.V2.Types
 -- it neither depends on nor has credited, by their own timeouts.
 defaultEgressScheduling :: EgressScheduling
 defaultEgressScheduling = (Diffusion.defaultEgressSchedulingWith laneOf) {
-    -- one small reply per request, nothing a client can drive to volume
+    -- keep-alive is strictly low in volume, and uncharged it lets a peer
+    -- keep its connection up while at low priority; a client chooses how
+    -- often it asks, and 'esUnchargedQuota' bounds what that gets free
     esUnchargedProtocols = [keepAliveMiniProtocolNum]
   }
   where
