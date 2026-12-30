@@ -359,36 +359,45 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
                 traceWith tracer (TrHandshakeClientError err)
 
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
-                traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
-                controlMessageBundle
-                  <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
-                      <$> newTVarIO Continue
-                      <*> newTVarIO Continue
-                      <*> newTVarIO Continue
-                muxTracers' <- case inResponderMode of
-                  InResponderMode (inboundGovernorMuxTracer, connectionDataFlow)
-                    | Duplex <- connectionDataFlow agreedOptions -> do
-                        countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
-                        pure $ Mx.tracersWithBearer connectionId muxTracers {
-                            Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
-                          }
-                  _notResponder ->
-                        -- If this is InitiatorOnly, or a server where unidirectional flow was negotiated
-                        -- the IG will never be informed of this remote for obvious reasons.
-                        pure $ Mx.tracersWithBearer connectionId muxTracers
+                let makeHandle = do
+                      traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
+                      controlMessageBundle
+                        <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
+                            <$> newTVarIO Continue
+                            <*> newTVarIO Continue
+                            <*> newTVarIO Continue
+                      muxTracers' <- case inResponderMode of
+                        InResponderMode (inboundGovernorMuxTracer, connectionDataFlow)
+                          | Duplex <- connectionDataFlow agreedOptions -> do
+                              countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
+                              pure $ Mx.tracersWithBearer connectionId muxTracers {
+                                  Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
+                                }
+                        _notResponder ->
+                              -- If this is InitiatorOnly, or a server where unidirectional flow was negotiated
+                              -- the IG will never be informed of this remote for obvious reasons.
+                              pure $ Mx.tracersWithBearer connectionId muxTracers
 
-                let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
-                                                    Outbound
-                                                    (dataFlow agreedOptions)
-                                                    app
-                mux <- newMux muxTracers'
-                              mpInfos
-                let !handle = Handle {
-                        hMux            = mux,
-                        hMuxBundle      = app,
-                        hControlMessage = controlMessageBundle,
-                        hVersionData    = agreedOptions
-                      }
+                      let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
+                                                          Outbound
+                                                          (dataFlow agreedOptions)
+                                                          app
+                      mux <- newMux muxTracers'
+                                    mpInfos
+                      let !handle = Handle {
+                              hMux            = mux,
+                              hMuxBundle      = app,
+                              hControlMessage = controlMessageBundle,
+                              hVersionData    = agreedOptions
+                            }
+                      return (mux, handle)
+                (mux, handle) <-
+                  makeHandle
+                  -- A failure before the handle is given, in a tracer for
+                  -- example, must still answer the one waiting for it.
+                  `catch` \(err :: SomeException) -> do
+                    atomically $ writePromise (Left (HandlerError err))
+                    throwIO err
                 atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
                 withBuffer \buffer -> do
                   bearer <- mkMuxBearer sduTimeout socket buffer
@@ -444,30 +453,39 @@ makeConnectionHandler muxTracers forkPolicy muxCounters
                 atomically $ writePromise (Left (HandleHandshakeServerError err))
                 traceWith tracer (TrHandshakeServerError err)
               Right (HandshakeNegotiationResult app versionNumber agreedOptions) -> do
-               traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
-               controlMessageBundle
-                 <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
-                     <$> newTVarIO Continue
-                     <*> newTVarIO Continue
-                     <*> newTVarIO Continue
+               let makeHandle = do
+                     traceWith tracer (TrHandshakeSuccess versionNumber agreedOptions)
+                     controlMessageBundle
+                       <- (\a b c -> TemperatureBundle (WithHot a) (WithWarm b) (WithEstablished c))
+                           <$> newTVarIO Continue
+                           <*> newTVarIO Continue
+                           <*> newTVarIO Continue
 
-               countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
-               let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
-                                                   Inbound
-                                                   (dataFlow agreedOptions)
-                                                   app
+                     countersVar <- newTVarIO . SJust $ ResponderCounters 0 0
+                     let mpInfos   = mkMiniProtocolInfos (runForkPolicy forkPolicy remoteAddress)
+                                                         Inbound
+                                                         (dataFlow agreedOptions)
+                                                         app
 
-               mux <- newMux (Mx.tracersWithBearer connectionId muxTracers {
-                               Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
-                             })
-                             mpInfos
+                     mux <- newMux (Mx.tracersWithBearer connectionId muxTracers {
+                                     Mx.tracer = Mx.tracer muxTracers <> inboundGovernorMuxTracer countersVar
+                                   })
+                                   mpInfos
 
-               let !handle = Handle {
-                       hMux            = mux,
-                       hMuxBundle      = app,
-                       hControlMessage = controlMessageBundle,
-                       hVersionData    = agreedOptions
-                     }
+                     let !handle = Handle {
+                             hMux            = mux,
+                             hMuxBundle      = app,
+                             hControlMessage = controlMessageBundle,
+                             hVersionData    = agreedOptions
+                           }
+                     return (mux, handle)
+               (mux, handle) <-
+                 makeHandle
+                 -- A failure before the handle is given, in a tracer for
+                 -- example, must still answer the one waiting for it.
+                 `catch` \(err :: SomeException) -> do
+                   atomically $ writePromise (Left (HandlerError err))
+                   throwIO err
                atomically $ writePromise (Right $ HandshakeConnectionResult handle (versionNumber, agreedOptions))
                withBuffer \buffer -> do
                  bearer <- mkMuxBearer sduTimeout socket buffer

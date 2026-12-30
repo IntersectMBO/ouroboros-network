@@ -471,6 +471,8 @@ withBidirectionalConnectionManager
     -> ProtocolTimeLimits (Handshake UnversionedProtocol Term)
     -- ^ Handshake time limits
     -> AcceptedConnectionsLimit
+    -> (HandlerError UnversionedProtocol -> HandlerErrorType)
+    -- ^ how the connection manager classifies a handler's error
     -> (ConnectionManagerWithExpandedCtx
           Mx.InitiatorResponderMode socket peerAddr ()
           DataFlowProtocolData UnversionedProtocol ByteString m [resp] acc
@@ -487,7 +489,8 @@ withBidirectionalConnectionManager name timeouts
                                    localAddress
                                    accumulatorInit nextRequests
                                    handshakeTimeLimits
-                                   acceptedConnLimit k = do
+                                   acceptedConnLimit
+                                   classifyError k = do
     mainThreadId <- myThreadId
     inbgovInfoChannel <- newInformationChannel
     let mkConnectionHandler =
@@ -540,7 +543,7 @@ withBidirectionalConnectionManager name timeouts
                                                     InitiatorAndResponderDiffusionMode -> Duplex
                                               },
             connStateIdSupply,
-            classifyHandlerError = \_ -> HandshakeFailure
+            classifyHandlerError = classifyError
             }
             (InResponderMode inbgovInfoChannel)
             connectionHandler
@@ -780,6 +783,7 @@ unidirectionalExperiment stdGen timeouts snocket makeBearer confSock socket clie
                                            noNextRequests
                                            timeLimitsHandshake
                                            maxAcceptedConnectionsLimit
+                                           (\_ -> HandshakeFailure)
           $ \_ serverAddr _serverAsync -> do
             -- client → server: connect
             (rs :: [Either SomeException (TemperatureBundle [resp])]) <-
@@ -912,6 +916,7 @@ bidirectionalExperimentWith
                                          nextRequests0
                                          noTimeLimitsHandshake
                                          maxAcceptedConnectionsLimit
+                                         (\_ -> HandshakeFailure)
         (\connectionManager0 _serverAddr0 _serverAsync0 -> do
           withBidirectionalConnectionManager "node-1" timeouts
                                              nullTracer nullTracer nullTracer inboundTracer muxTracers
@@ -922,6 +927,7 @@ bidirectionalExperimentWith
                                              nextRequests1
                                              noTimeLimitsHandshake
                                              maxAcceptedConnectionsLimit
+                                             (\_ -> HandshakeFailure)
             (\connectionManager1 _serverAddr1 serverAsync1 -> do
               link serverAsync1
               -- runInitiatorProtocols returns a list of results per each
