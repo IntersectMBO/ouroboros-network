@@ -294,12 +294,9 @@ scheduledLane = do
     Scheduled_ <$> registerBearer bucket <*> pure sink
 
 -- | The tier of a peer as a rule over the local root groups, evaluated in the
--- transaction that queues the bearer, against a stored rank.
-rankRule :: StrictTVar IO [(Int, Int, Map Socket.SockAddr ())] -> Socket.SockAddr -> IO Rank
-rankRule groupsVar addr = atomically (rankRuleSTM groupsVar addr)
-
-rankRuleSTM :: StrictTVar IO [(Int, Int, Map Socket.SockAddr ())] -> Socket.SockAddr -> STM IO Rank
-rankRuleSTM groupsVar addr = do
+-- transaction that queues the bearer.
+rankRule :: StrictTVar IO [(Int, Int, Map Socket.SockAddr ())] -> Socket.SockAddr -> STM IO Rank
+rankRule groupsVar addr = do
     groups <- readTVar groupsVar
     return $ if any (\(_, _, m) -> Map.member addr m) groups
                 then Rank 0
@@ -326,7 +323,7 @@ bucketContention bearers rate rotation rule grants = do
     case rule of
          Just groupsVar ->
            forM_ (zip [0 :: Int ..] hs) $ \(i, h) ->
-             atomically $ setRankSource h $ \_ -> rankRuleSTM groupsVar $
+             atomically $ setRankSource h $ \_ -> rankRule groupsVar $
                if even i then rootAddr 3 (i `mod` 8 + 1) else rootAddr 0 i
          -- the rest tier: dealt a place by a rotation, FIFO without one, and
          -- not counted as credited either way
@@ -375,14 +372,8 @@ main = do
         addrE <- setupServer ad3
         addrF <- setupServer ad4
         addrS <- setupServer ad5
-        -- the tier decision, stored and as a rule over generated local roots
-        rankVar <- newTVarIO (Rank 1)
+        -- generated local roots, for the contention benchmark's rank rule
         ruleVar <- newTVarIO (localRootGroups 3 8)
-        rankBenches <- forM [(1, 8), (3, 8), (3, 64), (10, 64)] $ \(g, n) -> do
-          groupsVar <- newTVarIO (localRootGroups g n)
-          let label = show g ++ " groups of " ++ show n
-          return [ bench (label ++ ", member")   $ whnfIO (rankRule groupsVar (rootAddr g n))
-                 , bench (label ++ ", stranger") $ whnfIO (rankRule groupsVar (rootAddr 0 0)) ]
 
         withAsync (startServer sndSizeV ad1) $ \said -> do
           withAsync (startServerMany sndSizeMV ad2) $ \saidM -> do
@@ -431,13 +422,8 @@ main = do
                   , bench "Read/Write Demuxer Queuing Benchmark 10 byte SDUs"  $ nfIO $ readDemuxerQueueBenchmark sndSizeV 10 addr
                   , bench "Read/Write Demuxer Queuing Benchmark 256 byte SDUs"  $ nfIO $ readDemuxerQueueBenchmark sndSizeV 256 addr
                   , bgroup "Egress" [
-                      -- a bearer's tier as it joins the queue: today's stored rank
-                      -- against a rule over the local root groups
-                      bgroup "rank" $
-                        bench "stored" (whnfIO (atomically (readTVar rankVar)))
-                        : concat rankBenches
                       -- the slow path: bearers queue for one budget
-                    , bgroup "contention" [
+                      bgroup "contention" [
                         bench "8 bearers, 10 GB/s"               $ nfIO $ bucketContention 8  10e9 Nothing Nothing 4096
                       , bench "64 bearers, 10 GB/s"              $ nfIO $ bucketContention 64 10e9 Nothing Nothing 4096
                       , bench "64 bearers, 10 GB/s, rank rule"   $ nfIO $ bucketContention 64 10e9 Nothing (Just ruleVar) 4096
