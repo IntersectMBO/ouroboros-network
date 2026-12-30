@@ -229,9 +229,10 @@ data Served = Served {
   deriving (Eq, Show, Generic)
 
 -- | The slowdowns 'slowedByTier' counts bearers against: how many times
--- its own time a bearer's batches took.
+-- its own time a bearer's batches took. One today; each bound listed here
+-- is a gauge per tier.
 slowdownBounds :: [Double]
-slowdownBounds = [2, 4, 8, 16]
+slowdownBounds = [4]
 
 -- | A grant at @now@ that waited @waited@ for tokens and had @own@ of the
 -- bearer's own time before it, on top of the bearer's standing, if any.
