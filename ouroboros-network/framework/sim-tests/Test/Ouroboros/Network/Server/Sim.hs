@@ -156,6 +156,8 @@ tests =
     , testProperty "bidirectional Sim (IG race)"  prop_bidirectional_Sim_IG_race
     , testProperty "never above hardlimit"  prop_never_above_hardlimit
     , testProperty "accept errors"          prop_server_accept_error
+    , testProperty "a handler failing after the handshake answers"
+                   unit_handler_failure_answered
     ]
   , testProperty "connection terminated when negotiating"
                  unit_connection_terminated_when_negotiating
@@ -213,6 +215,152 @@ prop_bidirectional_Sim (Fixed rnd) data0 data1 =
                                         socket0 socket1
                                         addr0 addr1
                                         data0 data1
+
+
+-- | Where a connection handler fails once its handshake has succeeded and
+-- before it gives its handle: in its own tracer, as it traces the success,
+-- or in the mux tracer, as it makes its mux.
+data FailurePoint = AtHandshakeSuccess | AtNewMux
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | How the connection manager classifies the handler's error: as the other
+-- tests of this module do, or as 'classifyHandlerError' does. A
+-- 'HandlerError' is a 'HandshakeFailure' for the first, which ends in
+-- 'TerminatingState', and a 'HandshakeProtocolViolation' for the second,
+-- which ends in 'TerminatedState'.
+data Classifier = AlwaysHandshakeFailure | AsInProduction
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | Which side's handler fails, the accepting side's or the connecting
+-- side's, where, and how its connection manager classifies the error.
+data HandlerFailure = HandlerFailure {
+    hfInbound    :: Bool,
+    hfAt         :: FailurePoint,
+    hfClassifier :: Classifier
+  }
+  deriving Show
+
+-- | A handler that fails after its handshake has succeeded, before it gives
+-- its handle, answers the one waiting for the connection: the call to
+-- 'acquireOutboundConnection', or to 'includeInboundConnection', returns
+-- 'Disconnected' with the handler's 'HandlerError'. One connection between
+-- two nodes; a tracer of the failing side throws. The simulation has no
+-- other input, so every 'HandlerFailure' is run, once.
+unit_handler_failure_answered :: Property
+unit_handler_failure_answered =
+  once $ conjoin
+    [ handlerFailureAnswered (HandlerFailure inbound at classifier)
+    | inbound    <- [minBound .. maxBound]
+    , at         <- [minBound .. maxBound]
+    , classifier <- [minBound .. maxBound]
+    ]
+
+handlerFailureAnswered :: HandlerFailure -> Property
+handlerFailureAnswered hf@HandlerFailure { hfInbound, hfAt, hfClassifier } =
+  simulatedPropertyWithTimeout 7200 $ do
+    failed <- newTVarIO ([] :: [String])
+    connStateIdSupply <- atomically $ CM.newConnStateIdSupply Proxy
+    let pdata :: ClientAndServerData Int
+        pdata = ClientAndServerData 0 [] [] []
+        (stdGen0, stdGen1) = splitGen (mkStdGen 0)
+        classifyError = case hfClassifier of
+          AlwaysHandshakeFailure -> \_ -> HandshakeFailure
+          AsInProduction         -> classifyHandlerError
+        -- the answer required: the handler's own error
+        answer = \case
+          Disconnected _ (ConnectionHandlerError HandlerError {}) -> True
+          _                                                       -> False
+        failure name = do
+          atomically (modifyTVar failed (name :))
+          throwIO (userError "a tracer's failure")
+        -- the handler's own tracer, failing as it traces the success
+        failingHandler = mkTracer $ \(WithName name ev) -> case ev of
+          CM.TrConnectionHandler _ TrHandshakeSuccess {} -> failure name
+          _                                              -> pure ()
+        -- the mux tracer, failing as the mux is made
+        failingMux = Mux.Tracers {
+            Mux.tracer        = mkTracer $ \(Compose (WithName name (Mux.WithBearer _ ev))) ->
+                                  case ev of
+                                    Mux.TraceNewMux {} -> failure name
+                                    _                  -> pure (),
+            Mux.channelTracer = nullTracer,
+            Mux.bearerTracer  = nullTracer
+          }
+        manager name fails stdGen snock socket addr k = do
+          nextRequests <- oneshotNextRequests pdata
+          withBidirectionalConnectionManager (name :: String)
+                                             simTimeouts
+                                             nullTracer nullTracer
+                                             (if fails && hfAt == AtHandshakeSuccess
+                                                 then failingHandler else nullTracer)
+                                             nullTracer
+                                             (if fails && hfAt == AtNewMux
+                                                 then failingMux else Mux.nullTracers)
+                                             nullTracer
+                                             stdGen
+                                             snock
+                                             makeFDBearer
+                                             connStateIdSupply
+                                             (\_ -> pure ())
+                                             socket (Just addr)
+                                             [accumulatorInit pdata]
+                                             nextRequests
+                                             noTimeLimitsHandshake
+                                             maxAcceptedConnectionsLimit
+                                             classifyError
+                                             k
+    answered <-
+      withSnocket nullTracer noAttenuation Map.empty $ \snock _ ->
+        bracket ((,) <$> Snocket.open snock Snocket.TestFamily
+                     <*> Snocket.open snock Snocket.TestFamily)
+                (\ (socket0, socket1) -> Snocket.close snock socket0 >>
+                                         Snocket.close snock socket1)
+          $ \ (socket0, socket1) -> do
+            let addr0 = Snocket.TestAddress (0 :: Int)
+                addr1 = Snocket.TestAddress 1
+            Snocket.bind   snock socket0 addr0
+            Snocket.bind   snock socket1 addr1
+            Snocket.listen snock socket0
+            Snocket.listen snock socket1
+            manager "node-0" (not hfInbound) stdGen0 snock socket0 addr0 $ \connectionManager0 _ _ ->
+              manager "node-1" hfInbound stdGen1 snock socket1 addr1 $ \connectionManager1 _ _ ->
+                if hfInbound
+                  then
+                    -- node 0 connects to a socket no server listens on; the
+                    -- connection is handed to node 1's connection manager,
+                    -- whose handler fails
+                    bracket (Snocket.open snock Snocket.TestFamily) (Snocket.close snock) $ \socket2 -> do
+                      let addr2 = Snocket.TestAddress 2
+                      Snocket.bind   snock socket2 addr2
+                      Snocket.listen snock socket2
+                      withAsync (try @_ @SomeException $
+                                   acquireOutboundConnection connectionManager0
+                                                             InitiatorAndResponderDiffusionMode
+                                                             addr2 Outbound) $ \outbound -> do
+                        accepted <- Snocket.accept snock socket2 >>= Snocket.runAccept
+                        r <- case accepted of
+                          (Snocket.Accepted socket remote, _) ->
+                            timeout 10 $ includeInboundConnection connectionManager1 maxBound socket
+                                                                  (ConnectionId addr2 remote)
+                          (Snocket.AcceptFailure err, _) -> throwIO err
+                        _ <- wait outbound
+                        return $ maybe False answer r
+                  else do
+                    -- node 0 connects to node 1, and its own handler fails
+                    -- the 'try' is outside the 'timeout', whose own
+                    -- exception it would catch
+                    r <- try @_ @SomeException $ timeout 10 $
+                           acquireOutboundConnection connectionManager0
+                                                     InitiatorAndResponderDiffusionMode
+                                                     addr1 Outbound
+                    return $ case r of
+                      Right (Just connected) -> answer connected
+                      _                      -> False
+    threw <- readTVarIO failed
+    return $ counterexample (show hf)
+           $    counterexample "the side whose tracer threw"
+                  (threw === [ if hfInbound then "node-1" else "node-0" ])
+           .&&. counterexample "no answer to the one waiting for the connection" answered
 
 
 -- | Delay the inbound governor when it starts handling a new connection.
@@ -977,6 +1125,7 @@ multinodeExperiment inboundTrTracer trTracer inboundTracer debugTracer cmTracer
                           (mkNextRequests connVar)
                           timeLimitsHandshake
                           acceptedConnLimit
+                          (\_ -> HandshakeFailure)
                           ( \ connectionManager _ _serverAsync -> do
                             connectionLoop SingInitiatorResponderMode localAddr cc connectionManager Map.empty connVar
                           )
@@ -2440,6 +2589,7 @@ prop_server_accept_error (Fixed rnd) (AbsIOError ioerr) =
                                                   nextRequests
                                                   noTimeLimitsHandshake
                                                   maxAcceptedConnectionsLimit
+                                                  (\_ -> HandshakeFailure)
                  (\_connectionManager _serverAddr serverAsync -> do
                    -- connect to the server
                    Snocket.connect snock socket1 addr
