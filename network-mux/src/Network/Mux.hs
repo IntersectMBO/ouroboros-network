@@ -49,7 +49,6 @@ module Network.Mux
   , Bucket
   , newBucket
   , attachFloor
-  , setBucketRate
   , Rank (..)
   , Tier (..)
   , tierNumber
@@ -122,8 +121,7 @@ import Network.Mux.Channel
 import Network.Mux.Counters
 import Network.Mux.Egress as Egress
 import Network.Mux.Egress.Bucket (Bucket, BucketHandle, Rotation (..),
-           attachFloor, newBucket, registerBearer, setBucketRate, setRank,
-           setRankSource)
+           attachFloor, newBucket, registerBearer, setRank, setRankSource)
 import Network.Mux.Egress.Counters (SchedulingCounts (..), TierCounts (..),
            egressServedWindow, egressSlowdownBounds, egressWaitBounds)
 import Network.Mux.Ingress as Ingress
