@@ -9130,11 +9130,11 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
     .&&. counterexample "final tier counters"
            (fmap (\c -> sum (map (Counters.tcBytes . snd) (Mx.scTiers c))) (lastMaybe cs)
               === Just (sum (map (fromIntegral . snd) ccTakes)) )
-    -- the bucket is full again by the sum of the delays plus all the bytes at
-    -- the rate, 2.5 intervals at least before the last snapshot
-    .&&. counterexample "final level and queue"
-           (fmap (\c -> (Mx.scBudgetLevel c, Mx.scBudgetQueued c)) (lastMaybe cs)
-              === Just (16384, 0))
+    -- the traffic is over by the sum of the delays plus all the bytes at the
+    -- rate, 2.5 intervals at least before the last snapshot: nobody is queued
+    .&&. counterexample "final queue"
+           (fmap (\c -> sum (map (Counters.tcQueued . snd) (Mx.scTiers c))) (lastMaybe cs)
+              === Just 0)
   where
     interval = fromIntegral ccInterval :: DiffTime
     -- time for all the traffic at the budget rate, and three snapshots after

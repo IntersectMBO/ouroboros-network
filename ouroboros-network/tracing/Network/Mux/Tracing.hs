@@ -738,8 +738,7 @@ instance LogFormatting Mux.CountersTrace where
                                               , Mux.scScheduledBytes
                                               , Mux.scScheduledBatches, Mux.scWaitTokens
                                               , Mux.scWaitWritable, Mux.scWaitsOver
-                                              , Mux.scBudgetLevel, Mux.scBudgetQueued
-                                              , Mux.scSliceQueued, Mux.scBursts
+                                              , Mux.scBursts
                                               , Mux.scBusyTime, Mux.scContendedTime
                                               , Mux.scTiers } =
           object
@@ -754,9 +753,6 @@ instance LogFormatting Mux.CountersTrace where
             , "waitTokens" .= (realToFrac scWaitTokens :: Double)
             , "waitWritable" .= (realToFrac scWaitWritable :: Double)
             , "waitsOver" .= [ (realToFrac b :: Double, n) | (b, n) <- scWaitsOver ]
-            , "budgetLevel" .= scBudgetLevel
-            , "budgetQueued" .= scBudgetQueued
-            , "sliceQueued" .= scSliceQueued
             , "bursts" .= scBursts
             , "busyTime" .= (realToFrac scBusyTime :: Double)
             , "contendedTime" .= (realToFrac scContendedTime :: Double)
@@ -819,9 +815,7 @@ instance LogFormatting Mux.CountersTrace where
                                                       , Mux.scScheduledBytes
                                                       , Mux.scScheduledBatches
                                                       , Mux.scWaitTokens, Mux.scWaitWritable
-                                                      , Mux.scWaitsOver, Mux.scBudgetLevel
-                                                      , Mux.scBudgetQueued
-                                                      , Mux.scSliceQueued, Mux.scBursts
+                                                      , Mux.scWaitsOver, Mux.scBursts
                                                       , Mux.scBusyTime
                                                       , Mux.scContendedTime
                                                       , Mux.scTiers } =
@@ -835,9 +829,6 @@ instance LogFormatting Mux.CountersTrace where
           , IntM    (prefix <> ".scheduled.batches")      (fromIntegral scScheduledBatches)
           , DoubleM (prefix <> ".scheduled.waitTokens")   (realToFrac scWaitTokens)
           , DoubleM (prefix <> ".scheduled.waitWritable") (realToFrac scWaitWritable)
-          , IntM    (prefix <> ".budget.level")           (fromIntegral scBudgetLevel)
-          , IntM    (prefix <> ".budget.queued")          (fromIntegral scBudgetQueued)
-          , IntM    (prefix <> ".slice.queued")           (fromIntegral scSliceQueued)
           , IntM    (prefix <> ".budget.bursts")          (fromIntegral scBursts)
           , DoubleM (prefix <> ".budget.busyTime")        (realToFrac scBusyTime)
           , DoubleM (prefix <> ".budget.contendedTime")   (realToFrac scContendedTime)
@@ -883,8 +874,8 @@ countersDoc side =
 egressCountersDoc :: Text
 egressCountersDoc =
   "Counters of scheduled egress, every counters interval: the bytes each lane "
-    <> "sent, the waits for tokens and for the socket, and the buckets' levels "
-    <> "and queues."
+    <> "sent, the waits for tokens and for the socket, the budget's busy periods "
+    <> "and, by tier, the bearers queued, served and slowed."
 
 -- | The prefix of the scheduled-egress metrics.
 egressPrefix :: Text
@@ -905,10 +896,6 @@ egressMetricsDoc =
       , (".scheduled.batches",      "Batches the scheduled lane sent.")
       , (".scheduled.waitTokens",   "Seconds the scheduled lane's batches waited for tokens, summed.")
       , (".scheduled.waitWritable", "Seconds the scheduled lane's batches waited for the socket, summed.")
-      , (".budget.level",
-         "Token level of the budget, bytes; negative while repaying credit.")
-      , (".budget.queued",          "Bearers waiting on the budget.")
-      , (".slice.queued",           "Bearers waiting on the slice.")
       ] ++
       [ (waitsOverSuffix (realToFrac b), "Ranked batches whose token wait exceeded this bound.")
       | b <- Mux.egressWaitBounds ] ++

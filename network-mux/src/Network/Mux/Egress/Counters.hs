@@ -24,8 +24,8 @@ import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), bucketSnapshot,
            slowdownBounds, slowedByTier, waitBounds)
 import Network.Mux.Types (tierNumber, unrankedNumber)
 
--- | Scheduled egress. Counters are cumulative; the level and the queue
--- lengths are values at the snapshot.
+-- | Scheduled egress. Counters are cumulative; what a tier has queued,
+-- served and slowed are values at the snapshot.
 data SchedulingCounts = SchedulingCounts {
   scDirectBytes        :: !Word64,     -- ^ the node's own requests, on credit
   scSliceBytes         :: !Word64,     -- ^ the slice, from its own share
@@ -39,9 +39,6 @@ data SchedulingCounts = SchedulingCounts {
   scWaitWritable       :: !DiffTime,
   scWaitsOver          :: ![(DiffTime, Word64)],
     -- ^ the scheduled lane's grants whose token wait exceeded each bound
-  scBudgetLevel        :: !Int,        -- ^ bytes; negative while repaying credit
-  scBudgetQueued       :: !Int,
-  scSliceQueued        :: !Int,
   scBursts             :: !Word64,     -- ^ busy periods of the budget's queue:
                                        --   from a first credited bearer queued to none
   scBusyTime           :: !DiffTime,   -- ^ time with a credited bearer queued on the budget
@@ -82,10 +79,9 @@ egressSlowdownBounds = slowdownBounds
 -- | The budget's bucket and the slice's, if any, at an instant.
 schedulingCounts :: MonadSTM m => Time -> (Bucket m, Maybe (Bucket m)) -> STM m SchedulingCounts
 schedulingCounts now (budget, slice_m) = do
-  (b, level, queued, queuedByTier) <- bucketSnapshot budget now
+  (b, _, _, queuedByTier) <- bucketSnapshot budget now
   s_m <- traverse (`bucketSnapshot` now) slice_m
   let slice       = maybe emptyStats (\(st, _, _, _) -> st) s_m
-      sliceQueued = maybe 0 (\(_, _, q, _) -> q) s_m
       served      = servedWithin servedWindow now (bsServed b)
       none        = map (\f -> (f, 0)) slowdownBounds
       everyTier   = map tierNumber [minBound .. maxBound] ++ [unrankedNumber]
@@ -112,9 +108,6 @@ schedulingCounts now (budget, slice_m) = do
     scWaitTokens         = bsWaitTokens b,
     scWaitWritable       = bsWaitWritable b,
     scWaitsOver          = zip waitBounds (bsWaitsOver b),
-    scBudgetLevel        = floor level,
-    scBudgetQueued       = queued,
-    scSliceQueued        = sliceQueued,
     scBursts             = bsBursts b,
     scBusyTime           = bsBusyTime b,
     scContendedTime      = bsContendedTime b,
