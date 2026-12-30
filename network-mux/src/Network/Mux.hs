@@ -75,7 +75,6 @@ module Network.Mux
   , SchedulingCounts (..)
   , TierCounts (..)
   , CountersTrace (..)
-  , TierGrants (..)
   , countersInterval
   , egressWaitBounds
   , egressServedWindow
@@ -123,8 +122,8 @@ import Network.Mux.Channel
 import Network.Mux.Counters
 import Network.Mux.Egress as Egress
 import Network.Mux.Egress.Bucket (Bucket, BucketHandle, Rotation (..),
-           TierGrants (..), attachFloor, newBucket, registerBearer,
-           setBucketRate, setRank, setRankSource)
+           attachFloor, newBucket, registerBearer, setBucketRate, setRank,
+           setRankSource)
 import Network.Mux.Egress.Counters (SchedulingCounts (..), TierCounts (..),
            egressServedWindow, egressSlowdownBounds, egressWaitBounds)
 import Network.Mux.Ingress as Ingress

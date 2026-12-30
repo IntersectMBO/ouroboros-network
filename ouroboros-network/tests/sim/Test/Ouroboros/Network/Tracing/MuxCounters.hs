@@ -70,7 +70,7 @@ prop_counters_namespaces =
     full    = Mux.TraceEgressCounters $
       Mux.SchedulingCounts 0 0 0 0 0 0 0 0 0 0
         [ (b, 0) | b <- Mux.egressWaitBounds ] 0 0 0 0 0 0
-        [ (t, Mux.TierCounts 0 0 0 0 [ (f, 0) | f <- Mux.egressSlowdownBounds ])
+        [ (t, Mux.TierCounts 0 0 0 [ (f, 0) | f <- Mux.egressSlowdownBounds ])
         | t <- map Mux.tierNumber [minBound .. maxBound] ++ [maxBound] ]
     traced     = map metricName (asMetrics full)
     documented = map (Just . fst) (metricsDocFor (namespaceFor full))

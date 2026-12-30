@@ -59,7 +59,6 @@ module Network.Mux.Egress.Bucket
   , floorPending
     -- * Counters
   , BucketStats (..)
-  , TierGrants (..)
   , Served (..)
   , waitBounds
   , slowdownBounds
@@ -197,8 +196,8 @@ data BucketStats = BucketStats {
                                  --   queued to none
   bsBusyTime      :: !DiffTime,  -- ^ time with a credited bearer queued
   bsContendedTime :: !DiffTime,  -- ^ time with two or more queued, when the order decides
-  bsTiers         :: !(Map Word8 TierGrants),
-                                 -- ^ what was granted, by the tier it was granted
+  bsTiers         :: !(Map Word8 Word64),
+                                 -- ^ bytes granted, by the tier they were granted
                                  --   at, the fast path's grants included
   bsServed        :: !(Map (Word8, Word64) Served),
                                  -- ^ each bearer's standing at each tier it was
@@ -209,16 +208,6 @@ data BucketStats = BucketStats {
   bsServedPruned  :: !Time       -- ^ when 'bsServed' was last pruned
   }
   deriving (Eq, Show, Generic)
-
--- | Grants to bearers of one tier.
-data TierGrants = TierGrants {
-  tgBytes   :: !Word64,
-  tgBatches :: !Word64
-  }
-  deriving (Eq, Show, Generic)
-
-instance Semigroup TierGrants where
-  TierGrants b1 n1 <> TierGrants b2 n2 = TierGrants (b1 + b2) (n1 + n2)
 
 -- | A tier whose bearers hold credit: everything before the rest tier.
 creditedTier :: Word8 -> Bool
@@ -336,7 +325,7 @@ recordGrant tier source need waitedWritable waitedTokens st =
      , bsWaitWritable = bsWaitWritable st + waitedWritable
      , bsWaitsOver    = strictZipWith (\b c -> if waitedTokens > b then c + 1 else c)
                                 waitBounds (bsWaitsOver st)
-     , bsTiers        = Map.insertWith (<>) tier (TierGrants n 1) (bsTiers st)
+     , bsTiers        = Map.insertWith (+) tier n (bsTiers st)
      }
   where
     n = fromIntegral need

@@ -6724,12 +6724,11 @@ prop_every_tier_listed =
           now <- getMonotonicTime
           sc <- atomically $ Counters.schedulingCounts now (bucket, Nothing)
           return (Counters.scTiers sc)
-        counts c = ( Counters.tcBytes c, Counters.tcBatches c
-                   , Counters.tcQueued c, Counters.tcServed c )
+        counts c = (Counters.tcBytes c, Counters.tcQueued c, Counters.tcServed c)
     in counterexample (show tiers) $
          map fst tiers === everyTier
     .&&. [ (t, counts c) | (t, c) <- tiers ]
-           === [ (t, if t == tier then (fromIntegral bytes, 1, 0, 1) else (0, 0, 0, 0))
+           === [ (t, if t == tier then (fromIntegral bytes, 0, 1) else (0, 0, 0))
                | t <- everyTier ]
     .&&. [ (t, Counters.tcSlowed c) | (t, c) <- tiers, t /= tier ]
            === [ (t, none) | t <- everyTier, t /= tier ]
@@ -7714,9 +7713,8 @@ replayStats sch@BucketSched { schSlice, schBearers } =
            Bucket.bsBusyTime      = 0,
            Bucket.bsContendedTime = 0,
            -- every grant at its rank, the fast path's included
-           Bucket.bsTiers         = M.fromListWith (<>)
-                                      [ (rk k, Bucket.TierGrants (fromIntegral (bytesOf k)) 1)
-                                      | (k, _) <- gs ],
+           Bucket.bsTiers         = M.fromListWith (+)
+                                      [ (rk k, fromIntegral (bytesOf k)) | (k, _) <- gs ],
            Bucket.bsServed        = served,
            Bucket.bsServedPruned  = pruned
          }
@@ -9128,12 +9126,10 @@ prop_egress_counters_loop cc@CountersCase { ccInterval, ccRate, ccTakes, ccCredi
                  (lastMaybe cs)
               === Just (sum (map (fromIntegral . snd) ccTakes), fromIntegral (length ccTakes),
                         sum (map (fromIntegral . snd) ccCredits)) )
-    -- the tier counters add up to the scheduled lane's, field by field
+    -- the tiers' bytes add up to the scheduled lane's
     .&&. counterexample "final tier counters"
-           (fmap (\c -> ( sum (map (Counters.tcBytes . snd) (Mx.scTiers c))
-                        , sum (map (Counters.tcBatches . snd) (Mx.scTiers c)) ))
-                 (lastMaybe cs)
-              === Just (sum (map (fromIntegral . snd) ccTakes), fromIntegral (length ccTakes)) )
+           (fmap (\c -> sum (map (Counters.tcBytes . snd) (Mx.scTiers c))) (lastMaybe cs)
+              === Just (sum (map (fromIntegral . snd) ccTakes)) )
     -- the bucket is full again by the sum of the delays plus all the bytes at
     -- the rate, 2.5 intervals at least before the last snapshot
     .&&. counterexample "final level and queue"

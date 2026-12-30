@@ -761,7 +761,7 @@ instance LogFormatting Mux.CountersTrace where
             , "busyTime" .= (realToFrac scBusyTime :: Double)
             , "contendedTime" .= (realToFrac scContendedTime :: Double)
             , "tiers" .= [ object [ "tier" .= t, "name" .= tierName t
-                                  , "bytes" .= Mux.tcBytes c, "batches" .= Mux.tcBatches c
+                                  , "bytes" .= Mux.tcBytes c
                                   , "queued" .= Mux.tcQueued c
                                   , "served" .= Mux.tcServed c
                                   , "slowed" .= Mux.tcSlowed c ]
@@ -842,10 +842,9 @@ instance LogFormatting Mux.CountersTrace where
           , DoubleM (prefix <> ".budget.busyTime")        (realToFrac scBusyTime)
           , DoubleM (prefix <> ".budget.contendedTime")   (realToFrac scContendedTime)
           ] ++
-          concat [ [ IntM (tier <> ".bytes")   (fromIntegral (Mux.tcBytes c))
-                   , IntM (tier <> ".batches") (fromIntegral (Mux.tcBatches c))
-                   , IntM (tier <> ".queued")  (fromIntegral (Mux.tcQueued c))
-                   , IntM (tier <> ".served")  (fromIntegral (Mux.tcServed c)) ]
+          concat [ [ IntM (tier <> ".bytes")  (fromIntegral (Mux.tcBytes c))
+                   , IntM (tier <> ".queued") (fromIntegral (Mux.tcQueued c))
+                   , IntM (tier <> ".served") (fromIntegral (Mux.tcServed c)) ]
                    ++ [ IntM (tier <> slowedSuffix f) (fromIntegral n) | (f, n) <- Mux.tcSlowed c ]
                  | (t, c) <- scTiers, let tier = prefix <> ".tier." <> tierName t ] ++
           [ IntM (prefix <> waitsOverSuffix (realToFrac b)) (fromIntegral n)
@@ -920,8 +919,7 @@ egressMetricsDoc =
       , (".budget.contendedTime",
          "Seconds with two or more credited bearers queued, strict priority deciding.")
       ] ++
-      concat [ [ (".tier." <> name <> ".bytes",   "Bytes granted " <> who <> ", the fast path included.")
-               , (".tier." <> name <> ".batches", "Batches granted " <> who <> ", the fast path included.")
+      concat [ [ (".tier." <> name <> ".bytes",  "Bytes granted " <> who <> ", the fast path included.")
                , (".tier." <> name <> ".queued",
                   "Bearers of " <> who <> " waiting on the budget.")
                , (".tier." <> name <> ".served",

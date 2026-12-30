@@ -19,9 +19,9 @@ import Data.Map.Strict qualified as Map
 import Data.Word (Word64, Word8)
 import GHC.Generics (Generic)
 
-import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), TierGrants (..),
-           bucketSnapshot, emptyBucketStats, servedByTier, servedWindow,
-           servedWithin, slowdownBounds, slowedByTier, waitBounds)
+import Network.Mux.Egress.Bucket (Bucket, BucketStats (..), bucketSnapshot,
+           emptyBucketStats, servedByTier, servedWindow, servedWithin,
+           slowdownBounds, slowedByTier, waitBounds)
 import Network.Mux.Types (tierNumber, unrankedNumber)
 
 -- | Scheduled egress. Counters are cumulative; the level and the queue
@@ -56,11 +56,10 @@ data SchedulingCounts = SchedulingCounts {
 -- relays, 3 strangers, 4 the rest, 255 unranked bearers. A fast-path grant
 -- counts at the rank it was charged, like the queue's.
 data TierCounts = TierCounts {
-  tcBytes   :: !Word64,
-  tcBatches :: !Word64,
-  tcQueued  :: !Int,
-  tcServed  :: !Int,    -- ^ bearers granted within 'egressServedWindow'
-  tcSlowed  :: ![(Double, Int)]
+  tcBytes  :: !Word64,
+  tcQueued :: !Int,
+  tcServed :: !Int,    -- ^ bearers granted within 'egressServedWindow'
+  tcSlowed :: ![(Double, Int)]
     -- ^ of those, the bearers whose batches have lately taken at least this
     -- many times their own time, waiting for tokens the rest: one count per
     -- bound of 'egressSlowdownBounds'
@@ -93,13 +92,13 @@ schedulingCounts now (budget, slice_m) = do
       -- every tier is listed, an idle one at zero, so a gauge that showed a
       -- tier once reads zero when the tier empties
       tiers       = Map.toList $ Map.unionsWith plus
-                      [ Map.fromList [ (t, TierCounts 0 0 0 0 none) | t <- everyTier ]
-                      , (\(TierGrants n k) -> TierCounts n k 0 0 none) <$> bsTiers b
-                      , (\q -> TierCounts 0 0 q 0 none) <$> queuedByTier
-                      , (\s -> TierCounts 0 0 0 s none) <$> servedByTier served
-                      , TierCounts 0 0 0 0 . zip slowdownBounds <$> slowedByTier served ]
-      plus (TierCounts n k q s sl) (TierCounts n' k' q' s' sl') =
-        TierCounts (n + n') (k + k') (q + q') (s + s')
+                      [ Map.fromList [ (t, TierCounts 0 0 0 none) | t <- everyTier ]
+                      , (\n -> TierCounts n 0 0 none) <$> bsTiers b
+                      , (\q -> TierCounts 0 q 0 none) <$> queuedByTier
+                      , (\s -> TierCounts 0 0 s none) <$> servedByTier served
+                      , TierCounts 0 0 0 . zip slowdownBounds <$> slowedByTier served ]
+      plus (TierCounts n q s sl) (TierCounts n' q' s' sl') =
+        TierCounts (n + n') (q + q') (s + s')
                    (zipWith (\(f, c) (_, c') -> (f, c + c')) sl sl')
   return SchedulingCounts {
     scDirectBytes        = bsCredited b,

@@ -937,7 +937,6 @@ prop_rule_followed_while_queued rc@RuleChange { rcRate, rcCap, rcPercent, rcTier
 -- | So the no-thunks properties here and in "Test.Mux" can inspect a
 -- bucket's counters, and in IO its whole state.
 instance NoThunks Bucket.BucketStats
-instance NoThunks Bucket.TierGrants
 instance NoThunks Bucket.Served
 instance NoThunks (Bucket.Bucket IO)
 instance NoThunks (Bucket.Floor IO)
@@ -1473,10 +1472,10 @@ timersFollowRequests fr =
     endOf (EventRegisterDelayFired tmid) = Just (tmid, False)
     endOf _                              = Nothing
 
--- | Every grant, the floor's included, is counted at its tier: bytes,
--- batches, token waits, and each bearer's standing, its last grant and its
--- decayed wait and own time, replayed from the grants with
--- 'Bucket.servedStep'; and the gate waits each bearer reported, summed.
+-- | Every grant, the floor's included, is counted: its bytes at its tier,
+-- the bytes, batches and token waits in all, and each bearer's standing, its
+-- last grant and its decayed wait and own time, replayed from the grants
+-- with 'Bucket.servedStep'; and the gate waits each bearer reported, summed.
 prop_accounting :: FloorRun -> Property
 prop_accounting fr =
   forAllShrink (vectorOf (length (frBearers fr)) genOwn) shrinkOwn $ \owns ->
@@ -1491,8 +1490,7 @@ prop_accounting fr =
                    | g <- gs ]
       -- the write a request reports is added to the standing there is
       wrote w sv = sv { Bucket.svOwn = Bucket.svOwn sv + realToFrac (w :: DiffTime) }
-      tiers    = Map.fromListWith (<>)
-                   [ (gTier g, Bucket.TierGrants (fromIntegral (gBytes g)) 1) | g <- gs ]
+      tiers    = Map.fromListWith (+) [ (gTier g, fromIntegral (gBytes g)) | g <- gs ]
       waits    = map waitOf gs
       atFloor  = [ g | g <- gs, gSource g == FromFloor ]
   in checkCoverage $
